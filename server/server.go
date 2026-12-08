@@ -234,6 +234,11 @@ type Config struct {
 	// even though every worker is DuckLake-backed.
 	AlwaysDuckLake bool
 
+	// BlockClientHTTPProxyChanges rejects client statements that reference
+	// the HTTP proxy settings with 42501 (checkClientHTTPProxyOverride). Set
+	// by the remote backend.
+	BlockClientHTTPProxyChanges bool
+
 	// Graceful shutdown timeout (default: 30s)
 	ShutdownTimeout time.Duration
 

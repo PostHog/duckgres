@@ -495,6 +495,8 @@ func RunControlPlane(cfg ControlPlaneConfig) {
 	// DuckLake-aware transforms still run.
 	if cfg.WorkerBackend == "remote" {
 		cfg.AlwaysDuckLake = true
+		// Keep tenant SQL from clearing or replacing the worker's http_proxy.
+		cfg.BlockClientHTTPProxyChanges = true
 	}
 
 	// Default the connection idle timeout to a short value: in control-plane

@@ -542,6 +542,17 @@ normal `go test ./...` lane.
   `runOnce` against fixture rows (`controlplane/janitor_draining_orphan_test.go`).
   The drain path the harness DOES cover (`hot_idle_retired`, the pod-delete
   → retire chain on the spawning CP) is unchanged by the fix.
+- **The egress address policy is unit-only, deliberately.** Its two users are
+  the node cache proxy (`cmd/cache-proxy`) and the worker's cache-proxy router
+  (`duckdbservice/cache_proxy_router.go`), which only runs where the node
+  cache is enabled. mw-dev runs no cache-proxy DaemonSet and does not enable
+  the cache on workers, so neither path exists in the e2e cluster. The policy
+  table is pinned by `internal/egress/egress_test.go`; the wiring by
+  `cmd/cache-proxy/egress_test.go` (forward and CONNECT, hostname and IP
+  literal) and `duckdbservice/cache_proxy_router_egress_test.go` (bypass and
+  cached-fallback forward paths, direct CONNECT port and address rules). The
+  SQL guard that keeps httpfs on the proxy is asserted in-Job
+  (`http_proxy_guard`, `admin_impersonation_audited`).
 - **`--statement-timeout` (`DUCKGRES_STATEMENT_TIMEOUT`) is unit-only, deliberately.**
   The knob is server-global and defaults to `0` (unbounded), so asserting it
   in-Job needs one of two bad options: set a short global timeout on the e2e

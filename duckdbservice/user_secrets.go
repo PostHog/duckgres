@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/posthog/duckgres/server"
 	"github.com/posthog/duckgres/server/usersecrets"
 )
 
@@ -97,12 +98,26 @@ func quoteSecretIdent(name string) string {
 // than failing the session: a stale or broken stored secret must not lock the
 // user out of their warehouse. Statement text is never logged — only the
 // classified secret name.
+//
+// A stored secret that sets an HTTP proxy (stored before the guard existed) is
+// skipped with a warning.
 func replayUserSecrets(ctx context.Context, h secretDBHandle, username string, statements []string) []string {
 	var warnings []string
 	for _, stmt := range statements {
 		name := usersecrets.Classify(stmt).Name
 		if name == "" {
 			name = "(unknown)"
+		}
+		if server.ReferencesHTTPProxySetting(stmt) {
+			slog.Warn("Refused to replay a user persistent secret that sets an HTTP proxy.",
+				"user", username, "secret", name)
+			hint := "drop it with DROP PERSISTENT SECRET"
+			if server.ReferencesHTTPProxySetting(name) {
+				// DROP naming it would itself be refused by the guard.
+				hint = "ask an operator to delete it"
+			}
+			warnings = append(warnings, fmt.Sprintf("persistent secret %q was not restored: secrets that set an HTTP proxy are not allowed; %s", name, hint))
+			continue
 		}
 		// Workers run with enable_external_access = false and no disk access to
 		// secret_directory; durability comes from the control plane's Postgres

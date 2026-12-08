@@ -3,6 +3,7 @@
 package controlplane
 
 import (
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -321,6 +322,10 @@ var impersonationPIDSeq atomic.Int32
 const maxImpersonationRows = 5000
 
 func (im *impersonator) Impersonate(c *gin.Context, org, username, sql string, allowWrite bool) (*admin.QueryResult, error) {
+	// Impersonation runs on the org's worker, so it gets the client guard too.
+	if server.ReferencesHTTPProxySetting(sql) {
+		return nil, errors.New("statements that reference the HTTP proxy settings are not allowed")
+	}
 	stack, ok := im.router.StackForOrg(org)
 	if !ok {
 		return nil, fmt.Errorf("unknown or inactive org %q", org)

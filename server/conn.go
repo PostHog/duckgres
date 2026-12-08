@@ -1491,6 +1491,12 @@ func (c *clientConn) handleQuery(body []byte) (retErr error) {
 		_ = c.flushWriter()
 		return nil
 	}
+	if err := c.checkClientHTTPProxyOverride(query); err != nil {
+		c.sendError("ERROR", "42501", err.Error())
+		_ = c.writeReadyForQuery(c.txStatus)
+		_ = c.flushWriter()
+		return nil
+	}
 
 	// Redacted form for everything observable (pg_stat_activity, spans,
 	// logs): CREATE SECRET option lists carry credential material.
@@ -1648,6 +1654,13 @@ func (c *clientConn) handleQuery(body []byte) (retErr error) {
 	if err != nil {
 		// Transform error - send error to client
 		c.sendError("ERROR", "42601", fmt.Sprintf("syntax error: %v", err))
+		_ = c.writeReadyForQuery(c.txStatus)
+		_ = c.flushWriter()
+		return nil
+	}
+	// Recheck after transpiling, which decodes U& escapes.
+	if err := c.checkClientHTTPProxyOverride(result.SQL); err != nil {
+		c.sendError("ERROR", "42501", err.Error())
 		_ = c.writeReadyForQuery(c.txStatus)
 		_ = c.flushWriter()
 		return nil

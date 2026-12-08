@@ -8,11 +8,13 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/posthog/duckgres/internal/egress"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
@@ -46,11 +48,15 @@ const (
 // talks to this listener while caching is enabled. The router either forwards
 // to the node daemon or directly to the signed S3 URL, so a daemon crash cannot
 // strand an in-flight session behind a dead hostPort.
+//
+// The direct path dials tenant-chosen URLs, so it applies the node daemon's
+// rules: public addresses only (directPolicy) and CONNECT to port 443 only.
 type cacheProxyRouter struct {
 	cacheURL     *url.URL
 	directUseTLS bool
 	cacheClient  *http.Client
 	directClient *http.Client
+	directPolicy *egress.Policy
 
 	mu   sync.RWMutex
 	mode cacheProxyMode
@@ -98,16 +104,22 @@ func newCacheProxyRouter(cacheAddr string, directUseTLS bool) *cacheProxyRouter 
 	return newCacheProxyRouterWithTransport(cacheAddr, directUseTLS, cacheProxyTransportConfig{})
 }
 
+// defaultDirectAllowedPrefixes seeds directPolicy: nil in production; tests
+// allow loopback in TestMain for their httptest origins.
+var defaultDirectAllowedPrefixes []netip.Prefix
+
 func newCacheProxyRouterWithTransport(cacheAddr string, directUseTLS bool, cfg cacheProxyTransportConfig) *cacheProxyRouter {
 	cfg = normalizeCacheProxyTransportConfig(cfg)
 	cacheURL := &url.URL{Scheme: "http", Host: cacheAddr}
+	directPolicy := &egress.Policy{AllowedPrefixes: defaultDirectAllowedPrefixes}
 	router := &cacheProxyRouter{
 		cacheURL:     cacheURL,
 		directUseTLS: directUseTLS,
-		cacheClient:  &http.Client{Transport: newCacheProxyTransport(cacheURL, cfg)},
+		cacheClient:  &http.Client{Transport: newCacheProxyTransport(cacheURL, cfg, nil)},
 		// Never inherit HTTP_PROXY here: bypass must not accidentally route back
 		// through another proxy when the node-local cache daemon is unhealthy.
-		directClient: &http.Client{Transport: newCacheProxyTransport(nil, cfg)},
+		directClient: &http.Client{Transport: newCacheProxyTransport(nil, cfg, directPolicy)},
+		directPolicy: directPolicy,
 		mode:         cacheProxyModeBypassed,
 	}
 	recordCacheProxyMode(router.mode)
@@ -130,8 +142,12 @@ func normalizeCacheProxyTransportConfig(cfg cacheProxyTransportConfig) cacheProx
 	return cfg
 }
 
-func newCacheProxyTransport(proxyURL *url.URL, cfg cacheProxyTransportConfig) *http.Transport {
+// newCacheProxyTransport checks a non-nil policy on every dialed address.
+func newCacheProxyTransport(proxyURL *url.URL, cfg cacheProxyTransportConfig, policy *egress.Policy) *http.Transport {
 	dialer := &net.Dialer{Timeout: cfg.dialTimeout}
+	if policy != nil {
+		dialer.Control = policy.Control
+	}
 	return &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DialContext:           dialer.DialContext,
@@ -249,6 +265,9 @@ func (r *cacheProxyRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				copyProxyResponse(w, resp)
 				return
 			}
+			if writeDirectRefusal(w, req, "forward", err) {
+				return
+			}
 		}
 		http.Error(w, "cache proxy unavailable: "+err.Error(), http.StatusBadGateway)
 		return
@@ -257,6 +276,9 @@ func (r *cacheProxyRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	cacheProxyBypassedOperationsTotal.WithLabelValues(cacheProxyBypassReasonRuntimeUnavailable).Inc()
 	resp, err := r.directClient.Do(cloneProxyRequest(req, r.directUsesTLS()))
 	if err != nil {
+		if writeDirectRefusal(w, req, "forward", err) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -299,6 +321,20 @@ func isHopByHopHeader(key string) bool {
 	}
 }
 
+// writeDirectRefusal answers a policy refusal with 403 and reports whether
+// err was one.
+func writeDirectRefusal(w http.ResponseWriter, req *http.Request, path string, err error) bool {
+	var ae *egress.AddressError
+	if !errors.As(err, &ae) {
+		return false
+	}
+	cacheProxyDirectRefusalsTotal.WithLabelValues(path).Inc()
+	slog.Warn("Cache-proxy router refused a direct destination.",
+		"path", path, "method", req.Method, "target", req.Host, "address", ae.Address, "reason", ae.Reason)
+	http.Error(w, "destination address not allowed", http.StatusForbidden)
+	return true
+}
+
 func isCacheProxyUnavailable(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) {
 		return true
@@ -333,8 +369,18 @@ func (r *cacheProxyRouter) handleConnect(w http.ResponseWriter, req *http.Reques
 			}
 		}
 	}
-	conn, err := net.DialTimeout("tcp", target, cacheProxyProbeTimeout)
+	if _, port, err := net.SplitHostPort(target); err != nil || port != "443" {
+		cacheProxyDirectRefusalsTotal.WithLabelValues("connect").Inc()
+		slog.Warn("Cache-proxy router refused a direct CONNECT target.", "target", target, "reason", "port is not 443")
+		http.Error(w, "CONNECT target not allowed", http.StatusForbidden)
+		return
+	}
+	dialer := net.Dialer{Timeout: cacheProxyProbeTimeout, Control: r.directPolicy.Control}
+	conn, err := dialer.Dial("tcp", target)
 	if err != nil {
+		if writeDirectRefusal(w, req, "connect", err) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}

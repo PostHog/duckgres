@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/posthog/duckgres/internal/egress"
 	"io"
 	"log/slog"
 	"net"
@@ -1565,13 +1566,14 @@ func TestHandleConnectRefused(t *testing.T) {
 	defer restore()
 
 	proxy := newTestProxy(t)
+	proxy.setOriginAddressPolicy(&egress.Policy{}) // production policy: no loopback exception
 	dialed := false
 	proxy.connectDial = func(_, _ string, _ time.Duration) (net.Conn, error) {
 		dialed = true
 		return nil, fmt.Errorf("must not be called")
 	}
 
-	for _, target := range []string{"worker:8816", "169.254.169.254:80", "127.0.0.1:443"} {
+	for _, target := range []string{"worker:8816", "169.254.169.254:80", "127.0.0.1:443", "172.16.5.4:443", "10.0.0.10:443"} {
 		req := httptest.NewRequest(http.MethodConnect, "//"+target, nil)
 		req.Host = target
 		rec := httptest.NewRecorder()
