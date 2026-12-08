@@ -169,6 +169,31 @@ func TestCheckBlockedFunctionsRejectsAttacks(t *testing.T) {
 			want:  "query",
 		},
 		{
+			name:  "json_execute_serialized_sql dynamic SQL",
+			query: "SELECT * FROM json_execute_serialized_sql(replace(json_serialize_sql('SELECT 1')::VARCHAR, 'a', 'b'))",
+			want:  "json_execute_serialized_sql",
+		},
+		{
+			name:  "json_execute_serialized_sql via PRAGMA",
+			query: "PRAGMA json_execute_serialized_sql('{}')",
+			want:  "json_execute_serialized_sql",
+		},
+		{
+			name:  "blocked call in INSERT ... SELECT into a postgres_ table",
+			query: "INSERT INTO postgres_events (id) SELECT id FROM postgres_scan('host=shard-001-pooler', 'public', 't')",
+			want:  "postgres_scan",
+		},
+		{
+			name:  "blocked call in CREATE TABLE AS",
+			query: "CREATE TABLE postgres_copy AS SELECT * FROM postgres_query('host=shard-001-pooler', 'SELECT 1')",
+			want:  "postgres_query",
+		},
+		{
+			name:  "COPY of a blocked call to STDOUT is rewritten to SELECT * FROM it",
+			query: "COPY postgres_scan('host=shard-001-pooler', 'public', 't') TO STDOUT",
+			want:  "postgres_scan",
+		},
+		{
 			name:  "PostgreSQL unicode escaped identifier",
 			query: `SELECT * FROM U&"\0072ead_blob"('/etc/hostname')`,
 			want:  "read_blob",
@@ -262,6 +287,26 @@ func TestCheckBlockedFunctionsAllowsLegitimateSQL(t *testing.T) {
 		{
 			name:  "read_parquet on s3",
 			query: "SELECT count(*) FROM read_parquet('s3://my-bucket/events/*.parquet')",
+		},
+		{
+			name:  "create table with postgres_ prefix",
+			query: "CREATE TABLE postgres_events (id INT, label VARCHAR)",
+		},
+		{
+			name:  "create table if not exists with qualified postgres_ prefix",
+			query: "CREATE TABLE IF NOT EXISTS ducklake.main.postgres_orders (id INT)",
+		},
+		{
+			name:  "insert into postgres_ table with column list",
+			query: "INSERT INTO main.postgres_events (id, label) VALUES (1, 'one')",
+		},
+		{
+			name:  "select from postgres_ table",
+			query: "SELECT count(*) FROM postgres_events WHERE id IN (1, 2)",
+		},
+		{
+			name:  "json_serialize_sql without execution",
+			query: "SELECT json_serialize_sql('SELECT 1')",
 		},
 		{
 			name:  "USE and SET",

@@ -24,17 +24,39 @@ var runtimeAllowedCloudPrefixes = []string{
 }
 
 // runtimeAllowedConfigs are the only DuckDB configuration options that remain
-// writable after lock_configuration = true. They are session-scoped in DuckDB
-// (SET GLOBAL is rejected), so shared-warm workers must re-apply them on fresh
-// session connections after evictConnFromPool (see server.ApplyProfilingSettings).
-// Leaving profiling_output here cannot be abused to write arbitrary files
-// because enable_external_access = false restricts file access to allowed_paths
-// and allowed_directories.
+// writable after lock_configuration = true.
+//
+// The profiling keys are session-scoped in DuckDB (SET GLOBAL is rejected), so
+// shared-warm workers must re-apply them on fresh session connections after
+// evictConnFromPool (see server.ApplyProfilingSettings). Leaving
+// profiling_output here cannot be abused to write arbitrary files because
+// enable_external_access = false restricts file access to allowed_paths and
+// allowed_directories.
+//
+// memory_limit and threads MUST stay writable: the worker applies the
+// per-session limits the control plane hands it AFTER the lockdown
+// (SessionPool.CreateSession), and the control-plane MemoryRebalancer re-sets
+// them over the session connection for the life of the worker. Locking them
+// would silently pin every session to the warmup defaults. A client that
+// raises them can only starve or OOM its own worker, which is bounded by the
+// pod's cgroup, exactly as before the lockdown.
+//
+// preserve_insertion_order and partitioned_write_flush_threshold are write
+// tuning knobs that production clients set per session before bulk loads. They
+// change execution strategy only; neither touches the filesystem, the network,
+// extensions or credentials.
+//
+// Everything else stays locked. Add a key here only if it cannot widen file,
+// network, extension, secret or configuration access.
 var runtimeAllowedConfigs = []string{
 	"enable_profiling",
 	"profiling_mode",
 	"profiling_coverage",
 	"profiling_output",
+	"memory_limit",
+	"threads",
+	"preserve_insertion_order",
+	"partitioned_write_flush_threshold",
 }
 
 // CopySpoolDir returns the dedicated directory where COPY FROM STDIN spools

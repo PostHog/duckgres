@@ -19,11 +19,17 @@ func (e *BlockedFunctionError) Error() string {
 	return fmt.Sprintf("permission denied: function %q is disabled", e.Function)
 }
 
+// json_execute_serialized_sql runs a statement from its JSON serialization, so
+// a caller can assemble any blocked function name with string functions and
+// never spell it in the submitted SQL. It is the same dynamic-SQL escape as
+// query() and has to be blocked with it: DuckDB does not gate postgres_scan on
+// enable_external_access, so this text check is the only barrier for it.
 var globallyBlockedFunctionNames = map[string]struct{}{
-	"query":                {},
-	"read_blob":            {},
-	"read_postgres_binary": {},
-	"read_text":            {},
+	"json_execute_serialized_sql": {},
+	"query":                       {},
+	"read_blob":                   {},
+	"read_postgres_binary":        {},
+	"read_text":                   {},
 }
 
 func isGloballyBlockedFunction(name string) bool {
@@ -37,7 +43,7 @@ func isGloballyBlockedFunction(name string) bool {
 // CheckBlockedFunctions rejects SQL that calls any globally disabled DuckDB
 // function (postgres_scan, postgres_scan_pushdown, postgres_query,
 // postgres_execute, postgres_attach, postgres_configure_pool, read_blob,
-// read_text, read_postgres_binary, query).
+// read_text, read_postgres_binary, query, json_execute_serialized_sql).
 //
 // This gate runs for ALL clients — including root, service-credential, and
 // passthrough connections — before transpilation or execution. It uses two
@@ -122,8 +128,9 @@ func scanBlockedFunctionCalls(sql string) error {
 	i := 0
 	n := len(sql)
 	// prevWord holds the previous non-dot significant token (uppercased) to
-	// avoid false positives on table/CTE declarations named "query" (e.g.
-	// CREATE TABLE public.query (id INT) or INSERT INTO query (id) VALUES (1)).
+	// avoid false positives on table/CTE declarations that share a blocked
+	// name (e.g. CREATE TABLE public.query (id INT) or
+	// INSERT INTO postgres_events (id) VALUES (1)).
 	prevWord := ""
 	prevBeforeDot := ""
 	lastWasDot := false
@@ -198,7 +205,7 @@ func scanBlockedFunctionCalls(sql string) error {
 					if lastWasDot {
 						contextWord = prevBeforeDot
 					}
-					if lower != "query" || !isQueryNonCallContext(sql, contextWord, parenIdx) {
+					if !isRelationDeclarationContext(sql, contextWord, parenIdx) {
 						return &BlockedFunctionError{Function: lower}
 					}
 				}
@@ -227,7 +234,7 @@ func scanBlockedFunctionCalls(sql string) error {
 					if lastWasDot {
 						contextWord = prevBeforeDot
 					}
-					if lower != "query" || !isQueryNonCallContext(sql, contextWord, parenIdx) {
+					if !isRelationDeclarationContext(sql, contextWord, parenIdx) {
 						return &BlockedFunctionError{Function: lower}
 					}
 				}
@@ -261,10 +268,17 @@ func scanBlockedFunctionCalls(sql string) error {
 	return nil
 }
 
-// isQueryNonCallContext distinguishes DDL/DML/CTE declarations named "query"
-// (e.g. CREATE TABLE query (id INT), INSERT INTO query (id) VALUES (1),
-// WITH query (a) AS (...)) from calls to DuckDB's query('...') table function.
-func isQueryNonCallContext(sql, prevWord string, parenIdx int) bool {
+// isRelationDeclarationContext distinguishes relations and CTEs whose name
+// collides with a blocked function (CREATE TABLE postgres_events (id INT),
+// INSERT INTO query (id) VALUES (1), WITH query (a) AS (...)) from calls to
+// that function. It applies to every blocked name: the postgres_ prefix in
+// particular matches ordinary tables imported from Postgres sources.
+//
+// Each keyword here is one the grammar follows with a relation name, never
+// with a function call, so a real call cannot hide behind it. COPY is
+// deliberately absent: conn_copy.go rewrites `COPY <x> TO STDOUT` into
+// `SELECT * FROM <x>`, which would turn an exempt name back into a call.
+func isRelationDeclarationContext(sql, prevWord string, parenIdx int) bool {
 	switch prevWord {
 	case "TABLE", "VIEW", "INTO", "EXISTS", "INDEX", "WITH", "RECURSIVE", "MATERIALIZED":
 		return true

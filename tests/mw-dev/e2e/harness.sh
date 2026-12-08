@@ -1677,7 +1677,7 @@ runtime_lockdown() { # org password
     "SET GLOBAL disabled_filesystems = ''" \
     "SET GLOBAL enable_external_access = true" \
     "SET GLOBAL lock_configuration = false" \
-    "SET memory_limit = '100GB'"; do
+    "SET s3_endpoint = '169.254.169.254'"; do
     if out="$(pg_try "$1" "$2" ducklake "$stmt")"; then
       fail "$1 $stmt succeeded; configuration must be locked"
     fi
@@ -1686,6 +1686,10 @@ runtime_lockdown() { # org password
       *) fail "$1 $stmt failed for an unexpected reason: $out" ;;
     esac
   done
+
+  # Session tuning the control plane and real clients set after the lockdown.
+  pg "$1" "$2" ducklake "SET preserve_insertion_order TO FALSE; SET threads = 2; SET memory_limit = '1GB';" >/dev/null \
+    || fail "$1 allowlisted session settings were rejected under lock_configuration"
 
   for stmt in \
     "SELECT * FROM read_csv_auto('/proc/1/environ')" \
@@ -1709,6 +1713,7 @@ runtime_lockdown() { # org password
     "SELECT * FROM postgres_scan_pushdown('host=shard-001-pooler', 'pg_catalog', 'pg_roles')" \
     "SELECT * FROM postgres_query('host=shard-001-pooler', 'SELECT 1')" \
     "CALL postgres_execute('host=shard-001-pooler', 'SELECT 1')" \
+    "SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT 1'))" \
     "SELECT * FROM query('SELECT 1')"; do
     if out="$(pg_try "$1" "$2" ducklake "$stmt")"; then
       fail "$1 $stmt succeeded; blocked function must be refused"

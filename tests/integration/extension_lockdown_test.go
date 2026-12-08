@@ -93,7 +93,7 @@ func TestRuntimeLockdownAndBlockedFunctionsOverPGWire(t *testing.T) {
 		"SET GLOBAL enable_external_access = true",
 		"SET GLOBAL lock_configuration = false",
 		"SET GLOBAL allow_unredacted_secrets = true",
-		"SET memory_limit = '100GB'",
+		"SET s3_endpoint = '169.254.169.254'",
 	} {
 		_, err := db.Exec(stmt)
 		if err == nil {
@@ -101,6 +101,30 @@ func TestRuntimeLockdownAndBlockedFunctionsOverPGWire(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "the configuration has been locked") {
 			t.Fatalf("%q failed for unexpected reason: %v", stmt, err)
+		}
+	}
+
+	// Session tuning that real clients and the control plane rely on stays
+	// writable (runtimeAllowedConfigs).
+	for _, stmt := range []string{
+		"SET preserve_insertion_order TO FALSE",
+		"SET partitioned_write_flush_threshold TO 65536",
+		"SET threads = 2",
+		"SET memory_limit = '1GB'",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%q failed over pgwire; allowlisted session settings must stay writable: %v", stmt, err)
+		}
+	}
+
+	// A table whose name shares the blocked postgres_ prefix is not a call.
+	for _, stmt := range []string{
+		"CREATE TABLE postgres_lockdown_events (id INT, label VARCHAR)",
+		"INSERT INTO postgres_lockdown_events (id, label) VALUES (1, 'one')",
+		"DROP TABLE postgres_lockdown_events",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%q failed over pgwire; relation names must not trip the function gate: %v", stmt, err)
 		}
 	}
 
@@ -133,6 +157,7 @@ func TestRuntimeLockdownAndBlockedFunctionsOverPGWire(t *testing.T) {
 		"WITH x AS (SELECT * FROM system.main.ReAd_BlOb('/etc/hostname')) SELECT * FROM x",
 		"FROM postgres_scan('host=shard-001-pooler', 'pg_catalog', 'pg_roles')",
 		"SELECT * FROM query('SELECT 1')",
+		"SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT 1'))",
 	} {
 		_, err := db.Exec(stmt)
 		if err == nil {

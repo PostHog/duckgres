@@ -63,8 +63,7 @@ func TestCreateDBConnectionRuntimeLockdown(t *testing.T) {
 		"SET GLOBAL allow_community_extensions = true",
 		"SET allow_unredacted_secrets = true",
 		"SET custom_extension_repository = 'http://evil.example/'",
-		"SET memory_limit = '100GB'",
-		"SET threads = 64",
+		"SET s3_endpoint = '169.254.169.254'",
 		"SET allowed_directories = ['/']",
 		"SET allowed_paths = ['/etc/passwd']",
 		"SET allowed_configs = ['memory_limit']",
@@ -119,6 +118,8 @@ func TestCreateDBConnectionRuntimeLockdown(t *testing.T) {
 		"USE memory",
 		"SET search_path = 'main,memory.main'",
 		"SET VARIABLE test_var = 'ok'",
+		"SET preserve_insertion_order TO FALSE",
+		"SET partitioned_write_flush_threshold TO 65536",
 		"CREATE TABLE t_ok (id INT, name VARCHAR)",
 		"BEGIN",
 		"INSERT INTO t_ok VALUES (1, 'hello')",
@@ -152,6 +153,35 @@ func TestCreatePassthroughDBConnectionRuntimeLockdown(t *testing.T) {
 	}
 	if _, err := db.Exec("SET enable_external_access = true"); err == nil {
 		t.Fatal("SET enable_external_access = true succeeded on passthrough DB")
+	}
+}
+
+// The worker applies per-session memory_limit/threads after the lockdown and
+// the control-plane rebalancer keeps re-setting them. A lock that swallowed
+// those SETs would pin every session to the warmup defaults with only a
+// warning in the log, so assert the values actually change.
+func TestRuntimeLockdownKeepsSessionResourceLimitsWritable(t *testing.T) {
+	db := openRuntimeLockedDB(t, Config{})
+	db.SetMaxOpenConns(1)
+
+	for _, stmt := range []string{"SET memory_limit = '512MiB'", "SET threads = 3"} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%q failed after runtime lockdown: %v", stmt, err)
+		}
+	}
+	setting := func(name string) string {
+		t.Helper()
+		var v string
+		if err := db.QueryRow("SELECT value FROM duckdb_settings() WHERE name = '" + name + "'").Scan(&v); err != nil {
+			t.Fatalf("read duckdb_settings() %s: %v", name, err)
+		}
+		return v
+	}
+	if threads := setting("threads"); threads != "3" {
+		t.Errorf("threads = %q after SET threads = 3, want 3", threads)
+	}
+	if memory := setting("memory_limit"); !strings.Contains(memory, "512") {
+		t.Errorf("memory_limit = %q after SET memory_limit = '512MiB', want 512 MiB", memory)
 	}
 }
 
