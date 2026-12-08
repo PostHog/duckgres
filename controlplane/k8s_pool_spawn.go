@@ -632,11 +632,13 @@ func (p *K8sWorkerPool) workerPodEnv(secretName string, workerResources corev1.R
 
 	// Any flag the worker reads at startup must be mirrored through explicitly
 	// or setting it on the CP deployment silently does nothing on workers.
-	if disabled, err := strconv.ParseBool(os.Getenv("DUCKGRES_DISABLE_PARQUET_PREFETCHING")); err == nil && disabled {
-		env = append(env, corev1.EnvVar{
-			Name:  "DUCKGRES_DISABLE_PARQUET_PREFETCHING",
-			Value: "true",
-		})
+	for _, key := range []string{
+		"DUCKGRES_DISABLE_PARQUET_PREFETCHING",
+		"DUCKGRES_DISABLE_EXTENSION_LOCKDOWN",
+	} {
+		if disabled, err := strconv.ParseBool(os.Getenv(key)); err == nil && disabled {
+			env = append(env, corev1.EnvVar{Name: key, Value: "true"})
+		}
 	}
 
 	// Cached named PostHog log env from the CP pod spec (secretKeyRef stays
