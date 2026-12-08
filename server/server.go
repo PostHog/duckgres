@@ -235,11 +235,8 @@ type Config struct {
 	AlwaysDuckLake bool
 
 	// BlockClientHTTPProxyChanges rejects client statements that reference
-	// DuckDB's HTTP proxy settings (SET/PRAGMA http_proxy*, an HTTP secret's
-	// HTTP_PROXY option) with 42501. The remote backend sets it: worker httpfs
-	// traffic must leave through the node-local cache proxy, and clearing or
-	// replacing the proxy would send it straight out of the worker pod. See
-	// checkClientHTTPProxyOverride.
+	// the HTTP proxy settings with 42501 (checkClientHTTPProxyOverride). Set
+	// by the remote backend.
 	BlockClientHTTPProxyChanges bool
 
 	// Graceful shutdown timeout (default: 30s)

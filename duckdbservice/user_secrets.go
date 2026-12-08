@@ -99,10 +99,8 @@ func quoteSecretIdent(name string) string {
 // user out of their warehouse. Statement text is never logged — only the
 // classified secret name.
 //
-// A stored secret that sets an HTTP proxy is skipped with a warning: it would
-// send this session's httpfs requests past the cache proxy. The control plane
-// refuses to create one now (server/http_proxy_guard.go), so only a secret
-// stored before that guard existed reaches this check.
+// A stored secret that sets an HTTP proxy (stored before the guard existed) is
+// skipped with a warning.
 func replayUserSecrets(ctx context.Context, h secretDBHandle, username string, statements []string) []string {
 	var warnings []string
 	for _, stmt := range statements {

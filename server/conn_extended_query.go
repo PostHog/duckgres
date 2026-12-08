@@ -190,7 +190,7 @@ func (c *clientConn) handleParse(body []byte) {
 		c.observeExtendedParseQueryError(transformErrorSQLState(result.Error), result.Error.Error())
 		return
 	}
-	// Same post-transpile check as the simple-query path.
+	// Recheck after transpiling, which decodes U& escapes.
 	if err := c.checkClientHTTPProxyOverride(result.SQL); err != nil {
 		c.observeExtendedParseQueryError("42501", err.Error())
 		return

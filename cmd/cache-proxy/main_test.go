@@ -6,10 +6,7 @@ import (
 	"testing"
 )
 
-// The package tests run their origins as httptest servers on loopback, which
-// the production origin address policy refuses. Let proxies built by
-// NewCacheProxy in tests reach them; egress_test.go installs a strict policy
-// wherever it tests the refusal itself.
+// Allow loopback httptest origins; egress_test.go installs the strict policy.
 func TestMain(m *testing.M) {
 	defaultOriginAllowedPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("127.0.0.0/8"),

@@ -322,8 +322,7 @@ var impersonationPIDSeq atomic.Int32
 const maxImpersonationRows = 5000
 
 func (im *impersonator) Impersonate(c *gin.Context, org, username, sql string, allowWrite bool) (*admin.QueryResult, error) {
-	// The same HTTP-proxy guard client connections get: impersonation runs on
-	// the org's own worker, so it must not be a way around it.
+	// Impersonation runs on the org's worker, so it gets the client guard too.
 	if server.ReferencesHTTPProxySetting(sql) {
 		return nil, errors.New("statements that reference the HTTP proxy settings are not allowed")
 	}

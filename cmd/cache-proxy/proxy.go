@@ -50,10 +50,8 @@ type CacheProxy struct {
 	client  *http.Client
 	flights singleFlight
 
-	// connectDial dials CONNECT tunnel targets. In production it is
-	// newConnectDialer's dialer, which applies the origin address policy; tests
-	// replace it where an allowed target (port 443, non-local hostname) cannot
-	// resolve to a real listener.
+	// connectDial dials CONNECT targets with the origin address policy; tests
+	// replace it where an allowed target cannot resolve to a real listener.
 	connectDial func(network, addr string, timeout time.Duration) (net.Conn, error)
 
 	originTimeout             time.Duration
@@ -70,16 +68,12 @@ type CacheProxy struct {
 	cacheHostSuffixes []string
 
 	// connectAllowedSuffixes optionally bounds CONNECT tunnel targets. When
-	// non-empty, the target hostname must equal one of these suffixes or be a
-	// subdomain of one (hostMatchesSuffix, the same rule as
-	// cacheHostSuffixes). Empty means any hostname on port 443 is allowed; the
-	// port rule and the origin address policy always apply. See
-	// connectRefusalReason.
+	// non-empty, the target hostname must match one (hostMatchesSuffix). Empty
+	// means any hostname on port 443; the port rule and the origin address
+	// policy always apply. See connectRefusalReason.
 	connectAllowedSuffixes []string
 
-	// originPolicy bounds the addresses every origin connection may dial, on
-	// both the forward path (client) and the CONNECT path (connectDial). See
-	// egress.go.
+	// originPolicy is applied by client and connectDial (egress.go).
 	originPolicy *egress.Policy
 
 	// blockMode, blockSize, and maxSpanBlocks configure the block-aligned
@@ -180,11 +174,9 @@ func NewCacheProxy(store *DiskCache, peers *PeerManager, cacheHostSuffixes []str
 	return p
 }
 
-// defaultOriginAllowedPrefixes seeds the address policy of every new proxy.
-// It is nil in the binary, so a new proxy refuses all non-public origins until
-// main applies ORIGIN_ALLOWED_PRIVATE_CIDRS. The package tests set it to
-// loopback in TestMain because their origins are httptest servers on
-// 127.0.0.1; tests that exercise the refusal install their own policy.
+// defaultOriginAllowedPrefixes seeds each new proxy's policy: nil in the
+// binary (main applies ORIGIN_ALLOWED_PRIVATE_CIDRS); tests allow loopback in
+// TestMain for their httptest origins.
 var defaultOriginAllowedPrefixes []netip.Prefix
 
 // How long a peer's /cache/get (or a local wait on a peer's in-flight fill)
@@ -336,9 +328,7 @@ func (p *CacheProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 // connectAllowedSuffixes is configured the hostname must also match one of
 // its suffixes.
 //
-// A hostname is only checked as a string here. Where it resolves is checked
-// when the tunnel is dialed: connectDial carries the origin address policy,
-// which sees the resolved address of every connection attempt (egress.go).
+// A hostname's resolved address is checked when connectDial dials it.
 func (p *CacheProxy) connectRefusalReason(target string) string {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {

@@ -262,10 +262,7 @@ func main() {
 	proxy.maxSpanBlocks = maxSpanBlocks
 	proxy.connectAllowedSuffixes = connectAllowedSuffixes
 
-	// Comma-separated CIDRs an origin may resolve to even though they are not
-	// public (an S3 interface VPC endpoint, an in-cluster MinIO). Empty in
-	// production: every origin connection must reach a public address. See
-	// egress.go.
+	// Non-public CIDRs origins may still reach (see README); empty in production.
 	allowedPrivate, err := parseAllowedPrivateCIDRs(os.Getenv("ORIGIN_ALLOWED_PRIVATE_CIDRS"))
 	if err != nil {
 		slog.Error("Invalid origin address policy.", "error", err)

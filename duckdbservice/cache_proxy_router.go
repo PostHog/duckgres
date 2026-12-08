@@ -49,11 +49,8 @@ const (
 // to the node daemon or directly to the signed S3 URL, so a daemon crash cannot
 // strand an in-flight session behind a dead hostPort.
 //
-// The direct path carries tenant-chosen URLs too (DuckDB's http_proxy points
-// here), so it applies the same destination rules as the node daemon: public
-// addresses only (directPolicy, checked on every dialed address) and CONNECT to
-// port 443 only. The daemon-bound path dials the node's own address and is not
-// subject to them.
+// The direct path dials tenant-chosen URLs, so it applies the node daemon's
+// rules: public addresses only (directPolicy) and CONNECT to port 443 only.
 type cacheProxyRouter struct {
 	cacheURL     *url.URL
 	directUseTLS bool
@@ -107,10 +104,8 @@ func newCacheProxyRouter(cacheAddr string, directUseTLS bool) *cacheProxyRouter 
 	return newCacheProxyRouterWithTransport(cacheAddr, directUseTLS, cacheProxyTransportConfig{})
 }
 
-// defaultDirectAllowedPrefixes seeds each router's direct-path policy. It is
-// nil in production, so direct requests reach public addresses only. The
-// package tests set it to loopback in TestMain because their origins are
-// httptest servers; tests of the refusal install a strict policy themselves.
+// defaultDirectAllowedPrefixes seeds directPolicy: nil in production; tests
+// allow loopback in TestMain for their httptest origins.
 var defaultDirectAllowedPrefixes []netip.Prefix
 
 func newCacheProxyRouterWithTransport(cacheAddr string, directUseTLS bool, cfg cacheProxyTransportConfig) *cacheProxyRouter {
@@ -147,8 +142,7 @@ func normalizeCacheProxyTransportConfig(cfg cacheProxyTransportConfig) cacheProx
 	return cfg
 }
 
-// newCacheProxyTransport builds a router transport. A non-nil policy is
-// checked on every address the transport dials (redirects included).
+// newCacheProxyTransport checks a non-nil policy on every dialed address.
 func newCacheProxyTransport(proxyURL *url.URL, cfg cacheProxyTransportConfig, policy *egress.Policy) *http.Transport {
 	dialer := &net.Dialer{Timeout: cfg.dialTimeout}
 	if policy != nil {
@@ -327,8 +321,8 @@ func isHopByHopHeader(key string) bool {
 	}
 }
 
-// writeDirectRefusal answers a direct request whose dial the address policy
-// refused with 403, and reports whether it did.
+// writeDirectRefusal answers a policy refusal with 403 and reports whether
+// err was one.
 func writeDirectRefusal(w http.ResponseWriter, req *http.Request, path string, err error) bool {
 	var ae *egress.AddressError
 	if !errors.As(err, &ae) {
@@ -375,7 +369,6 @@ func (r *cacheProxyRouter) handleConnect(w http.ResponseWriter, req *http.Reques
 			}
 		}
 	}
-	// Direct tunnel: the same rules the node daemon applies to CONNECT.
 	if _, port, err := net.SplitHostPort(target); err != nil || port != "443" {
 		cacheProxyDirectRefusalsTotal.WithLabelValues("connect").Inc()
 		slog.Warn("Cache-proxy router refused a direct CONNECT target.", "target", target, "reason", "port is not 443")

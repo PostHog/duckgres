@@ -521,8 +521,7 @@ func (c *clientConn) executeStatementInBatch(query string, index int) (errSent b
 func (c *clientConn) executeSingleStatement(query string) (errSent bool, fatalErr error) {
 	start := time.Now()
 
-	// The batch text was checked on entry; each statement is deparsed with
-	// escapes decoded, so check it again as the worker will see it.
+	// Recheck each deparsed (escape-decoded) statement of a batch.
 	if err := c.checkClientHTTPProxyOverride(query); err != nil {
 		c.sendError("ERROR", "42501", err.Error())
 		return true, nil

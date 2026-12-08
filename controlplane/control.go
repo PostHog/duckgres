@@ -495,10 +495,7 @@ func RunControlPlane(cfg ControlPlaneConfig) {
 	// DuckLake-aware transforms still run.
 	if cfg.WorkerBackend == "remote" {
 		cfg.AlwaysDuckLake = true
-		// Tenant SQL must not clear or replace the cache proxy that worker
-		// activation installs with SET GLOBAL http_proxy: doing so sends
-		// httpfs requests straight out of the worker pod, past the proxy's
-		// destination checks.
+		// Keep tenant SQL from clearing or replacing the worker's http_proxy.
 		cfg.BlockClientHTTPProxyChanges = true
 	}
 
