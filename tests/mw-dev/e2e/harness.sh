@@ -1645,8 +1645,8 @@ extension_lockdown() { # org password
 
   # duckgres runs a plain INSTALL as LOAD (server/conn_query_exec.go), so the
   # INSTALL-then-LOAD setup in PostHog's DuckLake copy workflows works for every
-  # bundled extension. delta and aws are bundled for those workflows.
-  for ext in ducklake httpfs delta aws; do
+  # bundled extension. delta is bundled for those workflows.
+  for ext in ducklake httpfs delta; do
     out="$(pg_try "$1" "$2" ducklake "INSTALL $ext; LOAD $ext")" || \
       fail "$1 INSTALL $ext; LOAD $ext failed on a locked worker: $out"
   done
