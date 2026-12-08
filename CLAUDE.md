@@ -194,6 +194,20 @@ DuckDB opens with `allow_unsigned_extensions=true` (DSN, `server.DuckDBDSN`) onl
 - Opt-out (env-only): `DUCKGRES_DISABLE_EXTENSION_LOCKDOWN=true`, propagated to K8s worker pods (`k8s_pool_spawn.go`) and process-isolation children (`ChildConfig`).
 - Tests: `server/extension_lockdown_test.go`, `TestChildConfigCarriesExtensionLockdownOptOut`, `TestK8sPool_SpawnWorkerPropagatesDisableExtensionLockdown`, `tests/integration/extension_lockdown_test.go` (per-PR, real pgwire); harness `extension_lockdown` (duckdb suite).
 
+## DuckDB Runtime Lockdown & Blocked Functions — LOAD-BEARING
+
+Always on (no opt-out flag). Runs after all server-side DB initialization (`ConfigureDBConnection`, `CreatePassthroughDBConnection`, and `ActivateDBConnection` for shared-warm workers whose `Warmup()` sets `Config.DeferLockdownUntilActivate = true` so DuckLake ATTACH + post-attach `SET`s finish first; `doCreateSession` refuses sessions until activation finishes):
+- `applyRuntimeLockdown` (`server/runtime_lockdown.go`, fail-closed) sets:
+  - `allowed_directories` to cloud object-store prefixes (`s3://`, `s3a://`, `s3n://`, `r2://`, `gcs://`, `gs://`, `az://`, `abfss://`) plus the private `CopySpoolDir` (`<DataDir>/copy_spool`, `0700`) used by `COPY FROM STDIN` (`server/conn_copy.go`, `duckdbservice/copy_from_stdin.go`) — never `/tmp`, `/etc`, `/proc`, `/var`, `/data/secrets`, or `http://`/`https://`.
+  - `allowed_paths` to `ProfilingOutputPath` (`/tmp/duckgres-profiling.json`) only.
+  - `disabled_filesystems = 'HTTPFileSystem'` (blocks `http://` and `https://` at the VFS layer, preventing IMDS/SSRF while keeping `S3FileSystem` working for DuckLake and user S3 buckets).
+  - `allowed_configs` to `enable_profiling`, `profiling_mode`, `profiling_coverage`, `profiling_output` (session-scoped keys `ApplyProfilingSettings` must re-apply on fresh connections after `evictConnFromPool`; `enable_external_access = false` still blocks writing outside `allowed_paths`).
+  - `enable_external_access = false` (blocks all unallowed local/remote file reads/writes, `COPY TO '/tmp/...'`, `ATTACH ... (TYPE POSTGRES)`, and further extension installs, while preserving internal `temp_directory` spilling and `FilePersistence` — unlike `disabled_filesystems = 'LocalFileSystem'`, which breaks spilling and crashes `duckdb_close()` with `SIGABRT` in `~TemporaryDirectoryHandle()`).
+  - `lock_configuration = true` (prevents client `SET`/`RESET` from mutating DuckDB configuration; `search_path`, `USE`, `SET VARIABLE`, and transpiler-intercepted PG `SET`s continue working).
+- User persistent secrets (`server/usersecrets.ToInMemoryDDL`) execute as in-memory `TEMPORARY` secrets on workers (`server/conn_user_secrets.go`, `duckdbservice/user_secrets.go`) while Postgres still persists the original `CREATE PERSISTENT SECRET` DDL, so `/data/secrets` is never written to or allowlisted.
+- `CheckBlockedFunctions` (`server/blocked_functions.go`) runs on EVERY client query (root, service credentials, passthrough, and project-scoped) at pgwire `handleQuery`/`handleParse` (`42501`) and as defense-in-depth at Flight SQL `GetFlightInfoStatement`/`DoPutCommandStatementUpdate` (`PermissionDenied`). Dual SQL-lexer + `pg_query` AST gate blocking all `postgres_*` functions (`postgres_scan`, `postgres_scan_pushdown`, `postgres_query`, `postgres_execute`, `postgres_attach`, `postgres_configure_pool`, …), `read_blob`, `read_text`, `read_postgres_binary`, and `query()` (prevents dynamic-SQL indirection).
+- Tests: `server/runtime_lockdown_test.go`, `server/blocked_functions_test.go`, `server/usersecrets/classify_test.go`, `duckdbservice/runtime_lockdown_test.go`, `tests/integration/extension_lockdown_test.go`, harness `runtime_lockdown`.
+
 ## Service Credentials — LOAD-BEARING
 
 Short-lived credentials for PostHog backend jobs, each its own `duckgres_service_grants` row (never `duckgres_org_users`), root-shaped at org level.

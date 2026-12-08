@@ -815,10 +815,27 @@ func (c *clientConn) handleCopyIn(query, upperQuery string) error {
 		return c.handleCopyInRemoteStreaming(ctx, query, sqlcore.CopyFromStdinRequest{SQLTemplate: copySQL}, false, copyStartTime, streamer)
 	}
 
-	// Create temp file upfront and stream data directly to it (avoids memory buffering).
-	// This approach leverages DuckDB's highly optimized CSV parser which handles
-	// type conversions automatically and can load millions of rows in seconds.
-	tmpFile, err := os.CreateTemp("", "duckgres-copy-*.csv")
+	// Create temp file upfront in the dedicated copy_spool directory (which is
+	// allowlisted under enable_external_access = false, unlike /tmp) and stream
+	// data directly to it (avoids memory buffering). This approach leverages
+	// DuckDB's highly optimized CSV parser which handles type conversions
+	// automatically and can load millions of rows in seconds.
+	var spoolDir string
+	if c.server != nil {
+		var dirErr error
+		spoolDir, dirErr = EnsureCopySpoolDir(c.server.cfg)
+		if dirErr != nil {
+			c.logger().Error("COPY FROM STDIN failed to create copy spool directory.", "error", dirErr)
+			errMsg := fmt.Sprintf("failed to create temp file: %v", dirErr)
+			c.sendError("ERROR", "58000", errMsg)
+			c.setTxError()
+			c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "58000", errMsg, "simple")
+			_ = c.writeReadyForQuery(c.txStatus)
+			_ = c.flushWriter()
+			return nil
+		}
+	}
+	tmpFile, err := os.CreateTemp(spoolDir, "duckgres-copy-*.csv")
 	if err != nil {
 		c.logger().Error("COPY FROM STDIN failed to create temp file.", "error", err)
 		errMsg := fmt.Sprintf("failed to create temp file: %v", err)

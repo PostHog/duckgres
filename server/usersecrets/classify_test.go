@@ -241,3 +241,54 @@ func TestNewCipherRejectsBadKeys(t *testing.T) {
 		t.Error("NewCipher with short key succeeded, want error")
 	}
 }
+
+func TestToInMemoryDDL(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "create persistent",
+			input: "CREATE PERSISTENT SECRET my_s3 (TYPE s3, KEY_ID 'k', SECRET 'PERSISTENT')",
+			want:  "CREATE TEMPORARY SECRET my_s3 (TYPE s3, KEY_ID 'k', SECRET 'PERSISTENT')",
+		},
+		{
+			name:  "create or replace persistent lowercase",
+			input: "create or replace persistent secret if not exists s1 (TYPE s3)",
+			want:  "create or replace TEMPORARY secret if not exists s1 (TYPE s3)",
+		},
+		{
+			name:  "leading comment preserved",
+			input: "/* hdr */ CREATE /* c */ PERSISTENT SECRET s1 (TYPE s3)",
+			want:  "/* hdr */ CREATE /* c */ TEMPORARY SECRET s1 (TYPE s3)",
+		},
+		{
+			name:  "drop persistent",
+			input: "DROP PERSISTENT SECRET IF EXISTS my_s3",
+			want:  "DROP TEMPORARY SECRET IF EXISTS my_s3",
+		},
+		{
+			name:  "temporary unchanged",
+			input: "CREATE TEMPORARY SECRET my_s3 (TYPE s3)",
+			want:  "CREATE TEMPORARY SECRET my_s3 (TYPE s3)",
+		},
+		{
+			name:  "plain create unchanged",
+			input: "CREATE SECRET my_s3 (TYPE s3)",
+			want:  "CREATE SECRET my_s3 (TYPE s3)",
+		},
+		{
+			name:  "non-secret unchanged",
+			input: "SELECT 'CREATE PERSISTENT SECRET'",
+			want:  "SELECT 'CREATE PERSISTENT SECRET'",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ToInMemoryDDL(tc.input); got != tc.want {
+				t.Errorf("ToInMemoryDDL(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}

@@ -621,6 +621,9 @@ func (h *FlightSQLHandler) GetFlightInfoStatement(ctx context.Context, cmd fligh
 	}()
 
 	query := cmd.GetQuery()
+	if err := server.CheckBlockedFunctions(query); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
 	var tx *sql.Tx
 	var txnKey string
 	var ttx *trackedTx
@@ -911,6 +914,9 @@ func (h *FlightSQLHandler) DoPutCommandStatementUpdate(ctx context.Context,
 	}
 
 	query := cmd.GetQuery()
+	if err := server.CheckBlockedFunctions(query); err != nil {
+		return 0, status.Error(codes.PermissionDenied, err.Error())
+	}
 	var endConnWork func()
 	if tx == nil && !isEmptyFlightQuery(query) {
 		var ok bool

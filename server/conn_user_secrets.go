@@ -127,7 +127,12 @@ func (c *clientConn) execUserSecretDDL(query string) (handled bool, tag string, 
 	upperQuery := strings.ToUpper(query)
 	cmdType := c.getCommandType(upperQuery)
 
-	_, execErr := c.executor.ExecContext(ctx, query)
+	// Workers run with enable_external_access = false and do NOT allow access
+	// to secret_directory on disk. Because the control plane's UserSecretManager
+	// persists the original statement in Postgres and replays it on every new
+	// session, execute the secret DDL as TEMPORARY (in-memory) on the worker.
+	execQuery := usersecrets.ToInMemoryDDL(query)
+	_, execErr := c.executor.ExecContext(ctx, execQuery)
 	if execErr != nil {
 		queryFinalErr = execErr
 		if st.Kind == usersecrets.KindDrop && isSecretNotFoundError(execErr) {

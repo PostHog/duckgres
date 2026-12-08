@@ -8,11 +8,13 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	pb "github.com/apache/arrow-go/v18/arrow/flight/gen/flight"
+	"github.com/posthog/duckgres/server"
 	"github.com/posthog/duckgres/server/flightclient"
 	"github.com/posthog/duckgres/server/pgbinary"
 	"github.com/posthog/duckgres/server/sqlcore"
@@ -119,7 +121,7 @@ func preparePostgresBinaryCopy(ctx context.Context, tmpPath string, databaseType
 	if err != nil {
 		return "", 0, func() {}, fmt.Errorf("reopen binary COPY spool: %w", err)
 	}
-	normalized, err := os.CreateTemp("", "duckgres-worker-copy-normalized-*.copy")
+	normalized, err := os.CreateTemp(filepath.Dir(tmpPath), "duckgres-worker-copy-normalized-*.copy")
 	if err != nil {
 		_ = source.Close()
 		return "", 0, func() {}, fmt.Errorf("create normalized binary COPY spool: %w", err)
@@ -194,7 +196,11 @@ func (h *FlightSQLHandler) doCopyFromStdin(
 			"copy-from-stdin: COPY SQL missing %q placeholder", flightclient.CopyFromStdinPathPlaceholder)
 	}
 
-	tmpFile, err := os.CreateTemp("", "duckgres-worker-copy-*.copy")
+	spoolDir, err := server.EnsureCopySpoolDir(h.pool.cfg)
+	if err != nil {
+		return status.Errorf(codes.Internal, "copy-from-stdin: create spool directory: %v", err)
+	}
+	tmpFile, err := os.CreateTemp(spoolDir, "duckgres-worker-copy-*.copy")
 	if err != nil {
 		return status.Errorf(codes.Internal, "copy-from-stdin: create tempfile: %v", err)
 	}

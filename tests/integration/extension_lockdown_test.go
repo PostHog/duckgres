@@ -26,9 +26,93 @@ func TestExtensionLockdownOverPGWire(t *testing.T) {
 			if err == nil {
 				t.Fatalf("SET GLOBAL %s = true succeeded; the lockdown must be one-way", setting)
 			}
-			if want := "Cannot change " + setting + " setting while database is running"; !strings.Contains(err.Error(), want) {
+			// With lock_configuration = true active, DuckDB rejects any SET
+			// with "the configuration has been locked" before the per-setting
+			// one-way check runs. Accept either DuckDB refusal.
+			if !strings.Contains(err.Error(), "Cannot change "+setting+" setting while database is running") &&
+				!strings.Contains(err.Error(), "the configuration has been locked") {
 				t.Fatalf("SET GLOBAL %s = true failed for an unexpected reason: %v", setting, err)
 			}
 		})
+	}
+}
+
+// TestRuntimeLockdownAndBlockedFunctionsOverPGWire verifies the runtime DuckDB
+// lockdown (lock_configuration, enable_external_access, disabled_filesystems)
+// and global SQL function block (postgres_scan*, postgres_query,
+// postgres_execute, read_blob, read_text, query) through the real pgwire path.
+func TestRuntimeLockdownAndBlockedFunctionsOverPGWire(t *testing.T) {
+	db := testHarness.DuckgresDB
+
+	for _, want := range []struct {
+		setting string
+		value   string
+	}{
+		{"lock_configuration", "true"},
+		{"enable_external_access", "false"},
+	} {
+		var got string
+		if err := db.QueryRow("SELECT value FROM duckdb_settings() WHERE name = '" + want.setting + "'").Scan(&got); err != nil {
+			t.Fatalf("read %s: %v", want.setting, err)
+		}
+		if got != want.value {
+			t.Fatalf("%s = %q over pgwire, want %q", want.setting, got, want.value)
+		}
+	}
+
+	// Configuration mutations must be rejected by lock_configuration.
+	for _, stmt := range []string{
+		"SET GLOBAL disabled_filesystems = ''",
+		"SET GLOBAL enable_external_access = true",
+		"SET GLOBAL lock_configuration = false",
+		"SET GLOBAL allow_unredacted_secrets = true",
+		"SET memory_limit = '100GB'",
+	} {
+		_, err := db.Exec(stmt)
+		if err == nil {
+			t.Fatalf("%q succeeded over pgwire; configuration must be locked", stmt)
+		}
+		if !strings.Contains(err.Error(), "the configuration has been locked") {
+			t.Fatalf("%q failed for unexpected reason: %v", stmt, err)
+		}
+	}
+
+	// Local filesystem and HTTP IMDS probes must be refused.
+	for _, stmt := range []string{
+		"SELECT * FROM read_csv_auto('/etc/hostname')",
+		"SELECT * FROM glob('/etc/*')",
+		"COPY (SELECT 1) TO '/tmp/duckgres_pgwire_exfil.csv' (FORMAT CSV, HEADER false)",
+		"SELECT * FROM read_csv_auto('http://169.254.169.254/latest/meta-data/')",
+	} {
+		_, err := db.Exec(stmt)
+		if err == nil {
+			t.Fatalf("%q succeeded over pgwire; external/local filesystem access must be blocked", stmt)
+		}
+		if !strings.Contains(err.Error(), "Permission Error") {
+			t.Fatalf("%q failed for unexpected reason (want Permission Error): %v", stmt, err)
+		}
+	}
+
+	// Globally blocked functions must be refused before execution (SQLSTATE 42501).
+	for _, stmt := range []string{
+		"SELECT * FROM read_text('/proc/self/environ')",
+		"SELECT * FROM read_blob('/etc/hostname')",
+		"SELECT * FROM read_blob('http://169.254.169.254/latest/meta-data/')",
+		"SELECT * FROM postgres_scan('host=shard-001-pooler', 'pg_catalog', 'pg_roles')",
+		"SELECT * FROM postgres_scan_pushdown('host=shard-001-pooler', 'pg_catalog', 'pg_roles')",
+		"SELECT * FROM postgres_query('host=shard-001-pooler', 'SELECT 1')",
+		"CALL postgres_execute('host=shard-001-pooler', 'SELECT 1')",
+		"SELECT * FROM main.postgres_scan('host=shard-001-pooler', 'pg_catalog', 'pg_roles')",
+		"WITH x AS (SELECT * FROM system.main.ReAd_BlOb('/etc/hostname')) SELECT * FROM x",
+		"FROM postgres_scan('host=shard-001-pooler', 'pg_catalog', 'pg_roles')",
+		"SELECT * FROM query('SELECT 1')",
+	} {
+		_, err := db.Exec(stmt)
+		if err == nil {
+			t.Fatalf("%q succeeded over pgwire; blocked function must be rejected", stmt)
+		}
+		if !strings.Contains(err.Error(), "permission denied") {
+			t.Fatalf("%q failed for unexpected reason (want permission denied): %v", stmt, err)
+		}
 	}
 }

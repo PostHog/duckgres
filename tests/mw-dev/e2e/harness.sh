@@ -1636,8 +1636,69 @@ extension_lockdown() { # org password
       fail "$1 SET GLOBAL $s = true succeeded; the extension lockdown must be one-way"
     fi
     case "$out" in
-      *"Cannot change $s setting while database is running"*) ;;
+      *"Cannot change $s setting while database is running"*|*"the configuration has been locked"*) ;;
       *) fail "$1 SET GLOBAL $s = true failed for an unexpected reason: $out" ;;
+    esac
+  done
+}
+
+# ---- runtime DuckDB lockdown + blocked functions --------------------------
+# After catalog ATTACH + post-attach SETs finish, ActivateDBConnection locks
+# the worker DB (server/runtime_lockdown.go): enable_external_access = false,
+# disabled_filesystems = 'HTTPFileSystem', lock_configuration = true. In
+# addition, server/blocked_functions.go blocks postgres_*, read_blob,
+# read_text, read_postgres_binary, and query() for ALL connections including
+# root/unscoped.
+runtime_lockdown() { # org password
+  log "DuckDB runtime lockdown + blocked functions on $1"
+  v="$(pg "$1" "$2" ducklake "SELECT value FROM duckdb_settings() WHERE name='lock_configuration'")"
+  [ "$v" = "true" ] || fail "$1 lock_configuration='$v' on a worker, want true"
+  v="$(pg "$1" "$2" ducklake "SELECT value FROM duckdb_settings() WHERE name='enable_external_access'")"
+  [ "$v" = "false" ] || fail "$1 enable_external_access='$v' on a worker, want false"
+
+  for stmt in \
+    "SET GLOBAL disabled_filesystems = ''" \
+    "SET GLOBAL enable_external_access = true" \
+    "SET GLOBAL lock_configuration = false" \
+    "SET memory_limit = '100GB'"; do
+    if out="$(pg_try "$1" "$2" ducklake "$stmt")"; then
+      fail "$1 $stmt succeeded; configuration must be locked"
+    fi
+    case "$out" in
+      *"the configuration has been locked"*) ;;
+      *) fail "$1 $stmt failed for an unexpected reason: $out" ;;
+    esac
+  done
+
+  for stmt in \
+    "SELECT * FROM read_csv_auto('/proc/1/environ')" \
+    "SELECT * FROM glob('/etc/*')" \
+    "SELECT * FROM glob('/data/secrets/*')" \
+    "COPY (SELECT 1) TO '/tmp/e2e_exfil.csv' (FORMAT CSV, HEADER false)"; do
+    if out="$(pg_try "$1" "$2" ducklake "$stmt")"; then
+      fail "$1 $stmt succeeded; local filesystem access must be blocked"
+    fi
+    case "$out" in
+      *"Permission Error"*) ;;
+      *) fail "$1 $stmt failed for an unexpected reason: $out" ;;
+    esac
+  done
+
+  for stmt in \
+    "SELECT * FROM read_text('/proc/self/environ')" \
+    "SELECT * FROM read_blob('/etc/hostname')" \
+    "SELECT * FROM read_blob('http://169.254.169.254/latest/meta-data/')" \
+    "SELECT * FROM postgres_scan('host=shard-001-pooler', 'pg_catalog', 'pg_roles')" \
+    "SELECT * FROM postgres_scan_pushdown('host=shard-001-pooler', 'pg_catalog', 'pg_roles')" \
+    "SELECT * FROM postgres_query('host=shard-001-pooler', 'SELECT 1')" \
+    "CALL postgres_execute('host=shard-001-pooler', 'SELECT 1')" \
+    "SELECT * FROM query('SELECT 1')"; do
+    if out="$(pg_try "$1" "$2" ducklake "$stmt")"; then
+      fail "$1 $stmt succeeded; blocked function must be refused"
+    fi
+    case "$out" in
+      *"permission denied"*) ;;
+      *) fail "$1 $stmt failed for an unexpected reason: $out" ;;
     esac
   done
 }
@@ -4795,6 +4856,7 @@ lane_cnpg() { # full wire/catalog/concurrency/sizing coverage on the cnpg org
   cancel_then_reuse_same_session "$CNPG" "$cnpg_pw"
   assert_fork_extensions "$CNPG" "$cnpg_pw"   # after a DuckLake R/W (httpfs loaded)
   extension_lockdown     "$CNPG" "$cnpg_pw"   # forks loaded above, then gates closed
+  runtime_lockdown       "$CNPG" "$cnpg_pw"   # lock_configuration, external access, blocked functions
   assert_worker_pod      "$CNPG" "$cnpg_pw"  # reacquires a live DuckLake worker if one just retired
   concurrent_connections "$CNPG" "$cnpg_pw"
   concurrent_writers     "$CNPG" "$cnpg_pw"

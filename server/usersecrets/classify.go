@@ -113,9 +113,28 @@ func ContainsPersistentSecretDDL(query string) bool {
 // head. The fast path for non-secret statements is two short case-folded
 // keyword comparisons — no allocation — so this is safe on hot paths.
 func parseSecretDDLHead(query string) (Statement, int, bool) {
+	st, headEnd, _, _, ok := parseSecretDDLHeadWithSpan(query)
+	return st, headEnd, ok
+}
+
+// ToInMemoryDDL rewrites a CREATE/DROP PERSISTENT SECRET statement into its
+// in-memory (TEMPORARY) equivalent so workers with local filesystem access
+// disabled can apply user secrets without touching secret_directory on disk.
+// The control plane still stores the original PERSISTENT statement in Postgres
+// and replays it on future sessions. Non-persistent statements are returned
+// unchanged.
+func ToInMemoryDDL(query string) string {
+	st, _, persStart, persEnd, ok := parseSecretDDLHeadWithSpan(query)
+	if !ok || !st.Persistent || persStart >= persEnd {
+		return query
+	}
+	return query[:persStart] + "TEMPORARY" + query[persEnd:]
+}
+
+func parseSecretDDLHeadWithSpan(query string) (Statement, int, int, int, bool) {
 	rest, ok := skipCommentsAndSpace(query)
 	if !ok {
-		return Statement{}, 0, false
+		return Statement{}, 0, 0, 0, false
 	}
 	toks := newTokenizer(rest)
 	headStart := len(query) - len(rest)
@@ -126,36 +145,41 @@ func parseSecretDDLHead(query string) (Statement, int, bool) {
 		st.Kind = KindCreate
 		if toks.eatKeyword("OR") {
 			if !toks.eatKeyword("REPLACE") {
-				return Statement{}, 0, false
+				return Statement{}, 0, 0, 0, false
 			}
 		}
 	case toks.eatKeyword("DROP"):
 		st.Kind = KindDrop
 	default:
-		return Statement{}, 0, false
+		return Statement{}, 0, 0, 0, false
 	}
 
+	var persStart, persEnd int
+	toks.skipSpace()
+	kwPos := toks.i
 	if toks.eatKeyword("PERSISTENT") {
 		st.Persistent = true
+		persStart = headStart + kwPos
+		persEnd = headStart + toks.i
 	} else if toks.eatKeyword("TEMPORARY") || toks.eatKeyword("TEMP") {
 		st.Temporary = true
 	}
 
 	if !toks.eatKeyword("SECRET") {
-		return Statement{}, 0, false
+		return Statement{}, 0, 0, 0, false
 	}
 
 	if st.Kind == KindCreate {
 		if toks.eatKeyword("IF") {
 			if !toks.eatKeyword("NOT") || !toks.eatKeyword("EXISTS") {
-				return Statement{}, 0, false
+				return Statement{}, 0, 0, 0, false
 			}
 			st.IfNotExists = true
 		}
 	} else {
 		if toks.eatKeyword("IF") {
 			if !toks.eatKeyword("EXISTS") {
-				return Statement{}, 0, false
+				return Statement{}, 0, 0, 0, false
 			}
 		}
 	}
@@ -166,7 +190,7 @@ func parseSecretDDLHead(query string) (Statement, int, bool) {
 		st.Name = strings.ToLower(name)
 	}
 
-	return st, headStart + toks.i, true
+	return st, headStart + toks.i, persStart, persEnd, true
 }
 
 // skipCommentsAndSpace removes leading whitespace, line comments (--) and

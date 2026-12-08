@@ -303,6 +303,16 @@ type Config struct {
 	// recycle wipe is how workers stay clean.
 	PinSecretDirectory bool
 
+	// DeferLockdownUntilActivate is an internal lifecycle marker set ONLY by
+	// shared-warm workers during Warmup() (duckdbservice.sharedWarmupConfig).
+	// Shared-warm workers open DuckDB before they know which tenant they will
+	// serve; ActivateDBConnection still needs to run ATTACH, http_proxy,
+	// pg_pool_*, http_retries, and parquet-prefetch SETs before applying the
+	// runtime lockdown (enable_external_access = false, disabled_filesystems,
+	// lock_configuration = true). Shared-warm workers refuse all client
+	// sessions until ActivateDBConnection finishes and locks the instance.
+	DeferLockdownUntilActivate bool
+
 	// UserSecrets persists per-user CREATE PERSISTENT SECRET statements
 	// across sessions and worker pods. Set by the multitenant control plane
 	// (remote backend, config-store-backed); nil everywhere else, in which
@@ -1432,6 +1442,12 @@ func ConfigureDBConnection(db *sql.DB, cfg Config, duckLakeSem chan struct{}, us
 	applyHTTPFSRetryBudget(db)
 	applyParquetPrefetchPolicy(db, cfg.DisableParquetPrefetching)
 
+	if !cfg.DeferLockdownUntilActivate {
+		if err := applyRuntimeLockdown(db, cfg); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -1468,6 +1484,10 @@ func ActivateDBConnection(db *sql.DB, cfg Config, duckLakeSem chan struct{}, use
 	// applyHTTPFSRetryBudget for why this can't run in ConfigureMainDB.
 	applyHTTPFSRetryBudget(db)
 	applyParquetPrefetchPolicy(db, cfg.DisableParquetPrefetching)
+
+	if err := applyRuntimeLockdown(db, cfg); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -1516,6 +1536,11 @@ func CreatePassthroughDBConnection(cfg Config, duckLakeSem chan struct{}, userna
 	// applyHTTPFSRetryBudget for why this can't run in ConfigureMainDB.
 	applyHTTPFSRetryBudget(db)
 	applyParquetPrefetchPolicy(db, cfg.DisableParquetPrefetching)
+
+	if err := applyRuntimeLockdown(db, cfg); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	return db, nil
 }

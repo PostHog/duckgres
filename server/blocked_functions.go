@@ -1,0 +1,451 @@
+package server
+
+import (
+	"fmt"
+	"strings"
+
+	pg_query "github.com/pganalyze/pg_query_go/v6"
+	"google.golang.org/protobuf/reflect/protoreflect"
+)
+
+// BlockedFunctionError is returned when any connection (including root /
+// unscoped / passthrough / service-credential logins) attempts to call a
+// DuckDB function that is unconditionally disabled for security.
+type BlockedFunctionError struct {
+	Function string
+}
+
+func (e *BlockedFunctionError) Error() string {
+	return fmt.Sprintf("permission denied: function %q is disabled", e.Function)
+}
+
+var globallyBlockedFunctionNames = map[string]struct{}{
+	"query":                {},
+	"read_blob":            {},
+	"read_postgres_binary": {},
+	"read_text":            {},
+}
+
+func isGloballyBlockedFunction(name string) bool {
+	name = strings.ToLower(name)
+	if _, ok := globallyBlockedFunctionNames[name]; ok {
+		return true
+	}
+	return strings.HasPrefix(name, "postgres_")
+}
+
+// CheckBlockedFunctions rejects SQL that calls any globally disabled DuckDB
+// function (postgres_scan, postgres_scan_pushdown, postgres_query,
+// postgres_execute, postgres_attach, postgres_configure_pool, read_blob,
+// read_text, read_postgres_binary, query).
+//
+// This gate runs for ALL clients — including root, service-credential, and
+// passthrough connections — before transpilation or execution. It uses two
+// layers so neither PostgreSQL-only nor DuckDB-native syntax can bypass it:
+//
+//  1. A SQL-aware lexer scan over the raw query text (handles DuckDB-only
+//     syntax such as FROM-first queries, SELECT * EXCLUDE, multi-statement
+//     batches, schema/catalog qualification, double-quoted identifiers, and
+//     comments between function name and '(' while ignoring string literals
+//     and comments).
+//  2. A pg_query AST walk whenever the query parses as PostgreSQL (catches
+//     PostgreSQL-specific identifier spellings such as U&"..." unicode escapes).
+func CheckBlockedFunctions(query string) error {
+	if err := scanBlockedFunctionCalls(query); err != nil {
+		return err
+	}
+	tree, err := pg_query.Parse(query)
+	if err == nil && tree != nil {
+		for _, raw := range tree.Stmts {
+			if raw == nil || raw.Stmt == nil {
+				continue
+			}
+			if err := walkBlockedFunctionAST(raw.Stmt.ProtoReflect()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func walkBlockedFunctionAST(msg protoreflect.Message) error {
+	switch typed := msg.Interface().(type) {
+	case *pg_query.FuncCall:
+		name := functionName(typed)
+		if isGloballyBlockedFunction(name) {
+			return &BlockedFunctionError{Function: name}
+		}
+	case *pg_query.CallStmt:
+		if typed.Funccall != nil {
+			name := functionName(typed.Funccall)
+			if isGloballyBlockedFunction(name) {
+				return &BlockedFunctionError{Function: name}
+			}
+		}
+	}
+
+	var blocked error
+	msg.Range(func(_ protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		if value.IsValid() {
+			return walkBlockedFunctionValue(value, &blocked)
+		}
+		return true
+	})
+	return blocked
+}
+
+func walkBlockedFunctionValue(value protoreflect.Value, blocked *error) bool {
+	switch v := value.Interface().(type) {
+	case protoreflect.List:
+		for i := 0; i < v.Len(); i++ {
+			elem := v.Get(i)
+			if msg, ok := elem.Interface().(protoreflect.Message); ok {
+				if err := walkBlockedFunctionAST(msg); err != nil {
+					*blocked = err
+					return false
+				}
+			}
+		}
+	case protoreflect.Message:
+		if err := walkBlockedFunctionAST(v); err != nil {
+			*blocked = err
+			return false
+		}
+	}
+	return true
+}
+
+// scanBlockedFunctionCalls tokenizes SQL (PostgreSQL + DuckDB dialect) and
+// rejects any identifier matching isGloballyBlockedFunction when followed by
+// '(' (ignoring intervening whitespace and comments).
+func scanBlockedFunctionCalls(sql string) error {
+	i := 0
+	n := len(sql)
+	// prevWord holds the previous non-dot significant token (uppercased) to
+	// avoid false positives on table/CTE declarations named "query" (e.g.
+	// CREATE TABLE public.query (id INT) or INSERT INTO query (id) VALUES (1)).
+	prevWord := ""
+	prevBeforeDot := ""
+	lastWasDot := false
+
+	for i < n {
+		c := sql[i]
+
+		// Whitespace
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+			i++
+			continue
+		}
+
+		// Line comment: -- ... \n
+		if c == '-' && i+1 < n && sql[i+1] == '-' {
+			i += 2
+			for i < n && sql[i] != '\n' {
+				i++
+			}
+			continue
+		}
+
+		// Block comment: /* ... */ (supports nesting)
+		if c == '/' && i+1 < n && sql[i+1] == '*' {
+			i = skipNestedBlockComment(sql, i)
+			continue
+		}
+
+		// Single-quoted string literal (including E'...' backslash escapes)
+		if c == '\'' {
+			i = skipSingleQuotedLiteral(sql, i, false)
+			prevWord = ""
+			prevBeforeDot = ""
+			lastWasDot = false
+			continue
+		}
+		if (c == 'E' || c == 'e') && i+1 < n && sql[i+1] == '\'' {
+			i = skipSingleQuotedLiteral(sql, i+1, true)
+			prevWord = ""
+			prevBeforeDot = ""
+			lastWasDot = false
+			continue
+		}
+
+		// Dollar-quoted string literal: $$...$$ or $tag$...$tag$
+		if c == '$' {
+			if tag, ok := parseSQLDollarTag(sql, i); ok {
+				i += len(tag)
+				if end := strings.Index(sql[i:], tag); end >= 0 {
+					i += end + len(tag)
+				} else {
+					i = n
+				}
+				prevWord = ""
+				prevBeforeDot = ""
+				lastWasDot = false
+				continue
+			}
+			i++
+			continue
+		}
+
+		// Double-quoted identifier: "..." (with "" escapes)
+		if c == '"' {
+			ident, next := readDoubleQuotedIdent(sql, i)
+			i = next
+			lower := strings.ToLower(ident)
+			if isGloballyBlockedFunction(lower) {
+				parenIdx := skipSQLSpaceAndComments(sql, i)
+				if parenIdx < n && sql[parenIdx] == '(' {
+					contextWord := prevWord
+					if lastWasDot {
+						contextWord = prevBeforeDot
+					}
+					if lower != "query" || !isQueryNonCallContext(sql, contextWord, parenIdx) {
+						return &BlockedFunctionError{Function: lower}
+					}
+				}
+			}
+			if !lastWasDot {
+				prevBeforeDot = prevWord
+			}
+			prevWord = strings.ToUpper(ident)
+			lastWasDot = false
+			continue
+		}
+
+		// Bare identifier or keyword
+		if isSQLIdentStart(c) {
+			start := i
+			i++
+			for i < n && isSQLIdentPart(sql[i]) {
+				i++
+			}
+			word := sql[start:i]
+			lower := strings.ToLower(word)
+			if isGloballyBlockedFunction(lower) {
+				parenIdx := skipSQLSpaceAndComments(sql, i)
+				if parenIdx < n && sql[parenIdx] == '(' {
+					contextWord := prevWord
+					if lastWasDot {
+						contextWord = prevBeforeDot
+					}
+					if lower != "query" || !isQueryNonCallContext(sql, contextWord, parenIdx) {
+						return &BlockedFunctionError{Function: lower}
+					}
+				}
+			}
+			if !lastWasDot {
+				prevBeforeDot = prevWord
+			}
+			prevWord = strings.ToUpper(word)
+			lastWasDot = false
+			continue
+		}
+
+		if c == '.' {
+			lastWasDot = true
+			i++
+			continue
+		}
+
+		// Any other punctuation / operator / digit
+		if c == ',' {
+			prevWord = ","
+			prevBeforeDot = ","
+		} else {
+			prevWord = ""
+			prevBeforeDot = ""
+		}
+		lastWasDot = false
+		i++
+	}
+
+	return nil
+}
+
+// isQueryNonCallContext distinguishes DDL/DML/CTE declarations named "query"
+// (e.g. CREATE TABLE query (id INT), INSERT INTO query (id) VALUES (1),
+// WITH query (a) AS (...)) from calls to DuckDB's query('...') table function.
+func isQueryNonCallContext(sql, prevWord string, parenIdx int) bool {
+	switch prevWord {
+	case "TABLE", "VIEW", "INTO", "EXISTS", "INDEX", "WITH", "RECURSIVE", "MATERIALIZED":
+		return true
+	case ",":
+		// CTE list item with explicit column list:
+		// WITH a AS (SELECT 1), query (col1) AS [NOT] [MATERIALIZED] (SELECT 2) ...
+		// Require '(' after AS [NOT] [MATERIALIZED] so a comma-join alias like
+		// `FROM t, query('SELECT 1') AS q` is never mistaken for a CTE header.
+		afterParen := skipSQLBalancedParens(sql, parenIdx+1)
+		pos := skipSQLSpaceAndComments(sql, afterParen)
+		kw, next := peekSQLWord(sql, pos)
+		if !strings.EqualFold(kw, "AS") {
+			return false
+		}
+		pos = skipSQLSpaceAndComments(sql, next)
+		kw, next = peekSQLWord(sql, pos)
+		if strings.EqualFold(kw, "NOT") {
+			pos = skipSQLSpaceAndComments(sql, next)
+			kw, next = peekSQLWord(sql, pos)
+		}
+		if strings.EqualFold(kw, "MATERIALIZED") {
+			pos = skipSQLSpaceAndComments(sql, next)
+		}
+		return pos < len(sql) && sql[pos] == '('
+	}
+	return false
+}
+
+func peekSQLWord(sql string, pos int) (string, int) {
+	if pos >= len(sql) || !isSQLIdentStart(sql[pos]) {
+		return "", pos
+	}
+	end := pos + 1
+	for end < len(sql) && isSQLIdentPart(sql[end]) {
+		end++
+	}
+	return sql[pos:end], end
+}
+
+func skipNestedBlockComment(s string, i int) int {
+	depth := 1
+	i += 2
+	for i < len(s) && depth > 0 {
+		if i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
+			depth++
+			i += 2
+		} else if i+1 < len(s) && s[i] == '*' && s[i+1] == '/' {
+			depth--
+			i += 2
+		} else {
+			i++
+		}
+	}
+	return i
+}
+
+func skipSingleQuotedLiteral(s string, i int, backslashEscape bool) int {
+	i++ // skip opening '\''
+	for i < len(s) {
+		if backslashEscape && s[i] == '\\' {
+			i += 2
+			continue
+		}
+		if s[i] == '\'' {
+			i++
+			if i < len(s) && s[i] == '\'' {
+				i++
+				continue
+			}
+			return i
+		}
+		i++
+	}
+	return i
+}
+
+func readDoubleQuotedIdent(s string, i int) (string, int) {
+	i++ // skip opening '"'
+	var sb strings.Builder
+	for i < len(s) {
+		if s[i] == '"' {
+			i++
+			if i < len(s) && s[i] == '"' {
+				sb.WriteByte('"')
+				i++
+				continue
+			}
+			return sb.String(), i
+		}
+		sb.WriteByte(s[i])
+		i++
+	}
+	return sb.String(), i
+}
+
+func parseSQLDollarTag(s string, i int) (string, bool) {
+	if i >= len(s) || s[i] != '$' {
+		return "", false
+	}
+	j := i + 1
+	if j < len(s) && s[j] == '$' {
+		return "$$", true
+	}
+	if j >= len(s) || !isSQLIdentStart(s[j]) {
+		return "", false
+	}
+	j++
+	for j < len(s) {
+		if s[j] == '$' {
+			return s[i : j+1], true
+		}
+		if isSQLIdentPart(s[j]) {
+			j++
+			continue
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func skipSQLSpaceAndComments(s string, i int) int {
+	n := len(s)
+	for i < n {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+			i++
+		} else if c == '-' && i+1 < n && s[i+1] == '-' {
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
+			}
+		} else if c == '/' && i+1 < n && s[i+1] == '*' {
+			i = skipNestedBlockComment(s, i)
+		} else {
+			break
+		}
+	}
+	return i
+}
+
+func skipSQLBalancedParens(s string, i int) int {
+	depth := 1
+	n := len(s)
+	for i < n && depth > 0 {
+		switch s[i] {
+		case '(':
+			depth++
+			i++
+		case ')':
+			depth--
+			i++
+		case '\'':
+			i = skipSingleQuotedLiteral(s, i, false)
+		case '"':
+			_, i = readDoubleQuotedIdent(s, i)
+		case '-':
+			if i+1 < n && s[i+1] == '-' {
+				i += 2
+				for i < n && s[i] != '\n' {
+					i++
+				}
+			} else {
+				i++
+			}
+		case '/':
+			if i+1 < n && s[i+1] == '*' {
+				i = skipNestedBlockComment(s, i)
+			} else {
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return i
+}
+
+func isSQLIdentStart(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isSQLIdentPart(c byte) bool {
+	return isSQLIdentStart(c) || (c >= '0' && c <= '9') || c == '$'
+}
