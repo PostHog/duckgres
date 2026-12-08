@@ -122,3 +122,40 @@ func TestCacheProxyRouterDirectConnectOnlyTunnelsToPublicPort443(t *testing.T) {
 		t.Fatalf("a refused CONNECT reached the listener %d times", accepted.Load())
 	}
 }
+
+// A public origin that redirects to a private address must not get the
+// router's direct client to follow it. 127.0.0.1 stands in for the public
+// origin and 127.0.0.2 (refused before any connect) for the private target.
+func TestCacheProxyRouterDirectPathRefusesRedirectToPrivateAddress(t *testing.T) {
+	var originCalls atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originCalls.Add(1)
+		http.Redirect(w, r, "http://127.0.0.2:8081/cache/get", http.StatusFound)
+	}))
+	defer origin.Close()
+
+	saved := defaultDirectAllowedPrefixes
+	defaultDirectAllowedPrefixes = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
+	t.Cleanup(func() { defaultDirectAllowedPrefixes = saved })
+	router := newCacheProxyRouter(closedLocalAddress(t), false)
+
+	before := testutil.ToFloat64(cacheProxyDirectRefusalsTotal.WithLabelValues("forward"))
+	// Don't follow redirects in the test client: any redirect must be the
+	// router's to follow (or refuse), not the client's.
+	client := proxiedClient(t, router)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Get(origin.URL + "/bucket/file.parquet")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for a redirect to a private address", resp.StatusCode)
+	}
+	if got := testutil.ToFloat64(cacheProxyDirectRefusalsTotal.WithLabelValues("forward")) - before; got != 1 {
+		t.Errorf("forward refusals counted = %v, want 1", got)
+	}
+	if originCalls.Load() != 1 {
+		t.Fatalf("origin calls = %d, want 1", originCalls.Load())
+	}
+}

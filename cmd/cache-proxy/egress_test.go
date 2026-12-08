@@ -6,10 +6,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/posthog/duckgres/internal/egress"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // The address table itself is tested in internal/egress; these tests cover
@@ -75,7 +78,7 @@ func TestForwardRefusesHostnameResolvingToPrivateAddress(t *testing.T) {
 	p := NewCacheProxy(nil, nil, []string{"localhost"})
 	p.setOriginAddressPolicy(&egress.Policy{}) // production policy: no loopback exception
 	p.originRetryMaxAttempts = 1
-	req := httptest.NewRequest(http.MethodHead, "http://localhost:"+port+"/latest/meta-data/", nil)
+	req := httptest.NewRequest(http.MethodHead, "http://localhost:"+port+"/internal/status", nil)
 	rec := httptest.NewRecorder()
 	p.HandleProxy(rec, req)
 	if rec.Code != http.StatusForbidden {
@@ -126,5 +129,33 @@ func TestConnectRefusesHostnameResolvingToPrivateAddress(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("CONNECT localhost:443 status = %d, want 403", resp.StatusCode)
+	}
+}
+
+// A public origin that redirects to a private address must not get the proxy
+// to follow it: the policy applies to every connection the origin client
+// opens, redirects included. 127.0.0.1 stands in for the public origin and
+// 127.0.0.2 (refused before any connect) for the private target.
+func TestOriginRedirectToPrivateAddressIsRefused(t *testing.T) {
+	var originCalls atomic.Int32
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		originCalls.Add(1)
+		http.Redirect(w, r, "http://127.0.0.2:8081/cache/get", http.StatusFound)
+	})
+	// GET takes the cached path, HEAD the uncached forward path.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		p := newTestProxy(t)
+		p.setOriginAddressPolicy(&egress.Policy{AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}})
+		before := testutil.ToFloat64(originAddressRefusalsTotal.WithLabelValues("forward"))
+		rec := doForwardProxyRequest(p, method, originURL+"/bucket/file.parquet", http.Header{"Range": []string{"bytes=0-9"}})
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s: status = %d, want 403; body %q", method, rec.Code, rec.Body.String())
+		}
+		if got := testutil.ToFloat64(originAddressRefusalsTotal.WithLabelValues("forward")) - before; got != 1 {
+			t.Errorf("%s: refusals counted = %v, want 1", method, got)
+		}
+	}
+	if originCalls.Load() == 0 {
+		t.Fatal("the allowed origin was never reached, so the redirect was not exercised")
 	}
 }
