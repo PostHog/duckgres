@@ -35,6 +35,33 @@ func TestExtensionLockdownOverPGWire(t *testing.T) {
 			}
 		})
 	}
+
+	// duckgres runs a plain INSTALL as LOAD, so the `INSTALL x; LOAD x` setup
+	// clients send keeps working for an extension that is already loaded.
+	t.Run("install_of_loaded_extension", func(t *testing.T) {
+		for _, stmt := range []string{"INSTALL json", "INSTALL json; LOAD json"} {
+			if _, err := db.Exec(stmt); err != nil {
+				t.Fatalf("%q over pgwire: %v", stmt, err)
+			}
+		}
+		prepared, err := db.Prepare("INSTALL json")
+		if err != nil {
+			t.Fatalf("prepare INSTALL json: %v", err)
+		}
+		defer func() { _ = prepared.Close() }()
+		if _, err := prepared.Exec(); err != nil {
+			t.Fatalf("INSTALL json over the extended protocol: %v", err)
+		}
+	})
+	t.Run("install_of_unloaded_extension", func(t *testing.T) {
+		_, err := db.Exec("INSTALL spatial")
+		if err == nil {
+			t.Fatal("INSTALL spatial succeeded; an extension that is not loaded must stay unloadable")
+		}
+		if !strings.Contains(err.Error(), "Loading external extensions is disabled") {
+			t.Fatalf("INSTALL spatial failed for an unexpected reason: %v", err)
+		}
+	})
 }
 
 // TestRuntimeLockdownAndBlockedFunctionsOverPGWire verifies the runtime DuckDB

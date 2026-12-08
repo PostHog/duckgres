@@ -18,7 +18,7 @@ RUN go mod download
 
 # Bundled DuckDB extensions. Downloaded BEFORE `COPY . .` so this layer
 # depends only on the extension version args, not on source — a source-only
-# PR keeps the GHA layer-cache hit and skips the 5 downloads entirely. (They
+# PR keeps the GHA layer-cache hit and skips the downloads entirely. (They
 # previously ran after the source COPY + build, so they re-fetched on every
 # edit.)
 ARG TARGETARCH
@@ -34,6 +34,10 @@ ARG DUCKDB_EXTENSION_REPOSITORY=https://extensions.duckdb.org
 # 2026-09-11. The mirror is that nightly artifact captured at a known-good
 # revision behind an immutable URL, so there is nothing left to re-pin.
 ARG POSTGRES_SCANNER_TAG=v1.5.5-a3516c0
+# json, delta and aws come unmodified from DuckDB's core repository. The
+# runtime lockdown makes INSTALL fail, so an extension missing from this list
+# cannot be loaded later. PostHog's DuckLake copy workflows need delta for
+# delta_scan and aws for credential_chain secrets.
 # `: ${VAR:?msg}` asserts every required input is non-empty — catches a
 # CI matrix row that forgets to pass a build-arg and would otherwise
 # silently fall back to the ARG default, producing a cross-version
@@ -54,9 +58,13 @@ RUN : "${DUCKDB_EXTENSION_VERSION:?must be set}" \
       -o "/build/duckdb-extensions/v${DUCKDB_EXTENSION_VERSION}/linux_${TARGETARCH}/ducklake.duckdb_extension" \
     && curl -fsSL "${DUCKDB_EXTENSION_REPOSITORY}/v${DUCKDB_EXTENSION_VERSION}/linux_${TARGETARCH}/json.duckdb_extension.gz" \
       | gunzip > "/build/duckdb-extensions/v${DUCKDB_EXTENSION_VERSION}/linux_${TARGETARCH}/json.duckdb_extension" \
+    && curl -fsSL "${DUCKDB_EXTENSION_REPOSITORY}/v${DUCKDB_EXTENSION_VERSION}/linux_${TARGETARCH}/delta.duckdb_extension.gz" \
+      | gunzip > "/build/duckdb-extensions/v${DUCKDB_EXTENSION_VERSION}/linux_${TARGETARCH}/delta.duckdb_extension" \
+    && curl -fsSL "${DUCKDB_EXTENSION_REPOSITORY}/v${DUCKDB_EXTENSION_VERSION}/linux_${TARGETARCH}/aws.duckdb_extension.gz" \
+      | gunzip > "/build/duckdb-extensions/v${DUCKDB_EXTENSION_VERSION}/linux_${TARGETARCH}/aws.duckdb_extension" \
     && curl -fsSL "https://github.com/PostHog/duckdb-postgres/releases/download/${POSTGRES_SCANNER_TAG}/postgres_scanner-linux-${TARGETARCH}.duckdb_extension" \
       -o "/build/duckdb-extensions/v${DUCKDB_EXTENSION_VERSION}/linux_${TARGETARCH}/postgres_scanner.duckdb_extension" \
-    && for f in httpfs ducklake json postgres_scanner; do \
+    && for f in httpfs ducklake json delta aws postgres_scanner; do \
          [ -s "/build/duckdb-extensions/v${DUCKDB_EXTENSION_VERSION}/linux_${TARGETARCH}/$f.duckdb_extension" ] \
            || { echo "ERROR: $f.duckdb_extension is empty after fetch" >&2; exit 1; }; \
        done

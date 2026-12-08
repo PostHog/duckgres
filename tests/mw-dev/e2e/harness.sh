@@ -1642,6 +1642,21 @@ extension_lockdown() { # org password
       *) fail "$1 SET GLOBAL $s = true failed for an unexpected reason: $out" ;;
     esac
   done
+
+  # duckgres runs a plain INSTALL as LOAD (server/conn_query_exec.go), so the
+  # INSTALL-then-LOAD setup in PostHog's DuckLake copy workflows works for every
+  # bundled extension. delta and aws are bundled for those workflows.
+  for ext in ducklake httpfs delta aws; do
+    out="$(pg_try "$1" "$2" ducklake "INSTALL $ext; LOAD $ext")" || \
+      fail "$1 INSTALL $ext; LOAD $ext failed on a locked worker: $out"
+  done
+  if out="$(pg_try "$1" "$2" ducklake "INSTALL spatial")"; then
+    fail "$1 INSTALL spatial succeeded; an extension that is not bundled must stay unloadable"
+  fi
+  case "$out" in
+    *"Loading external extensions is disabled"*) ;;
+    *) fail "$1 INSTALL spatial failed for an unexpected reason: $out" ;;
+  esac
 }
 
 # ---- runtime DuckDB lockdown + blocked functions --------------------------
