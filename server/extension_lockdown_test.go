@@ -226,7 +226,7 @@ func withBundledExtensions(t *testing.T, files ...string) {
 	t.Cleanup(func() { bundledDuckDBExtensionsDir = prev })
 }
 
-func TestBundledExtensionNames(t *testing.T) {
+func TestBundledExtensions(t *testing.T) {
 	withBundledExtensions(t,
 		"v1.5.5/linux_arm64/postgres_scanner.duckdb_extension",
 		"v1.5.5/linux_arm64/httpfs.duckdb_extension",
@@ -234,30 +234,34 @@ func TestBundledExtensionNames(t *testing.T) {
 		"v1.5.5/linux_amd64/httpfs.duckdb_extension",
 		"v1.5.5/linux_arm64/Bad-Name.duckdb_extension",
 	)
-	want := []string{"httpfs", "postgres_scanner"}
-	if got := bundledExtensionNames(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("bundledExtensionNames() = %q, want %q", got, want)
+	want := []bundledExtension{
+		{name: "httpfs", versionDir: "v1.5.5", platform: "linux_amd64"},
+		{name: "httpfs", versionDir: "v1.5.5", platform: "linux_arm64"},
+		{name: "postgres_scanner", versionDir: "v1.5.5", platform: "linux_arm64"},
+	}
+	if got := bundledExtensions(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("bundledExtensions() = %+v, want %+v", got, want)
 	}
 }
 
-// Only bundled extensions the engine can resolve by name (installed for its own
-// version/platform) and has not loaded yet are preloaded. A bundled name the
-// engine cannot see is reported, not loaded: LOAD would otherwise try a network
-// autoinstall.
+// Only bundled extensions built for this engine (one of its version
+// directories, its platform) are preloaded. A name bundled only for another
+// version or platform is reported, not loaded: LOAD would otherwise try a
+// network autoinstall.
 func TestPlanBundledPreload(t *testing.T) {
-	bundled := []string{"ducklake", "httpfs", "json", "other_version_only", "postgres_scanner"}
-	state := map[string]extensionState{
-		"ducklake":         {installed: true, loaded: true},
-		"httpfs":           {installed: true},
-		"json":             {installed: true, loaded: true}, // statically linked
-		"postgres_scanner": {installed: true},
-		"parquet":          {installed: true}, // installed but not bundled
+	bundled := []bundledExtension{
+		{name: "httpfs", versionDir: "v1.5.5", platform: "linux_amd64"},
+		{name: "httpfs", versionDir: "v1.5.5", platform: "linux_arm64"},
+		{name: "postgres_scanner", versionDir: "v1.5.5", platform: "linux_arm64"},
+		{name: "ducklake", versionDir: "697fa6fb44", platform: "linux_arm64"}, // dev build: source-id dir
+		{name: "stale", versionDir: "v1.5.4", platform: "linux_arm64"},
+		{name: "other_arch", versionDir: "v1.5.5", platform: "linux_amd64"},
 	}
-	toLoad, missing := planBundledPreload(bundled, state)
-	if want := []string{"httpfs", "postgres_scanner"}; !reflect.DeepEqual(toLoad, want) {
+	toLoad, missing := planBundledPreload(bundled, []string{"v1.5.5", "697fa6fb44"}, "linux_arm64")
+	if want := []string{"ducklake", "httpfs", "postgres_scanner"}; !reflect.DeepEqual(toLoad, want) {
 		t.Fatalf("toLoad = %q, want %q", toLoad, want)
 	}
-	if want := []string{"other_version_only"}; !reflect.DeepEqual(missing, want) {
+	if want := []string{"other_arch", "stale"}; !reflect.DeepEqual(missing, want) {
 		t.Fatalf("missing = %q, want %q", missing, want)
 	}
 }
@@ -312,5 +316,39 @@ func TestLockDownExtensionsFailsClosed(t *testing.T) {
 				t.Fatalf("lockDownExtensions returned nil after failing to set %s", setting)
 			}
 		})
+	}
+}
+
+// Regression: the lockdown must not scan the shared extension directory.
+// Another process mid-INSTALL holds a lock on its temp .info file there, and a
+// directory scan (duckdb_extensions()) fails on it, which failed DB open for
+// concurrent first connections. An unreadable .info file stands in for that
+// lock here.
+func TestConfigureMainDBIgnoresUnreadableFilesInExtensionDirectory(t *testing.T) {
+	version, platform := engineVersionAndPlatform(t)
+	// json is statically linked, so the preload LOAD is a no-op and the bundled
+	// file's contents never matter.
+	withBundledExtensions(t, filepath.Join(version, platform, "json.duckdb_extension"))
+
+	dataDir := t.TempDir()
+	extDir := filepath.Join(dataDir, "extensions", version, platform)
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	tmp := filepath.Join(extDir, "ducklake.duckdb_extension.tmp-0000.duckdb_extension")
+	if err := os.WriteFile(tmp, unsignedExtensionBinary(version, platform), 0o644); err != nil {
+		t.Fatalf("write temp extension: %v", err)
+	}
+	if err := os.WriteFile(tmp+".info", []byte("x"), 0o000); err != nil {
+		t.Fatalf("write unreadable info: %v", err)
+	}
+	if f, err := os.Open(tmp + ".info"); err == nil {
+		_ = f.Close()
+		t.Skip("running with privileges that ignore file modes; cannot make the .info unreadable")
+	}
+
+	db := openLockdownTestDB(t, Config{DataDir: dataDir})
+	if boolSetting(t, db, "allow_unsigned_extensions") {
+		t.Fatal("allow_unsigned_extensions = true, want false")
 	}
 }

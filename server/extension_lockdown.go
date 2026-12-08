@@ -26,17 +26,17 @@ var extensionLockdownStatements = []string{
 
 var bundledExtensionNamePattern = regexp.MustCompile(`^[a-z0-9_]+$`)
 
-// extensionState is what duckdb_extensions() reports for one extension.
-// installed means LOAD-by-name can find it in this engine's extension
-// directory (its own version/platform); loaded means it is already in memory.
-type extensionState struct {
-	installed bool
-	loaded    bool
+// bundledExtension is one binary baked into the image at
+// <bundledDuckDBExtensionsDir>/<versionDir>/<platform>/<name>.duckdb_extension.
+type bundledExtension struct {
+	name       string
+	versionDir string
+	platform   string
 }
 
-// applyExtensionLockdown preloads the bundled extensions this engine can
-// resolve, then closes the extension trust gates for the rest of the
-// database's lifetime.
+// applyExtensionLockdown preloads the bundled extensions built for this
+// engine, then closes the extension trust gates for the rest of the database's
+// lifetime.
 //
 // The DSN opens DuckDB with allow_unsigned_extensions=true because the bundled
 // PostHog-fork binaries (httpfs, ducklake, postgres_scanner) are not signed by
@@ -46,56 +46,76 @@ type extensionState struct {
 // autoload as a no-op and never re-checks the signature, so those paths keep
 // working.
 //
-// What to preload is asked of the engine rather than derived from the bundled
-// directory layout, so a version or platform naming mismatch cannot make the
-// preload silently skip everything, and LOAD is never issued for a name the
-// engine would have to download.
+// The preload set is the bundled files under the engine's own version
+// directory and platform, which is exactly where LOAD-by-name resolves them
+// once bootstrapBundledExtensions has seeded the extension directory. It is
+// deliberately NOT read from duckdb_extensions(): that scans the extension
+// directory shared with other processes and fails on another process's
+// in-progress INSTALL temp files (which are locked), failing the DB open.
 func applyExtensionLockdown(db *sql.DB) error {
-	state, err := queryExtensionStates(db)
-	if err != nil {
-		return fmt.Errorf("extension lockdown: read duckdb_extensions(): %w", err)
-	}
-	toLoad, missing := planBundledPreload(bundledExtensionNames(), state)
-	for _, name := range missing {
-		slog.Error("Bundled extension is not installed for this DuckDB engine; it cannot be loaded once extensions are locked down.",
-			"extension", name, "bundled_dir", bundledDuckDBExtensionsDir)
+	var toLoad []string
+	if bundled := bundledExtensions(); len(bundled) > 0 {
+		versionDirs, platform, err := engineExtensionDirs(db)
+		if err != nil {
+			return fmt.Errorf("extension lockdown: read engine version/platform: %w", err)
+		}
+		var missing []string
+		toLoad, missing = planBundledPreload(bundled, versionDirs, platform)
+		for _, name := range missing {
+			slog.Error("Bundled extension is not built for this DuckDB engine; it cannot be loaded once extensions are locked down.",
+				"extension", name, "engine_version_dirs", versionDirs, "platform", platform, "bundled_dir", bundledDuckDBExtensionsDir)
+		}
 	}
 	return lockDownExtensions(db, toLoad)
 }
 
-func queryExtensionStates(db *sql.DB) (map[string]extensionState, error) {
-	rows, err := db.Query("SELECT extension_name, installed, loaded FROM duckdb_extensions()")
-	if err != nil {
-		return nil, err
+// engineExtensionDirs returns the directory names DuckDB resolves extensions
+// under for this engine (a release build uses its version tag, a dev build its
+// source id; both are returned) and its platform. Neither query touches the
+// filesystem.
+func engineExtensionDirs(db *sql.DB) ([]string, string, error) {
+	var libraryVersion, sourceID, platform string
+	if err := db.QueryRow("SELECT library_version, source_id, platform FROM pragma_version(), pragma_platform()").
+		Scan(&libraryVersion, &sourceID, &platform); err != nil {
+		return nil, "", err
 	}
-	defer func() { _ = rows.Close() }()
-	state := make(map[string]extensionState)
-	for rows.Next() {
-		var name string
-		var s extensionState
-		if err := rows.Scan(&name, &s.installed, &s.loaded); err != nil {
-			return nil, err
+	if libraryVersion != "" && !strings.HasPrefix(libraryVersion, "v") {
+		libraryVersion = "v" + libraryVersion
+	}
+	var dirs []string
+	for _, d := range []string{libraryVersion, sourceID} {
+		if d != "" && (len(dirs) == 0 || dirs[0] != d) {
+			dirs = append(dirs, d)
 		}
-		state[name] = s
 	}
-	return state, rows.Err()
+	return dirs, platform, nil
 }
 
 // planBundledPreload picks the bundled extensions to LOAD before the lockdown:
-// those the engine reports installed but not yet loaded. Bundled names the
-// engine does not see at all are returned as missing.
-func planBundledPreload(bundled []string, state map[string]extensionState) (toLoad, missing []string) {
-	for _, name := range bundled {
-		s, known := state[name]
-		switch {
-		case known && s.loaded:
-			// Already loaded (statically linked or a configured extension).
-		case known && s.installed:
+// those with a binary for one of the engine's version directories and its
+// platform. Names bundled only for some other version or platform are returned
+// as missing; LOADing them by name would trigger a network autoinstall.
+// LOAD of an already-loaded extension (statically linked, or loaded from
+// cfg.Extensions) is a no-op, so loaded state does not need checking.
+func planBundledPreload(bundled []bundledExtension, versionDirs []string, platform string) (toLoad, missing []string) {
+	dirs := make(map[string]struct{}, len(versionDirs))
+	for _, d := range versionDirs {
+		dirs[d] = struct{}{}
+	}
+	usable := make(map[string]bool)
+	for _, b := range bundled {
+		_, versionOK := dirs[b.versionDir]
+		usable[b.name] = usable[b.name] || (versionOK && b.platform == platform)
+	}
+	for name, ok := range usable {
+		if ok {
 			toLoad = append(toLoad, name)
-		default:
+		} else {
 			missing = append(missing, name)
 		}
 	}
+	sort.Strings(toLoad)
+	sort.Strings(missing)
 	return toLoad, missing
 }
 
@@ -121,29 +141,28 @@ func lockDownExtensions(db duckLakeSQLExecer, preload []string) error {
 	return nil
 }
 
-// bundledExtensionNames returns the sorted, de-duplicated names of the
-// extension binaries baked into the image under bundledDuckDBExtensionsDir
-// (<version>/<platform>/<name>.duckdb_extension). It is empty outside the
-// container image, where extensions come from DuckDB's signed repository.
-func bundledExtensionNames() []string {
+// bundledExtensions lists the extension binaries baked into the image under
+// bundledDuckDBExtensionsDir. It is empty outside the container image, where
+// extensions come from DuckDB's signed repository.
+func bundledExtensions() []bundledExtension {
 	matches, err := filepath.Glob(filepath.Join(bundledDuckDBExtensionsDir, "*", "*", "*.duckdb_extension"))
 	if err != nil {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(matches))
-	names := make([]string, 0, len(matches))
+	sort.Strings(matches)
+	out := make([]bundledExtension, 0, len(matches))
 	for _, match := range matches {
 		name := strings.TrimSuffix(filepath.Base(match), ".duckdb_extension")
 		if !bundledExtensionNamePattern.MatchString(name) {
 			slog.Warn("Skipping bundled extension with unexpected file name.", "path", match)
 			continue
 		}
-		if _, dup := seen[name]; dup {
-			continue
-		}
-		seen[name] = struct{}{}
-		names = append(names, name)
+		platformDir := filepath.Dir(match)
+		out = append(out, bundledExtension{
+			name:       name,
+			versionDir: filepath.Base(filepath.Dir(platformDir)),
+			platform:   filepath.Base(platformDir),
+		})
 	}
-	sort.Strings(names)
-	return names
+	return out
 }
