@@ -121,8 +121,14 @@ func TestReplayUserSecrets(t *testing.T) {
 		"CREATE PERSISTENT SECRET bad_one (TYPE not_a_type)",
 	})
 
-	if names := secretNames(t, db, "WHERE persistent"); !names["good_one"] {
-		t.Errorf("good_one not replayed; have %v", names)
+	// Stored PERSISTENT statements are replayed as in-memory TEMPORARY secrets
+	// on workers so secret_directory on disk does not need to be writable under
+	// enable_external_access = false.
+	if names := secretNames(t, db, "WHERE NOT persistent"); !names["good_one"] {
+		t.Errorf("good_one not replayed in-memory; have %v", names)
+	}
+	if names := secretNames(t, db, "WHERE persistent"); names["good_one"] {
+		t.Errorf("good_one was written as a disk-persistent secret; want in-memory")
 	}
 	if len(warnings) != 1 {
 		t.Fatalf("warnings = %v, want exactly 1", warnings)

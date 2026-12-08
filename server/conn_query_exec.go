@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -113,8 +114,13 @@ func (c *clientConn) executeQueryDirect(query, cmdType string) error {
 // `USE ducklake` does. That alias was validated against the session's own org
 // at connect time, so it can only ever name this session's own catalog.
 //
-// Any other `USE <name>` and all other statements are passed through unchanged.
+// Any other `USE <name>` and all other statements are passed through unchanged,
+// apart from the plain `INSTALL <name>` rewrite in rewriteInstallToLoad, which
+// applies to every session.
 func (c *clientConn) rewriteDirectQuery(query string) string {
+	if rewritten, ok := rewriteInstallToLoad(query); ok {
+		return rewritten
+	}
 	if c == nil || c.server == nil || c.passthrough || !c.catalogUseRewrite {
 		return query
 	}
@@ -152,6 +158,58 @@ func (c *clientConn) rewriteDirectQuery(query string) string {
 		rewritten += ";"
 	}
 	return rewritten
+}
+
+// plainExtensionStatementPattern matches `INSTALL <name>` or `LOAD <name>` with
+// a bare or double-quoted identifier and nothing else: no FROM repository,
+// VERSION, path, or FORCE. The identifier cannot hold a `;` or a quote, so a
+// query that is only such statements can be split on `;`.
+var plainExtensionStatementPattern = regexp.MustCompile(`(?i)^(INSTALL|LOAD)\s+(?:([a-z_][a-z0-9_]*)|"([a-z_][a-z0-9_]*)")$`)
+
+// rewriteInstallToLoad turns each plain `INSTALL <name>` into `LOAD <name>`
+// when the query contains only plain INSTALL and LOAD statements, for example
+// `INSTALL delta; LOAD delta`. DuckDB receives such a query as one native
+// string, so the statements are rewritten here, not one by one.
+//
+// The runtime lockdown leaves the extension directory unwritable, so every
+// INSTALL fails, even for an extension that is already loaded. Clients such as
+// PostHog's DuckLake copy workflows run `INSTALL x` then `LOAD x` before each
+// use. LOAD succeeds only for an extension that is built in or already loaded
+// (the bundled set), and otherwise fails with the extension lockdown's own
+// error. The rewrite therefore never permits anything that LOAD itself refuses.
+func rewriteInstallToLoad(query string) (string, bool) {
+	stripped := strings.TrimSpace(stripLeadingComments(query))
+	// Every query passes through here: leave before splitting anything else.
+	head := strings.ToUpper(stripped[:min(len(stripped), len("INSTALL"))])
+	if !strings.HasPrefix(head, "INSTALL") && !strings.HasPrefix(head, "LOAD") {
+		return query, false
+	}
+	trailingSemicolon := strings.HasSuffix(stripped, ";")
+	parts := strings.Split(strings.TrimSuffix(stripped, ";"), ";")
+	loads := make([]string, 0, len(parts))
+	installs := 0
+	for _, part := range parts {
+		m := plainExtensionStatementPattern.FindStringSubmatch(strings.TrimSpace(part))
+		if m == nil {
+			return query, false
+		}
+		if strings.EqualFold(m[1], "INSTALL") {
+			installs++
+		}
+		name := m[2]
+		if name == "" {
+			name = m[3]
+		}
+		loads = append(loads, "LOAD "+name)
+	}
+	if installs == 0 {
+		return query, false
+	}
+	rewritten := strings.Join(loads, "; ")
+	if trailingSemicolon {
+		rewritten += ";"
+	}
+	return rewritten, true
 }
 
 // namesDuckLakeCatalog reports whether name is this session's logical alias for

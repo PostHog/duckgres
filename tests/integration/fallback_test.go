@@ -105,9 +105,11 @@ func TestFallbackExtensionCommands(t *testing.T) {
 	tests := []QueryTest{
 		// Note: INSTALL and LOAD may fail if extension isn't available,
 		// but the point is that the syntax is accepted and passed to DuckDB
+		// duckdb_extensions() scans the extension directory, which the runtime
+		// lockdown forbids; pg_extension serves a pre-lockdown snapshot.
 		{
 			Name:         "select_installed_extensions",
-			Query:        "SELECT extension_name, installed FROM duckdb_extensions() WHERE installed = true LIMIT 5",
+			Query:        "SELECT extname, extversion FROM pg_extension LIMIT 5",
 			DuckgresOnly: true,
 		},
 	}
@@ -402,16 +404,17 @@ func TestFallbackUtilityCommands(t *testing.T) {
 	t.Run("set_reset", func(t *testing.T) {
 		skipIfKnown(t)
 
-		// DuckDB SET command - use a safe setting
-		_, err := db.Exec("SET memory_limit = '2GB'")
+		// DuckDB-only SET VARIABLE / RESET VARIABLE command exercises native
+		// fallback while respecting lock_configuration = true.
+		_, err := db.Exec("SET VARIABLE fallback_test_var = 'ok'")
 		if err != nil {
-			t.Fatalf("SET failed: %v", err)
+			t.Fatalf("SET VARIABLE failed: %v", err)
 		}
 
-		// RESET command
-		_, err = db.Exec("RESET memory_limit")
+		// RESET VARIABLE command
+		_, err = db.Exec("RESET VARIABLE fallback_test_var")
 		if err != nil {
-			t.Fatalf("RESET failed: %v", err)
+			t.Fatalf("RESET VARIABLE failed: %v", err)
 		}
 	})
 }
@@ -519,16 +522,17 @@ func TestFallbackUtilityWithComments(t *testing.T) {
 	t.Run("set_with_multiline_comment", func(t *testing.T) {
 		skipIfKnown(t)
 
-		// SET with multi-line comment
-		_, err := db.Exec("/* configure\n   memory\n   limit */ SET memory_limit = '1GB'")
+		// SET VARIABLE with multi-line comment (DuckDB-only syntax, allowed
+		// under lock_configuration = true).
+		_, err := db.Exec("/* configure\n   session\n   variable */ SET VARIABLE fallback_comment_var = 'ok'")
 		if err != nil {
-			t.Fatalf("SET with multiline comment failed: %v", err)
+			t.Fatalf("SET VARIABLE with multiline comment failed: %v", err)
 		}
 
-		// RESET with comment
-		_, err = db.Exec("-- reset to default\nRESET memory_limit")
+		// RESET VARIABLE with comment
+		_, err = db.Exec("-- reset to default\nRESET VARIABLE fallback_comment_var")
 		if err != nil {
-			t.Fatalf("RESET with comment failed: %v", err)
+			t.Fatalf("RESET VARIABLE with comment failed: %v", err)
 		}
 	})
 }

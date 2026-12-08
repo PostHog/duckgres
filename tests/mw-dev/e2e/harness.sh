@@ -1599,14 +1599,16 @@ assert_fork_extensions() { # org password
     "$EXPECT_DUCKDB_SOURCE_ID"*) ;;
     *) fail "DuckDB source_id '$source_id' does not start with patchline commit '$EXPECT_DUCKDB_SOURCE_ID' (upstream engine?)" ;;
   esac
+  # duckdb_extensions() is refused after the runtime lockdown (it scans the
+  # extension directory). pg_extension is a snapshot taken before the lockdown,
+  # after ConfigureMainDB preloaded the bundled forks, so it reports the
+  # loaded fork versions.
   dl="$(pg "$1" "$2" ducklake \
-    "SELECT extension_version FROM duckdb_extensions() WHERE extension_name='ducklake' AND loaded")"
+    "SELECT extversion FROM pg_extension WHERE extname='ducklake'")"
   [ "$dl" = "$EXPECT_DUCKLAKE_SHA" ] || \
     fail "ducklake extension version '$dl' != fork '$EXPECT_DUCKLAKE_SHA' (upstream swap?)"
-  # httpfs autoloads on the first S3 touch; a DuckLake R/W has already happened
-  # by the time we call this, so it is loaded.
   hf="$(pg "$1" "$2" ducklake \
-    "SELECT COALESCE(extension_version,'') FROM duckdb_extensions() WHERE extension_name='httpfs'")"
+    "SELECT COALESCE(extversion,'') FROM pg_extension WHERE extname='httpfs'")"
   [ "$hf" = "$EXPECT_HTTPFS_SHA" ] || \
     fail "httpfs extension version '$hf' != fork '$EXPECT_HTTPFS_SHA' (upstream swap?)"
 }
@@ -1636,8 +1638,89 @@ extension_lockdown() { # org password
       fail "$1 SET GLOBAL $s = true succeeded; the extension lockdown must be one-way"
     fi
     case "$out" in
-      *"Cannot change $s setting while database is running"*) ;;
+      *"Cannot change $s setting while database is running"*|*"the configuration has been locked"*) ;;
       *) fail "$1 SET GLOBAL $s = true failed for an unexpected reason: $out" ;;
+    esac
+  done
+
+  # duckgres runs a plain INSTALL as LOAD (server/conn_query_exec.go), so the
+  # INSTALL-then-LOAD setup in PostHog's DuckLake copy workflows works for every
+  # bundled extension. delta is bundled for those workflows.
+  for ext in ducklake httpfs delta; do
+    out="$(pg_try "$1" "$2" ducklake "INSTALL $ext; LOAD $ext")" || \
+      fail "$1 INSTALL $ext; LOAD $ext failed on a locked worker: $out"
+  done
+  if out="$(pg_try "$1" "$2" ducklake "INSTALL spatial")"; then
+    fail "$1 INSTALL spatial succeeded; an extension that is not bundled must stay unloadable"
+  fi
+  case "$out" in
+    *"Loading external extensions is disabled"*) ;;
+    *) fail "$1 INSTALL spatial failed for an unexpected reason: $out" ;;
+  esac
+}
+
+# ---- runtime DuckDB lockdown + blocked functions --------------------------
+# After catalog ATTACH + post-attach SETs finish, ActivateDBConnection locks
+# the worker DB (server/runtime_lockdown.go): enable_external_access = false,
+# disabled_filesystems = 'HTTPFileSystem', lock_configuration = true. In
+# addition, server/blocked_functions.go blocks postgres_*, read_blob,
+# read_text, read_postgres_binary, and query() for ALL connections including
+# root/unscoped.
+runtime_lockdown() { # org password
+  log "DuckDB runtime lockdown + blocked functions on $1"
+  v="$(pg "$1" "$2" ducklake "SELECT value FROM duckdb_settings() WHERE name='lock_configuration'")"
+  [ "$v" = "true" ] || fail "$1 lock_configuration='$v' on a worker, want true"
+  v="$(pg "$1" "$2" ducklake "SELECT value FROM duckdb_settings() WHERE name='enable_external_access'")"
+  [ "$v" = "false" ] || fail "$1 enable_external_access='$v' on a worker, want false"
+
+  for stmt in \
+    "SET GLOBAL disabled_filesystems = ''" \
+    "SET GLOBAL enable_external_access = true" \
+    "SET GLOBAL lock_configuration = false" \
+    "SET s3_endpoint = '169.254.169.254'"; do
+    if out="$(pg_try "$1" "$2" ducklake "$stmt")"; then
+      fail "$1 $stmt succeeded; configuration must be locked"
+    fi
+    case "$out" in
+      *"the configuration has been locked"*) ;;
+      *) fail "$1 $stmt failed for an unexpected reason: $out" ;;
+    esac
+  done
+
+  # Session tuning the control plane and real clients set after the lockdown.
+  pg "$1" "$2" ducklake "SET preserve_insertion_order TO FALSE; SET threads = 2; SET memory_limit = '1GB';" >/dev/null \
+    || fail "$1 allowlisted session settings were rejected under lock_configuration"
+
+  for stmt in \
+    "SELECT * FROM read_csv_auto('/proc/1/environ')" \
+    "SELECT * FROM glob('/etc/*')" \
+    "SELECT * FROM glob('/data/secrets/*')" \
+    "COPY (SELECT 1) TO '/tmp/e2e_exfil.csv' (FORMAT CSV, HEADER false)"; do
+    if out="$(pg_try "$1" "$2" ducklake "$stmt")"; then
+      fail "$1 $stmt succeeded; local filesystem access must be blocked"
+    fi
+    case "$out" in
+      *"Permission Error"*) ;;
+      *) fail "$1 $stmt failed for an unexpected reason: $out" ;;
+    esac
+  done
+
+  for stmt in \
+    "SELECT * FROM read_text('/proc/self/environ')" \
+    "SELECT * FROM read_blob('/etc/hostname')" \
+    "SELECT * FROM read_blob('http://169.254.169.254/latest/meta-data/')" \
+    "SELECT * FROM postgres_scan('host=shard-001-pooler', 'pg_catalog', 'pg_roles')" \
+    "SELECT * FROM postgres_scan_pushdown('host=shard-001-pooler', 'pg_catalog', 'pg_roles')" \
+    "SELECT * FROM postgres_query('host=shard-001-pooler', 'SELECT 1')" \
+    "CALL postgres_execute('host=shard-001-pooler', 'SELECT 1')" \
+    "SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT 1'))" \
+    "SELECT * FROM query('SELECT 1')"; do
+    if out="$(pg_try "$1" "$2" ducklake "$stmt")"; then
+      fail "$1 $stmt succeeded; blocked function must be refused"
+    fi
+    case "$out" in
+      *"permission denied"*) ;;
+      *) fail "$1 $stmt failed for an unexpected reason: $out" ;;
     esac
   done
 }
@@ -4880,6 +4963,7 @@ lane_cnpg() { # full wire/catalog/concurrency/sizing coverage on the cnpg org
   cancel_then_reuse_same_session "$CNPG" "$cnpg_pw"
   assert_fork_extensions "$CNPG" "$cnpg_pw"   # after a DuckLake R/W (httpfs loaded)
   extension_lockdown     "$CNPG" "$cnpg_pw"   # forks loaded above, then gates closed
+  runtime_lockdown       "$CNPG" "$cnpg_pw"   # lock_configuration, external access, blocked functions
   http_proxy_guard       "$CNPG" "$cnpg_pw"   # clients cannot clear/replace the worker's HTTP proxy
   assert_worker_pod      "$CNPG" "$cnpg_pw"  # reacquires a live DuckLake worker if one just retired
   concurrent_connections "$CNPG" "$cnpg_pw"

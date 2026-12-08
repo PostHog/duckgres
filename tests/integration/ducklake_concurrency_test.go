@@ -138,7 +138,7 @@ func TestDuckLakeConcurrentTransactions(t *testing.T) {
 	if err := conn.QueryRow("SELECT library_version FROM pragma_version()").Scan(&duckdbVer); err != nil {
 		duckdbVer = "unknown"
 	}
-	rows, err := conn.Query("SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'ducklake' AND loaded")
+	rows, err := conn.Query("SELECT extversion FROM pg_extension WHERE extname = 'ducklake'")
 	if err == nil {
 		if rows.Next() {
 			_ = rows.Scan(&ducklakeVer)

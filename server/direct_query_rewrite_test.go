@@ -104,6 +104,38 @@ func TestRewriteDirectQueryPreservesUseWithoutCatalogRewrite(t *testing.T) {
 	}
 }
 
+func TestRewriteDirectQueryInstallBecomesLoad(t *testing.T) {
+	sessions := map[string]*clientConn{
+		"catalog rewrite": {server: &Server{}, database: "ducklake", catalogUseRewrite: true},
+		"passthrough":     {server: &Server{}, database: "ducklake", passthrough: true},
+	}
+	tests := []struct {
+		query string
+		want  string
+	}{
+		{"INSTALL httpfs", "LOAD httpfs"},
+		{"install delta;", "LOAD delta;"},
+		{`INSTALL "ducklake"`, "LOAD ducklake"},
+		{"/* setup */ INSTALL json", "LOAD json"},
+		{"INSTALL delta; LOAD delta;", "LOAD delta; LOAD delta;"},
+		{"LOAD json", "LOAD json"},
+		{"INSTALL spatial FROM community", "INSTALL spatial FROM community"},
+		{"FORCE INSTALL httpfs", "FORCE INSTALL httpfs"},
+		{"INSTALL httpfs VERSION 'v1.5.5'", "INSTALL httpfs VERSION 'v1.5.5'"},
+		{"INSTALL '/tmp/x.duckdb_extension'", "INSTALL '/tmp/x.duckdb_extension'"},
+		{"INSTALL httpfs; SELECT 1", "INSTALL httpfs; SELECT 1"},
+	}
+	for name, c := range sessions {
+		for _, tc := range tests {
+			t.Run(name+"/"+tc.query, func(t *testing.T) {
+				if got := c.rewriteDirectQuery(tc.query); got != tc.want {
+					t.Fatalf("rewriteDirectQuery(%q) = %q, want %q", tc.query, got, tc.want)
+				}
+			})
+		}
+	}
+}
+
 // TestRewriteDirectQueryLogicalCatalogAlias covers a session connected under
 // its org's Trino catalog name: `USE <alias>` must reach the same physical
 // catalog as `USE ducklake`, so a client that sees one catalog name can switch

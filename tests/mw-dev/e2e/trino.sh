@@ -314,7 +314,10 @@ log "TLS/password auth, discovery, and DDL/DML"
 [ "$(scalar "$DB_A" "$pw_a" 'SELECT 1')" = 1 ] || fail "Trino SELECT 1 failed"
 [ "$(bootstrap_pair_fingerprint)" = "$bootstrap_initial_fingerprint" ] || fail "tenant provisioning replaced bootstrap credential pairs"
 must_fail "$DB_A" definitely-wrong-password 'SELECT 1' '401|Unauthorized|Authentication|credentials'
-must_fail "$ORG_A" "$pw_a" 'SELECT 1' '403'
+# The Gateway answers an unadmitted principal with the same 401 Basic challenge
+# as a wrong password, so callers cannot enumerate tenants or usernames
+# (PostHog/trino-gateway#45, #46).
+must_fail "$ORG_A" "$pw_a" 'SELECT 1' '401'
 catalogs="$(trino_query "$DB_A" "$pw_a" 'SHOW CATALOGS')"
 printf %s "$catalogs" | jq -e --arg c "$CAT_A" 'any(.[]; .[0] == $c)' >/dev/null || fail "own catalog absent: $catalogs"
 printf %s "$catalogs" | jq -e --arg c "$CAT_B" 'all(.[]; .[0] != $c)' >/dev/null || fail "foreign catalog visible before tenant B exists"

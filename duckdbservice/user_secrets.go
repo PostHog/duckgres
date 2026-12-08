@@ -119,7 +119,12 @@ func replayUserSecrets(ctx context.Context, h secretDBHandle, username string, s
 			warnings = append(warnings, fmt.Sprintf("persistent secret %q was not restored: secrets that set an HTTP proxy are not allowed; %s", name, hint))
 			continue
 		}
-		if _, err := h.ExecContext(ctx, stmt); err != nil {
+		// Workers run with enable_external_access = false and no disk access to
+		// secret_directory; durability comes from the control plane's Postgres
+		// store, so replay stored PERSISTENT statements as in-memory TEMPORARY
+		// secrets on the worker.
+		execStmt := usersecrets.ToInMemoryDDL(stmt)
+		if _, err := h.ExecContext(ctx, execStmt); err != nil {
 			slog.Warn("Failed to replay user persistent secret.",
 				"user", username, "secret", name, "error", err)
 			warnings = append(warnings, fmt.Sprintf("persistent secret %q could not be restored: %v", name, err))

@@ -308,6 +308,16 @@ type Config struct {
 	// recycle wipe is how workers stay clean.
 	PinSecretDirectory bool
 
+	// DeferLockdownUntilActivate is an internal lifecycle marker set ONLY by
+	// shared-warm workers during Warmup() (duckdbservice.sharedWarmupConfig).
+	// Shared-warm workers open DuckDB before they know which tenant they will
+	// serve; ActivateDBConnection still needs to run ATTACH, http_proxy,
+	// pg_pool_*, http_retries, and parquet-prefetch SETs before applying the
+	// runtime lockdown (enable_external_access = false, disabled_filesystems,
+	// lock_configuration = true). Shared-warm workers refuse all client
+	// sessions until ActivateDBConnection finishes and locks the instance.
+	DeferLockdownUntilActivate bool
+
 	// UserSecrets persists per-user CREATE PERSISTENT SECRET statements
 	// across sessions and worker pods. Set by the multitenant control plane
 	// (remote backend, config-store-backed); nil everywhere else, in which
@@ -1280,10 +1290,10 @@ func seedBundledExtensions(srcRoot, dstRoot string) error {
 // nightly repo to overwrite stale stable copies seeded on prior worker
 // upgrades. It can also carry checksum-pinned upstream fixes within one
 // DuckDB patch release, so refreshing on every boot keeps the on-disk
-// extension cache in sync with whatever the running image bundles. json is
-// a stock DuckDB extension that we pull from the stable repo for the engine's
-// version — it doesn't ship intra-version changes, so it's intentionally
-// omitted.
+// extension cache in sync with whatever the running image bundles. json and
+// delta are stock DuckDB extensions that we pull from the stable repo for the
+// engine's version — they don't ship intra-version changes, so they're
+// intentionally omitted.
 func shouldRefreshBundledExtension(srcPath string) bool {
 	switch filepath.Base(srcPath) {
 	case "httpfs.duckdb_extension",
@@ -1437,6 +1447,12 @@ func ConfigureDBConnection(db *sql.DB, cfg Config, duckLakeSem chan struct{}, us
 	applyHTTPFSRetryBudget(db)
 	applyParquetPrefetchPolicy(db, cfg.DisableParquetPrefetching)
 
+	if !cfg.DeferLockdownUntilActivate {
+		if err := applyRuntimeLockdown(db, cfg); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -1473,6 +1489,10 @@ func ActivateDBConnection(db *sql.DB, cfg Config, duckLakeSem chan struct{}, use
 	// applyHTTPFSRetryBudget for why this can't run in ConfigureMainDB.
 	applyHTTPFSRetryBudget(db)
 	applyParquetPrefetchPolicy(db, cfg.DisableParquetPrefetching)
+
+	if err := applyRuntimeLockdown(db, cfg); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -1521,6 +1541,11 @@ func CreatePassthroughDBConnection(cfg Config, duckLakeSem chan struct{}, userna
 	// applyHTTPFSRetryBudget for why this can't run in ConfigureMainDB.
 	applyHTTPFSRetryBudget(db)
 	applyParquetPrefetchPolicy(db, cfg.DisableParquetPrefetching)
+
+	if err := applyRuntimeLockdown(db, cfg); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	return db, nil
 }
@@ -1586,8 +1611,8 @@ func shouldInstallExtension(name string) bool {
 	// The bundle-skip optimization assumes a bundled .duckdb_extension on disk
 	// is enough — LOAD finds the file via extension_directory and DuckDB treats
 	// it as installed. That holds for the PostHog-fork extensions (httpfs,
-	// ducklake) and the upstream ones we ship (json, postgres_scanner): LOAD
-	// against the seeded extension_directory file just works.
+	// ducklake) and the upstream ones we ship (json, delta, postgres_scanner):
+	// LOAD against the seeded extension_directory file just works.
 	return !hasBundledExtensionBinary(name)
 }
 

@@ -495,6 +495,12 @@ func (p *SessionPool) sharedWarmupConfig() server.Config {
 	cfg := p.cfg
 	if p.sharedWarmMode {
 		cfg.DuckLake = server.DuckLakeConfig{}
+		// Defer the runtime DuckDB lockdown (enable_external_access = false,
+		// disabled_filesystems, lock_configuration = true) until
+		// ActivateDBConnection finishes attaching the tenant's DuckLake catalog
+		// and applying its post-attach settings. Sessions cannot be created on
+		// a shared-warm worker until activation completes.
+		cfg.DeferLockdownUntilActivate = true
 	}
 	return cfg
 }
