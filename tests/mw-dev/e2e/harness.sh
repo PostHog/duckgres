@@ -1642,6 +1642,69 @@ extension_lockdown() { # org password
   done
 }
 
+# ---- HTTP proxy guard -----------------------------------------------------
+# On the remote backend a client must not be able to clear or replace the
+# worker's HTTP proxy (server/http_proxy_guard.go): SET/RESET http_proxy, or an
+# HTTP secret with its own HTTP_PROXY, sends httpfs requests straight out of
+# the worker pod instead of through the cache proxy's destination checks. The
+# control plane rejects any client statement that names the setting with 42501
+# before it reaches a worker, on both protocols and in every user mode.
+#
+# mw-dev runs no cache proxy, so http_proxy is empty on these workers and a
+# bypass would not be observable here. What is asserted is the user-visible
+# contract: each spelling is refused with the guard's own message, and the
+# session survives the refusal. The cache proxy's own address checks are
+# unit-only (cmd/cache-proxy/egress_test.go), like the rest of the proxy.
+http_proxy_guard() { # org password
+  log "HTTP proxy guard on $1"
+  guard_msg="the HTTP proxy settings are managed by duckgres"
+  for stmt in "SET http_proxy = ''" "SET GLOBAL http_proxy = '10.0.0.5:3128'" \
+              "RESET http_proxy" "PRAGMA http_proxy = ''" \
+              "SET http_proxy_username = 'x'" \
+              "CREATE TEMPORARY SECRET e2e_http_proxy (TYPE http, HTTP_PROXY '10.0.0.5:3128')"; do
+    if out="$(pg_try "$1" "$2" ducklake "$stmt")"; then
+      fail "$1 '$stmt' succeeded; client statements must not change the HTTP proxy"
+    fi
+    case "$out" in
+      *"$guard_msg"*) ;;
+      *) fail "$1 '$stmt' failed for an unexpected reason (guard not applied?): $out" ;;
+    esac
+    case "$out" in
+      *10.0.0.5*) fail "$1 guard rejection echoed the statement: $out" ;;
+    esac
+  done
+  # Extended protocol: the guard sits on Parse too. psql's \bind sends
+  # Parse/Bind/Execute instead of a simple Query. pg_script retries cold-pool
+  # backpressure and prints a real error on stderr, hence 2>&1.
+  if out="$(pg_script "$1" "$2" ducklake "SET http_proxy = '' \\bind \\g" 2>&1)"; then
+    fail "$1 extended-protocol SET http_proxy succeeded: $out"
+  fi
+  case "$out" in
+    *"$guard_msg"*) ;;
+    *) fail "$1 extended-protocol SET http_proxy failed for an unexpected reason: $out" ;;
+  esac
+  # A multi-statement batch is refused as a whole.
+  if out="$(pg_try "$1" "$2" ducklake "SELECT 1; SET http_proxy = ''")"; then
+    fail "$1 batch containing SET http_proxy succeeded: $out"
+  fi
+  case "$out" in
+    *"$guard_msg"*) ;;
+    *) fail "$1 batch containing SET http_proxy was not refused: $out" ;;
+  esac
+  # A refused statement is an ordinary ERROR: the same session keeps working.
+  # ON_ERROR_STOP is switched off inside the script so psql runs the SELECT
+  # after the refusal on the same connection.
+  out="$(pg_script "$1" "$2" ducklake "\\set ON_ERROR_STOP 0
+SET http_proxy = '';
+SELECT 41 + 1;" 2>&1)" || fail "$1 session-survival script failed: $out"
+  case "$out" in
+    *"$guard_msg"*) ;;
+    *) fail "$1 SET http_proxy in a script was not refused: $out" ;;
+  esac
+  [ "$(printf '%s\n' "$out" | tail -1)" = "42" ] || \
+    fail "$1 session did not survive a refused SET http_proxy: $out"
+}
+
 # ---- catalog read/write ---------------------------------------------------
 rw_ducklake() { # org password
   log "DuckLake R/W on $1"
@@ -4795,6 +4858,7 @@ lane_cnpg() { # full wire/catalog/concurrency/sizing coverage on the cnpg org
   cancel_then_reuse_same_session "$CNPG" "$cnpg_pw"
   assert_fork_extensions "$CNPG" "$cnpg_pw"   # after a DuckLake R/W (httpfs loaded)
   extension_lockdown     "$CNPG" "$cnpg_pw"   # forks loaded above, then gates closed
+  http_proxy_guard       "$CNPG" "$cnpg_pw"   # clients cannot clear/replace the worker's HTTP proxy
   assert_worker_pod      "$CNPG" "$cnpg_pw"  # reacquires a live DuckLake worker if one just retired
   concurrent_connections "$CNPG" "$cnpg_pw"
   concurrent_writers     "$CNPG" "$cnpg_pw"

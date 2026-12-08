@@ -261,6 +261,20 @@ func main() {
 	proxy.maxSpanBlocks = maxSpanBlocks
 	proxy.connectAllowedSuffixes = connectAllowedSuffixes
 
+	// Comma-separated CIDRs an origin may resolve to even though they are not
+	// public (an S3 interface VPC endpoint, an in-cluster MinIO). Empty in
+	// production: every origin connection must reach a public address. See
+	// egress.go.
+	allowedPrivate, err := parseAllowedPrivateCIDRs(os.Getenv("ORIGIN_ALLOWED_PRIVATE_CIDRS"))
+	if err != nil {
+		slog.Error("Invalid origin address policy.", "error", err)
+		os.Exit(1)
+	}
+	proxy.setOriginAddressPolicy(&originAddressPolicy{allowedPrefixes: allowedPrivate})
+	if len(allowedPrivate) > 0 {
+		slog.Warn("Origin address policy allows private destinations.", "cidrs", allowedPrivate)
+	}
+
 	// Forward HTTP proxy (DuckDB httpfs traffic). ServeMux can't match absolute
 	// URLs in forward-proxy requests, so use the handler directly.
 	s3Server := &http.Server{Addr: listenAddr, Handler: http.HandlerFunc(proxy.HandleProxy)}

@@ -282,6 +282,9 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 					oe.writeTo(w)
 					return false
 				}
+				if writeOriginAddressRefusal(w, r, "forward", err) {
+					return false
+				}
 				slog.Error("Block span fetch failed.", "url", urlStr, "blocks", fmt.Sprintf("%d-%d", lo, hi), "error", err)
 				http.Error(w, err.Error(), http.StatusBadGateway)
 				return false
