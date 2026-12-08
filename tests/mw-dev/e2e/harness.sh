@@ -5245,6 +5245,42 @@ lane_reshard() {
   engine_main
 }
 
+# lane_lockdown is the short security lane that runs on every pull request. It
+# activates one real worker and proves two things on it: the DuckDB lockdown
+# gates hold (extensions, configuration, external access, blocked functions,
+# HTTP proxy), and the ordinary tenant paths that share those gates still work
+# afterwards. The full DuckDB lane also runs these steps, but it is not part of
+# the pull-request workflow, so without this lane a lockdown change reaches
+# production without ever running on a worker pod.
+lane_lockdown() {
+  resolve_cp_ip
+  mkdir -p "$LANE_DIR"
+
+  provision "$CNPG" "$CNPG_BODY" > "$LANE_DIR/prov_cnpg.json" || fail "provision $CNPG failed"
+  cnpg_pw="$(jq -r .password "$LANE_DIR/prov_cnpg.json")"
+  case "$cnpg_pw" in ""|null) fail "provision $CNPG returned no password" ;; esac
+  bootstrap_kubectl
+  wait_state "$CNPG" ready "$READY_TIMEOUT"
+  log "settling ${CONFIG_POLL_SETTLE:-12}s for CP auth cache…"
+  sleep "${CONFIG_POLL_SETTLE:-12}"
+
+  wait_worker "$CNPG" "$cnpg_pw" ducklake
+  basic_query            "$CNPG" "$cnpg_pw"
+  # Tenant paths that must keep working on a locked worker: DuckLake writes to
+  # S3, the COPY spool directory, and persistent secrets replayed per session.
+  rw_ducklake            "$CNPG" "$cnpg_pw"
+  binary_copy_round_trip "$CNPG" "$cnpg_pw"
+  persistent_user_secret "$CNPG" "$cnpg_pw"
+  assert_fork_extensions "$CNPG" "$cnpg_pw"   # after a DuckLake R/W (httpfs loaded)
+  # The gates themselves.
+  extension_lockdown     "$CNPG" "$cnpg_pw"
+  runtime_lockdown       "$CNPG" "$cnpg_pw"
+  http_proxy_guard       "$CNPG" "$cnpg_pw"
+  # A write after the refusals proves the worker is still usable.
+  rw_ducklake            "$CNPG" "$cnpg_pw"
+  log "PASS: DuckDB lockdown gates hold on a real worker and tenant paths still work"
+}
+
 engine_main() {
   resolve_cp_ip
 
@@ -5399,6 +5435,7 @@ main() {
     neutral) lane_neutral ;;
     duckdb) lane_duckdb ;;
     reshard) lane_reshard ;;
+    lockdown) lane_lockdown ;;
     trino) fail "Trino must use e2e/trino.sh" ;;
     *) fail "unknown E2E_SUITE: ${E2E_SUITE:-}" ;;
   esac

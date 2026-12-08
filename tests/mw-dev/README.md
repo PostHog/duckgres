@@ -16,9 +16,13 @@ cnpg-shard metadata stores.
    Postgres + a control-plane Deployment on the test image, spawning worker pods
    in the same namespace.
 4. **Test** via an in-cluster payload Job hitting the CP ClusterIP service.
-   The regular deployment workflow runs only `trino`, exercising Hoglake through
-   Trino. Its numeric identity is `3<base>`, where `base` is the PR number or
-   workflow run ID. Existing neutral, DuckDB, and reshard scripts and unit tests
+   The regular deployment workflow runs two lanes. `trino` exercises Hoglake
+   through Trino; its numeric identity is `3<base>`, where `base` is the PR
+   number or workflow run ID. `lockdown` (identity `4<base>`) activates one
+   real worker and asserts the DuckDB lockdown gates on it (extensions,
+   configuration, external access, blocked functions, HTTP proxy), plus the
+   tenant paths that share those gates (DuckLake writes, COPY spool, persistent
+   secrets). Existing neutral, DuckDB, and reshard scripts and unit tests
    remain available but are not regular deployment matrix lanes. The aggregate
    `e2e` job keeps the existing branch-protection check name.
    `test-e2e` runs `e2e/harness.sh`; `test-scenario` runs the scenario named by
