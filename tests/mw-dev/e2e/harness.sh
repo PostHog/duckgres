@@ -1599,14 +1599,16 @@ assert_fork_extensions() { # org password
     "$EXPECT_DUCKDB_SOURCE_ID"*) ;;
     *) fail "DuckDB source_id '$source_id' does not start with patchline commit '$EXPECT_DUCKDB_SOURCE_ID' (upstream engine?)" ;;
   esac
+  # duckdb_extensions() is refused after the runtime lockdown (it scans the
+  # extension directory). pg_extension is a snapshot taken before the lockdown,
+  # after ConfigureMainDB preloaded the bundled forks, so it reports the
+  # loaded fork versions.
   dl="$(pg "$1" "$2" ducklake \
-    "SELECT extension_version FROM duckdb_extensions() WHERE extension_name='ducklake' AND loaded")"
+    "SELECT extversion FROM pg_extension WHERE extname='ducklake'")"
   [ "$dl" = "$EXPECT_DUCKLAKE_SHA" ] || \
     fail "ducklake extension version '$dl' != fork '$EXPECT_DUCKLAKE_SHA' (upstream swap?)"
-  # httpfs autoloads on the first S3 touch; a DuckLake R/W has already happened
-  # by the time we call this, so it is loaded.
   hf="$(pg "$1" "$2" ducklake \
-    "SELECT COALESCE(extension_version,'') FROM duckdb_extensions() WHERE extension_name='httpfs'")"
+    "SELECT COALESCE(extversion,'') FROM pg_extension WHERE extname='httpfs'")"
   [ "$hf" = "$EXPECT_HTTPFS_SHA" ] || \
     fail "httpfs extension version '$hf' != fork '$EXPECT_HTTPFS_SHA' (upstream swap?)"
 }

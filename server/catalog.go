@@ -930,22 +930,7 @@ func initPgCatalog(db *sql.DB, serverStartTime, processStartTime time.Time, serv
 		}
 	}
 
-	// pg_extension: backed by DuckDB's real extension metadata
-	pgExtensionSQL := `
-		CREATE OR REPLACE VIEW pg_extension AS
-		SELECT
-			row_number() OVER ()::BIGINT AS oid,
-			extension_name::VARCHAR AS extname,
-			0::BIGINT AS extowner,
-			0::BIGINT AS extnamespace,
-			false AS extrelocatable,
-			extension_version::VARCHAR AS extversion,
-			NULL::VARCHAR AS extconfig,
-			NULL::VARCHAR AS extcondition
-		FROM duckdb_extensions()
-		WHERE installed = true
-	`
-	if _, err := db.Exec(pgExtensionSQL); err != nil {
+	if _, err := db.Exec(pgExtensionViewSQL(db)); err != nil {
 		slog.Warn("Failed to create pg_extension view.", "error", err)
 	}
 
@@ -2132,4 +2117,62 @@ func recreatePgNamespaceForDuckLake(db *sql.DB) error {
 	`
 	_, err := db.Exec(pgNamespaceSQL)
 	return err
+}
+
+// pgExtensionViewSQL builds pg_extension from a snapshot of the installed
+// extensions. A live view over duckdb_extensions() fails once the runtime
+// lockdown sets enable_external_access = false, because that function lists
+// the extension directory; psql \dx and BI introspection would then error.
+// The lockdown also refuses INSTALL, so a snapshot taken before it stays
+// accurate. The scan is best effort: the extension directory is shared
+// across processes and can hold another process's locked INSTALL temp files,
+// so a failed scan yields an empty view and must never fail the DB open.
+func pgExtensionViewSQL(db *sql.DB) string {
+	var values []string
+	rows, err := db.Query(`SELECT extension_name, extension_version FROM duckdb_extensions() WHERE installed ORDER BY extension_name`)
+	if err != nil {
+		slog.Warn("Failed to snapshot installed extensions; pg_extension will be empty.", "error", err)
+	} else {
+		for rows.Next() {
+			var name string
+			var version sql.NullString
+			if err := rows.Scan(&name, &version); err != nil {
+				slog.Warn("Failed to snapshot installed extensions; pg_extension will be empty.", "error", err)
+				values = nil
+				break
+			}
+			v := "NULL"
+			if version.Valid {
+				v = sqlStringLiteral(version.String)
+			}
+			values = append(values, fmt.Sprintf("(%s, %s)", sqlStringLiteral(name), v))
+		}
+		if err := rows.Err(); err != nil {
+			slog.Warn("Failed to snapshot installed extensions; pg_extension will be empty.", "error", err)
+			values = nil
+		}
+		_ = rows.Close()
+	}
+
+	source := "SELECT NULL::VARCHAR AS extname, NULL::VARCHAR AS extversion WHERE false"
+	if len(values) > 0 {
+		source = "SELECT * FROM (VALUES " + strings.Join(values, ", ") + ") AS t(extname, extversion)"
+	}
+	return `
+		CREATE OR REPLACE VIEW pg_extension AS
+		SELECT
+			row_number() OVER ()::BIGINT AS oid,
+			extname::VARCHAR AS extname,
+			0::BIGINT AS extowner,
+			0::BIGINT AS extnamespace,
+			false AS extrelocatable,
+			extversion::VARCHAR AS extversion,
+			NULL::VARCHAR AS extconfig,
+			NULL::VARCHAR AS extcondition
+		FROM (` + source + `) AS installed_extensions
+	`
+}
+
+func sqlStringLiteral(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }

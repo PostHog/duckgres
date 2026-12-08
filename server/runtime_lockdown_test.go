@@ -299,6 +299,20 @@ func TestRuntimeLockdownAllowsLegitimateInternals(t *testing.T) {
 			t.Fatalf("ATTACH TYPE POSTGRES err = %v, want Permission Error", err)
 		}
 	})
+
+	t.Run("pg_extension_answers_after_lockdown", func(t *testing.T) {
+		db := openRuntimeLockedDB(t, Config{})
+		var n int
+		if err := db.QueryRow("SELECT count(*) FROM pg_extension").Scan(&n); err != nil {
+			t.Fatalf("pg_extension after lockdown: %v", err)
+		}
+		if n == 0 {
+			t.Fatal("pg_extension is empty; want the installed extensions snapshotted before the lockdown")
+		}
+		if _, err := db.Exec("SELECT count(*) FROM duckdb_extensions()"); err == nil || !strings.Contains(err.Error(), "Permission Error") {
+			t.Fatalf("duckdb_extensions() after lockdown err = %v, want Permission Error (else pg_extension need not be a snapshot)", err)
+		}
+	})
 }
 
 func TestRuntimeLockdownDeferUntilActivate(t *testing.T) {

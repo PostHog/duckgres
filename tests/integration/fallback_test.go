@@ -105,9 +105,11 @@ func TestFallbackExtensionCommands(t *testing.T) {
 	tests := []QueryTest{
 		// Note: INSTALL and LOAD may fail if extension isn't available,
 		// but the point is that the syntax is accepted and passed to DuckDB
+		// duckdb_extensions() scans the extension directory, which the runtime
+		// lockdown forbids; pg_extension serves a pre-lockdown snapshot.
 		{
 			Name:         "select_installed_extensions",
-			Query:        "SELECT extension_name, installed FROM duckdb_extensions() WHERE installed = true LIMIT 5",
+			Query:        "SELECT extname, extversion FROM pg_extension LIMIT 5",
 			DuckgresOnly: true,
 		},
 	}
