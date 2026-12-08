@@ -191,7 +191,7 @@ DuckDB opens with `allow_unsigned_extensions=true` (DSN, `server.DuckDBDSN`) onl
 - **Any extension the server loads from an unsigned or community source must load before the lockdown** (via `cfg.Extensions` or the bundled preload). A new lazy load of such an extension after `ConfigureMainDB` will fail with a signature error.
 - A failed `SET` fails the DB open (fail closed); a failed preload or configured-extension load is logged at error and is permanent for that DB.
 - Opt-out (env-only): `DUCKGRES_DISABLE_EXTENSION_LOCKDOWN=true`, propagated to K8s worker pods (`k8s_pool_spawn.go`) and process-isolation children (`ChildConfig`).
-- Tests: `server/extension_lockdown_test.go`, `TestChildConfigCarriesExtensionLockdownOptOut`, `TestK8sPool_SpawnWorkerPropagatesDisableExtensionLockdown`; harness `extension_lockdown` (duckdb suite).
+- Tests: `server/extension_lockdown_test.go`, `TestChildConfigCarriesExtensionLockdownOptOut`, `TestK8sPool_SpawnWorkerPropagatesDisableExtensionLockdown`, `tests/integration/extension_lockdown_test.go` (per-PR, real pgwire); harness `extension_lockdown` (duckdb suite).
 
 ## Service Credentials — LOAD-BEARING
 
