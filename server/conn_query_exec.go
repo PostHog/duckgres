@@ -521,6 +521,12 @@ func (c *clientConn) executeStatementInBatch(query string, index int) (errSent b
 func (c *clientConn) executeSingleStatement(query string) (errSent bool, fatalErr error) {
 	start := time.Now()
 
+	// Recheck each deparsed (escape-decoded) statement of a batch.
+	if err := c.checkClientHTTPProxyOverride(query); err != nil {
+		c.sendError("ERROR", "42501", err.Error())
+		return true, nil
+	}
+
 	// Check for cursor operations before transpilation
 	tree, parseErr := pg_query.Parse(query)
 	if parseErr == nil && len(tree.Stmts) == 1 {

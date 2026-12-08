@@ -134,3 +134,28 @@ func TestReplayUserSecrets(t *testing.T) {
 		t.Errorf("warning leaks statement text: %q", warnings[0])
 	}
 }
+
+// A persistent secret stored before the control plane started refusing them
+// must not reinstate a client-chosen HTTP proxy on a later session.
+func TestReplayUserSecretsSkipsHTTPProxySecrets(t *testing.T) {
+	db := openSecretTestDB(t)
+
+	warnings := replayUserSecrets(context.Background(), db, "alice", []string{
+		"CREATE PERSISTENT SECRET proxy_bypass (TYPE http, HTTP_PROXY '10.0.0.5:3128', HTTP_PROXY_PASSWORD 'sensitive-value')",
+		"CREATE PERSISTENT SECRET good_one (TYPE s3, KEY_ID 'k', SECRET 's')",
+	})
+
+	names := secretNames(t, db, "")
+	if names["proxy_bypass"] {
+		t.Fatal("a stored secret with its own HTTP proxy was replayed")
+	}
+	if !names["good_one"] {
+		t.Errorf("good_one not replayed; have %v", names)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "proxy_bypass") {
+		t.Fatalf("warnings = %v, want one naming proxy_bypass", warnings)
+	}
+	if strings.Contains(warnings[0], "sensitive-value") || strings.Contains(warnings[0], "10.0.0.5") {
+		t.Errorf("warning leaks statement text: %q", warnings[0])
+	}
+}

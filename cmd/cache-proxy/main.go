@@ -29,6 +29,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/posthog/duckgres/internal/egress"
 	"github.com/posthog/duckgres/internal/netlisten"
 )
 
@@ -260,6 +261,17 @@ func main() {
 	proxy.blockSize = blockSize
 	proxy.maxSpanBlocks = maxSpanBlocks
 	proxy.connectAllowedSuffixes = connectAllowedSuffixes
+
+	// Non-public CIDRs origins may still reach (see README); empty in production.
+	allowedPrivate, err := parseAllowedPrivateCIDRs(os.Getenv("ORIGIN_ALLOWED_PRIVATE_CIDRS"))
+	if err != nil {
+		slog.Error("Invalid origin address policy.", "error", err)
+		os.Exit(1)
+	}
+	proxy.setOriginAddressPolicy(&egress.Policy{AllowedPrefixes: allowedPrivate})
+	if len(allowedPrivate) > 0 {
+		slog.Warn("Origin address policy allows private destinations.", "cidrs", allowedPrivate)
+	}
 
 	// Forward HTTP proxy (DuckDB httpfs traffic). ServeMux can't match absolute
 	// URLs in forward-proxy requests, so use the handler directly.

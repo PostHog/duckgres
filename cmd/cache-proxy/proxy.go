@@ -9,11 +9,13 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/posthog/duckgres/internal/egress"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -48,9 +50,8 @@ type CacheProxy struct {
 	client  *http.Client
 	flights singleFlight
 
-	// connectDial dials CONNECT tunnel targets. It is net.DialTimeout in
-	// production and a seam in tests, where an allowed target (port 443,
-	// non-local hostname) cannot resolve to a real listener.
+	// connectDial dials CONNECT targets with the origin address policy; tests
+	// replace it where an allowed target cannot resolve to a real listener.
 	connectDial func(network, addr string, timeout time.Duration) (net.Conn, error)
 
 	originTimeout             time.Duration
@@ -58,19 +59,22 @@ type CacheProxy struct {
 	originRetryInitialBackoff time.Duration
 	originRetryMaxBackoff     time.Duration
 
-	// cacheHostSuffixes are the Host substrings that identify DuckLake bucket
-	// traffic worth caching. Requests whose Host doesn't contain any of these
-	// are passed through without caching. When the list is non-empty it also
+	// cacheHostSuffixes are the host suffixes that identify DuckLake bucket
+	// traffic worth caching (hostMatchesSuffix: the host equals a suffix or is
+	// a subdomain of one). Requests whose host matches none of these are
+	// passed through without caching. When the list is non-empty it also
 	// bounds the plain-HTTP forward path: a host matching no suffix is
 	// refused with 403 (see forward).
 	cacheHostSuffixes []string
 
 	// connectAllowedSuffixes optionally bounds CONNECT tunnel targets. When
-	// non-empty, the target hostname must contain one of these substrings
-	// (same strings.Contains semantics as cacheHostSuffixes). Empty means any
-	// hostname on port 443 is allowed; the port and local-IP rules always
-	// apply. See connectRefusalReason.
+	// non-empty, the target hostname must match one (hostMatchesSuffix). Empty
+	// means any hostname on port 443; the port rule and the origin address
+	// policy always apply. See connectRefusalReason.
 	connectAllowedSuffixes []string
+
+	// originPolicy is applied by client and connectDial (egress.go).
+	originPolicy *egress.Policy
 
 	// blockMode, blockSize, and maxSpanBlocks configure the block-aligned
 	// serve path (serveBlockAligned): whether it's active, the fixed block
@@ -157,18 +161,23 @@ func (sf *singleFlight) InFlight(key string) (time.Duration, bool) {
 }
 
 func NewCacheProxy(store *DiskCache, peers *PeerManager, cacheHostSuffixes []string) *CacheProxy {
-	return &CacheProxy{
+	p := &CacheProxy{
 		store:                     store,
 		peers:                     peers,
-		client:                    &http.Client{Timeout: defaultOriginTimeout},
-		connectDial:               net.DialTimeout,
 		originTimeout:             defaultOriginTimeout,
 		originRetryMaxAttempts:    defaultOriginRetryMaxAttempts,
 		originRetryInitialBackoff: defaultOriginRetryInitialBackoff,
 		originRetryMaxBackoff:     defaultOriginRetryMaxBackoff,
 		cacheHostSuffixes:         cacheHostSuffixes,
 	}
+	p.setOriginAddressPolicy(&egress.Policy{AllowedPrefixes: defaultOriginAllowedPrefixes})
+	return p
 }
+
+// defaultOriginAllowedPrefixes seeds each new proxy's policy: nil in the
+// binary (main applies ORIGIN_ALLOWED_PRIVATE_CIDRS); tests allow loopback in
+// TestMain for their httptest origins.
+var defaultOriginAllowedPrefixes []netip.Prefix
 
 // How long a peer's /cache/get (or a local wait on a peer's in-flight fill)
 // may block waiting for that peer's fill to land before giving up to origin.
@@ -187,7 +196,7 @@ func (p *CacheProxy) shouldCache(r *http.Request) bool {
 		host = r.Host
 	}
 	for _, s := range p.cacheHostSuffixes {
-		if strings.Contains(host, s) {
+		if hostMatchesSuffix(host, s) {
 			return true
 		}
 	}
@@ -235,6 +244,9 @@ func (p *CacheProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		span.End()
+		if writeOriginAddressRefusal(w, r, "connect", err) {
+			return
+		}
 		slog.Warn("Forward-proxy CONNECT dial failed.", "target", target, "error", err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -311,15 +323,12 @@ func (p *CacheProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 // external HTTPS reads through the proxy while http_proxy is set globally,
 // and 443 is the only port those reads need. Refusing every other port keeps
 // the tunnel from relaying into node-internal services (peer APIs, the
-// control plane, Kubelet). IP literals that name loopback, link-local, or
-// unspecified addresses are refused outright, so the tunnel cannot reach the
-// node itself or the cloud metadata endpoint. When connectAllowedSuffixes is
-// configured the hostname must also contain one of its suffixes.
+// control plane, Kubelet). An IP literal the origin address policy refuses
+// (private, loopback, link-local, ...) is refused here without dialing. When
+// connectAllowedSuffixes is configured the hostname must also match one of
+// its suffixes.
 //
-// Known limit: a hostname is checked as a string, not resolved. A public
-// hostname whose DNS record points at a local address still passes. Closing
-// that gap requires a resolve-and-pin dialer; the port-443 restriction keeps
-// the residual exposure small.
+// A hostname's resolved address is checked when connectDial dials it.
 func (p *CacheProxy) connectRefusalReason(target string) string {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
@@ -328,14 +337,15 @@ func (p *CacheProxy) connectRefusalReason(target string) string {
 	if port != "443" {
 		return "port is not 443"
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-			return "local or non-routable IP literal"
+	if addr, err := netip.ParseAddr(host); err == nil {
+		// A nil policy (a proxy not built by NewCacheProxy) is the strict one.
+		if reason := p.originPolicy.RefusalReason(addr); reason != "" {
+			return "IP literal: " + reason
 		}
 	}
 	if len(p.connectAllowedSuffixes) > 0 {
 		for _, s := range p.connectAllowedSuffixes {
-			if strings.Contains(host, s) {
+			if hostMatchesSuffix(host, s) {
 				return ""
 			}
 		}
@@ -452,6 +462,9 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 			slog.Warn("Origin returned non-2xx; forwarding verbatim.",
 				"url", r.URL.String(), "range", rangeHeader, "status", oe.status, "body_preview", previewBody(oe.body))
 			oe.writeTo(w)
+			return
+		}
+		if writeOriginAddressRefusal(w, r, "forward", err) {
 			return
 		}
 		// True transport-level failure (DNS, connection refused, TLS, timeout):
@@ -723,6 +736,11 @@ func isRetriableOriginFetchError(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
+	// A refused origin address is a policy decision, not a blip.
+	var oae *egress.AddressError
+	if errors.As(err, &oae) {
+		return false
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
@@ -934,6 +952,9 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request) {
 	resp, err := p.client.Do(req)
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
+		if writeOriginAddressRefusal(w, r, "forward", err) {
+			return
+		}
 		slog.Warn("Forward-proxy origin transport failed.",
 			"method", r.Method, "url", r.URL.String(), "error", err)
 		http.Error(w, err.Error(), http.StatusBadGateway)

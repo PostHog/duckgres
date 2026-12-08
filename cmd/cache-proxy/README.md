@@ -20,8 +20,9 @@ available, and forwards cache misses to origin object storage.
 | `CACHE_MAX_CONCURRENT_PEER_PROBES` | `64` | Per-pod non-blocking cap on active summary-mode `/cache/has` HTTP requests and sockets. It is not a process goroutine limit. When exhausted, confirmations are skipped and the request fetches origin. `CACHE_MAX_PEER_PROBES_IN_FLIGHT` is a deprecated alias. |
 | `CACHE_PROXY_ID` | pod name, node name, then hostname | Stable opaque receiver identity used for deterministic peer-summary selection; it must not be a customer or object identifier. |
 | `HEALTH_ADDR` | `:8082` | Health and Prometheus metrics listener. |
-| `CACHE_HOST_SUFFIXES` | empty | Empty means all `GET` hosts are cacheable. Otherwise, cache only hosts containing one of the comma-separated suffixes. When non-empty, the plain-HTTP forward path also refuses targets outside the list with `403`; when empty (legacy mode), forwarding stays unrestricted. |
-| `CONNECT_ALLOWED_SUFFIXES` | empty | Optional hostname substrings a `CONNECT` target must contain. Empty means any hostname on port 443 is allowed. The port-443 and local-IP-refusal rules always apply. |
+| `CACHE_HOST_SUFFIXES` | empty | Empty means all `GET` hosts are cacheable. Otherwise, cache only hosts that equal one of the comma-separated suffixes or are a subdomain of one (`amazonaws.com` matches `bucket.s3.amazonaws.com`, not `amazonaws.com.example.net`). A suffix without a port ignores the request's port; one with a port (`minio:9000`) matches that host and port only. When non-empty, the plain-HTTP forward path also refuses targets outside the list with `403`; when empty (legacy mode), forwarding is limited only by the origin address policy. |
+| `CONNECT_ALLOWED_SUFFIXES` | empty | Optional hostname suffixes a `CONNECT` target must match (same rule as `CACHE_HOST_SUFFIXES`). Empty means any hostname on port 443 is allowed. The port-443 rule and the origin address policy always apply. |
+| `ORIGIN_ALLOWED_PRIVATE_CIDRS` | empty | Comma-separated CIDRs an origin may resolve to although they are not public (an S3 interface VPC endpoint, an in-cluster MinIO). Empty means every origin connection must reach a public address. An invalid CIDR fails startup. |
 | `CACHE_BLOCK_MODE` | `off` | `on` enables block-aligned caching; any other value (including unset) keeps the legacy exact-range path. See [Block-aligned mode](#block-aligned-mode). |
 | `CACHE_BLOCK_SIZE_BYTES` | `8388608` (8 MiB) | Fixed block size for block-aligned mode. When block mode is off, it remains the planning estimate used to derive dynamic Bloom capacity. |
 | `CACHE_BLOCK_MAX_SPAN_BLOCKS` | `8` | Max blocks coalesced into one origin range fetch. Ignored when block mode is off. |
@@ -195,15 +196,24 @@ where tenants share a bucket with per-org path prefixes:
   never enter the key. Peer traffic carries only these opaque keys, so the
   peer protocol is unchanged. Changing the key format invalidates all
   existing on-disk entries: they become unreachable and age out by LRU.
-- **The relay surface is locked down.** `CONNECT` only dials port 443, refuses
-  loopback, link-local, and unspecified IP literals, and optionally requires
-  the hostname to contain a `CONNECT_ALLOWED_SUFFIXES` entry. Port 443 for
-  arbitrary hostnames stays allowed because DuckDB reads external HTTPS
-  sources through the proxy while `http_proxy` is set globally. The
-  plain-HTTP forward path (non-`GET`, passthrough, non-cache hosts) forwards
-  only to hosts matching `CACHE_HOST_SUFFIXES` when that list is configured;
-  signed S3 traffic matches by definition. With no suffixes configured the
-  forward path stays unrestricted for backward compatibility.
+- **The relay surface is locked down.** Every origin connection, on the
+  forward path and through `CONNECT`, must reach a public address: a dialer
+  `Control` hook checks the resolved IP of each connection attempt and refuses
+  private, loopback, link-local, CGNAT, multicast and reserved addresses,
+  and IPv6 forms that embed an IPv4 address (NAT64, 6to4, Teredo), with `403`
+  (policy in `internal/egress`, shared with the worker's cache-proxy router;
+  wiring in `egress.go`; metric `cache_proxy_origin_address_refusals_total{path}`).
+  Checking the dialed address, not the hostname, is what stops a public name
+  that resolves, or later re-resolves, inside the VPC.
+  `ORIGIN_ALLOWED_PRIVATE_CIDRS` lists explicit exceptions. `CONNECT` also
+  only dials port 443 and optionally requires a `CONNECT_ALLOWED_SUFFIXES`
+  match. Port 443 for arbitrary public hostnames stays allowed because DuckDB
+  reads external HTTPS sources through the proxy while `http_proxy` is set
+  globally. The plain-HTTP forward path (non-`GET`, passthrough, non-cache
+  hosts) forwards only to hosts matching `CACHE_HOST_SUFFIXES` when that list
+  is configured; signed S3 traffic matches by definition. Peer traffic
+  (`/cache/*` on sibling pods) uses separate clients and is not subject to the
+  address policy.
 
 ## Block-aligned mode
 
