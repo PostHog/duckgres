@@ -29,6 +29,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/posthog/duckgres/internal/egress"
 	"github.com/posthog/duckgres/internal/netlisten"
 )
 
@@ -270,7 +271,7 @@ func main() {
 		slog.Error("Invalid origin address policy.", "error", err)
 		os.Exit(1)
 	}
-	proxy.setOriginAddressPolicy(&originAddressPolicy{allowedPrefixes: allowedPrivate})
+	proxy.setOriginAddressPolicy(&egress.Policy{AllowedPrefixes: allowedPrivate})
 	if len(allowedPrivate) > 0 {
 		slog.Warn("Origin address policy allows private destinations.", "cidrs", allowedPrivate)
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/posthog/duckgres/internal/egress"
 	"io"
 	"log/slog"
 	"net"
@@ -1565,7 +1566,7 @@ func TestHandleConnectRefused(t *testing.T) {
 	defer restore()
 
 	proxy := newTestProxy(t)
-	proxy.setOriginAddressPolicy(&originAddressPolicy{}) // production policy: no loopback exception
+	proxy.setOriginAddressPolicy(&egress.Policy{}) // production policy: no loopback exception
 	dialed := false
 	proxy.connectDial = func(_, _ string, _ time.Duration) (net.Conn, error) {
 		dialed = true

@@ -199,11 +199,12 @@ where tenants share a bucket with per-org path prefixes:
 - **The relay surface is locked down.** Every origin connection, on the
   forward path and through `CONNECT`, must reach a public address: a dialer
   `Control` hook checks the resolved IP of each connection attempt and refuses
-  private, loopback, link-local, CGNAT, multicast, reserved and NAT64
-  addresses with `403` (`egress.go`, metric
-  `cache_proxy_origin_address_refusals_total{path}`). Checking the dialed
-  address, not the hostname, is what stops a public name that resolves
-  inside the VPC, and leaves no DNS-rebinding window.
+  private, loopback, link-local, CGNAT, multicast and reserved addresses,
+  and IPv6 forms that embed an IPv4 address (NAT64, 6to4, Teredo), with `403`
+  (policy in `internal/egress`, shared with the worker's cache-proxy router;
+  wiring in `egress.go`; metric `cache_proxy_origin_address_refusals_total{path}`).
+  Checking the dialed address, not the hostname, is what stops a public name
+  that resolves, or later re-resolves, inside the VPC.
   `ORIGIN_ALLOWED_PRIVATE_CIDRS` lists explicit exceptions. `CONNECT` also
   only dials port 443 and optionally requires a `CONNECT_ALLOWED_SUFFIXES`
   match. Port 443 for arbitrary public hostnames stays allowed because DuckDB

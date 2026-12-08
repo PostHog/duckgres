@@ -113,7 +113,12 @@ func replayUserSecrets(ctx context.Context, h secretDBHandle, username string, s
 		if server.ReferencesHTTPProxySetting(stmt) {
 			slog.Warn("Refused to replay a user persistent secret that sets an HTTP proxy.",
 				"user", username, "secret", name)
-			warnings = append(warnings, fmt.Sprintf("persistent secret %q was not restored: secrets that set an HTTP proxy are not allowed; drop it with DROP PERSISTENT SECRET", name))
+			hint := "drop it with DROP PERSISTENT SECRET"
+			if server.ReferencesHTTPProxySetting(name) {
+				// DROP naming it would itself be refused by the guard.
+				hint = "ask an operator to delete it"
+			}
+			warnings = append(warnings, fmt.Sprintf("persistent secret %q was not restored: secrets that set an HTTP proxy are not allowed; %s", name, hint))
 			continue
 		}
 		if _, err := h.ExecContext(ctx, stmt); err != nil {

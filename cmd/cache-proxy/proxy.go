@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/posthog/duckgres/internal/egress"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -49,9 +50,10 @@ type CacheProxy struct {
 	client  *http.Client
 	flights singleFlight
 
-	// connectDial dials CONNECT tunnel targets. It is net.DialTimeout in
-	// production and a seam in tests, where an allowed target (port 443,
-	// non-local hostname) cannot resolve to a real listener.
+	// connectDial dials CONNECT tunnel targets. In production it is
+	// newConnectDialer's dialer, which applies the origin address policy; tests
+	// replace it where an allowed target (port 443, non-local hostname) cannot
+	// resolve to a real listener.
 	connectDial func(network, addr string, timeout time.Duration) (net.Conn, error)
 
 	originTimeout             time.Duration
@@ -78,7 +80,7 @@ type CacheProxy struct {
 	// originPolicy bounds the addresses every origin connection may dial, on
 	// both the forward path (client) and the CONNECT path (connectDial). See
 	// egress.go.
-	originPolicy *originAddressPolicy
+	originPolicy *egress.Policy
 
 	// blockMode, blockSize, and maxSpanBlocks configure the block-aligned
 	// serve path (serveBlockAligned): whether it's active, the fixed block
@@ -174,7 +176,7 @@ func NewCacheProxy(store *DiskCache, peers *PeerManager, cacheHostSuffixes []str
 		originRetryMaxBackoff:     defaultOriginRetryMaxBackoff,
 		cacheHostSuffixes:         cacheHostSuffixes,
 	}
-	p.setOriginAddressPolicy(&originAddressPolicy{allowedPrefixes: defaultOriginAllowedPrefixes})
+	p.setOriginAddressPolicy(&egress.Policy{AllowedPrefixes: defaultOriginAllowedPrefixes})
 	return p
 }
 
@@ -346,11 +348,8 @@ func (p *CacheProxy) connectRefusalReason(target string) string {
 		return "port is not 443"
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		pol := p.originPolicy
-		if pol == nil { // a proxy not built by NewCacheProxy: fail closed
-			pol = &originAddressPolicy{}
-		}
-		if reason := pol.refusalReason(addr); reason != "" {
+		// A nil policy (a proxy not built by NewCacheProxy) is the strict one.
+		if reason := p.originPolicy.RefusalReason(addr); reason != "" {
 			return "IP literal: " + reason
 		}
 	}
@@ -748,7 +747,7 @@ func isRetriableOriginFetchError(err error) bool {
 		return false
 	}
 	// A refused origin address is a policy decision, not a blip.
-	var oae *originAddressError
+	var oae *egress.AddressError
 	if errors.As(err, &oae) {
 		return false
 	}

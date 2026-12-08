@@ -225,6 +225,7 @@ These worker-local metrics have no tenant labels. Exactly one
 | `duckgres_worker_cache_proxy_bypassed_operations_total` | `reason` | Operations routed around the node-local cache. |
 | `duckgres_worker_cache_proxy_reconnect_attempts_total` | None | Health checks made by the recovery supervisor. |
 | `duckgres_worker_cache_proxy_recoveries_total` | None | Successful cache re-enablement events. |
+| `duckgres_worker_cache_proxy_direct_refusals_total` | `path` | Requests the worker's router refused on its direct (bypass) path because the destination is not a public address or, for `CONNECT`, not port 443. `path` is `forward` or `connect`. |
 
 ### Cache proxy request-path metrics
 
@@ -235,6 +236,7 @@ These are emitted by the standalone `cache-proxy` binary itself (`cmd/cache-prox
 | `cache_proxy_request_duration_seconds` | Histogram | `path`, `source` | End-to-end duration of a served request. `path` is `block` (block-aligned cache path) or `forward` (uncached forward-proxy path); `source` is `local`, `peer`, or `s3` for `block`, and always `origin` for `forward`. |
 | `cache_proxy_forward_requests_total` | Counter | `method` | Requests handled by the uncached forward-proxy path, by HTTP method. |
 | `cache_proxy_inflight_requests` | Gauge | None | Requests currently being handled by the proxy's request entry point; the queue-depth signal. |
+| `cache_proxy_origin_address_refusals_total` | Counter | `path` | Origin connections refused (`403`) because the resolved address is not public. `path` is `forward` or `connect`. Exceptions come from `ORIGIN_ALLOWED_PRIVATE_CIDRS`. |
 | `cache_proxy_hits_total` | Counter | None | Worker-facing cacheable requests served entirely from data already present on local NVMe. Peer API reads and requests that first fetch any block from a peer are excluded. |
 | `cache_proxy_misses_total` | Counter | None | Worker-facing cacheable requests that require a peer or origin fill before they can be served. |
 | `cache_proxy_bytes_served_total` | Counter | `source` | Directional byte mix by `local`, `peer`, or `s3`. Block mode counts assembled response bytes under the slowest source used; the legacy exact-range path counts the local read or deduplicated fill once, so this is not an exact client-egress counter. |

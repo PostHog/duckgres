@@ -4,6 +4,7 @@ package controlplane
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/posthog/duckgres/controlplane/admin"
@@ -23,5 +24,20 @@ func TestAggregateWorkerFleetPreservesExistingOrgAgnosticContract(t *testing.T) 
 	}
 	if got := aggregateWorkerFleet(stats); !reflect.DeepEqual(got, want) {
 		t.Fatalf("aggregateWorkerFleet() = %#v, want %#v", got, want)
+	}
+}
+
+// Impersonation runs on the org's own worker, so it gets the client
+// HTTP-proxy guard too, before any org lookup or worker acquisition.
+func TestImpersonateRefusesHTTPProxyStatements(t *testing.T) {
+	im := &impersonator{} // nil router: the guard must answer before using it
+	for _, sql := range []string{
+		"SET http_proxy = ''",
+		`SET U&"http\005Fproxy" = ''`,
+		"CREATE SECRET p (TYPE http, HTTP_PROXY '10.0.0.5:3128')",
+	} {
+		if _, err := im.Impersonate(nil, "org", "root", sql, true); err == nil || !strings.Contains(err.Error(), "HTTP proxy") {
+			t.Errorf("Impersonate(%q) = %v, want the HTTP proxy refusal", sql, err)
+		}
 	}
 }

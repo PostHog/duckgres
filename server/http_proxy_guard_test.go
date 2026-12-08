@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"testing"
+
+	"github.com/posthog/duckgres/transpiler"
 )
 
 // Every way a client can redirect a worker's httpfs traffic away from the cache
@@ -25,12 +28,51 @@ var httpProxyOverrideStatements = []string{
 	"CREATE TEMPORARY SECRET p (TYPE HTTP, http_proxy_username 'u', http_proxy_password 'p')",
 	"select 1; SET http_proxy = ''",
 	"/* leading comment */ SET http_proxy = ''",
+	// PostgreSQL Unicode-escape identifiers: pg_query decodes these and the
+	// transpiler emits the plain name, so they must be caught too.
+	`SET U&"http\005Fproxy" = ''`,
+	`set u&"http\005fproxy" to '10.0.0.5:3128'`,
+	`SET U&"http!005Fproxy" UESCAPE '!' = ''`,
+	`SET U&"\0068ttp_proxy" TO '10.0.0.5:3128'`,
+	`SET LOCAL U&"http\005Fproxy" = ''`,
+	`SET SESSION U&"http\005Fproxy_password" = 'x'`,
+	`RESET U&"http\005Fproxy"`,
+	`SELECT 1; SET U&"http\005Fproxy" = ''`,
+	// pg_query cannot parse these, so the guard cannot decode them; it
+	// refuses any escape it cannot decode.
+	`SET GLOBAL U&"http\005Fproxy" = ''`,
+	`RESET GLOBAL U&"http\005Fproxy"`,
+	`PRAGMA U&"http\005Fproxy" = ''`,
+	`CREATE SECRET p (TYPE http, U&"HTTP\005FPROXY" '10.0.0.5:3128')`,
 }
 
 func TestHTTPProxyOverridePatternMatchesEverySpelling(t *testing.T) {
 	for _, q := range httpProxyOverrideStatements {
-		if !httpProxyReferencePattern.MatchString(q) {
-			t.Errorf("pattern missed %q", q)
+		if !ReferencesHTTPProxySetting(q) {
+			t.Errorf("guard missed %q", q)
+		}
+	}
+}
+
+// Whatever the transpiler emits for an escaped spelling, the guard on the
+// client text must already have flagged it. This pins the agreement between
+// the guard's decoding and the transpiler's, for every backend the server uses.
+func TestHTTPProxyGuardAgreesWithTranspilerDecoding(t *testing.T) {
+	for _, backend := range []transpiler.StorageBackend{transpiler.BackendMemory, transpiler.BackendDuckLake} {
+		tr := transpiler.New(transpiler.Config{Backend: backend, LogicalDatabaseName: "ducklake", PhysicalCatalogName: "ducklake"})
+		for _, q := range httpProxyOverrideStatements {
+			res, err := tr.Transpile(q)
+			if err != nil || !httpProxyReferencePattern.MatchString(res.SQL) {
+				continue
+			}
+			if !ReferencesHTTPProxySetting(q) {
+				t.Errorf("transpiler emits %q for %q, which the client-text guard misses", res.SQL, q)
+			}
+		}
+		// The escaped SET must actually decode, or this test proves nothing.
+		res, err := tr.Transpile(`SET U&"http\005Fproxy" = ''`)
+		if err != nil || !httpProxyReferencePattern.MatchString(res.SQL) {
+			t.Fatalf("backend %v: expected the transpiler to decode the escaped name, got %q (err %v)", backend, res.SQL, err)
 		}
 	}
 }
@@ -43,8 +85,9 @@ func TestHTTPProxyOverridePatternLeavesOrdinarySQLAlone(t *testing.T) {
 		"CREATE SECRET s3 (TYPE s3, KEY_ID 'a', SECRET 'b', REGION 'us-east-1')",
 		"SELECT * FROM read_parquet('s3://bucket/http/proxy/file.parquet')",
 		"SELECT xhttp_proxy FROM t", // not a word-boundary match
+		`SELECT U&'d\0061ta' AS x`,  // an escape that decodes to something else
 	} {
-		if httpProxyReferencePattern.MatchString(q) {
+		if ReferencesHTTPProxySetting(q) {
 			t.Errorf("pattern matched ordinary statement %q", q)
 		}
 	}
@@ -114,6 +157,42 @@ func TestExtendedParseRejectsHTTPProxyOverride(t *testing.T) {
 		}
 		if _, ok := c.stmts["stmt"]; ok {
 			t.Fatalf("handleParse(%q) registered the statement despite rejecting it", q)
+		}
+	}
+}
+
+// Each statement of a batch is deparsed (escapes decoded) and checked again
+// before it runs, independent of the entry check on the batch text.
+func TestBatchStatementRejectsHTTPProxyOverride(t *testing.T) {
+	var output bytes.Buffer
+	c := newHTTPProxyGuardConn(&output)
+	errSent, fatalErr := c.executeSingleStatement("SET http_proxy TO ''")
+	if fatalErr != nil || !errSent {
+		t.Fatalf("executeSingleStatement = (%v, %v), want an ERROR sent", errSent, fatalErr)
+	}
+	_ = c.writer.Flush()
+	if !bytes.Contains(output.Bytes(), []byte("42501")) {
+		t.Fatalf("batched statement was not rejected with 42501: %q", output.Bytes())
+	}
+}
+
+// The guard refuses U& escapes it cannot decode, so it does not rely on this;
+// but if a DuckDB upgrade starts accepting U& syntax natively, statements
+// pg_query cannot parse would carry escaped names straight to the engine,
+// and the guard's comments and CLAUDE.md need revisiting.
+func TestDuckDBRejectsUnicodeEscapes(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	for _, q := range []string{
+		`SET GLOBAL U&"http\005Fproxy" = ''`,
+		`PRAGMA U&"http\005Fproxy" = ''`,
+		`SELECT U&'d\0061ta'`,
+	} {
+		if _, err := db.Exec(q); err == nil {
+			t.Errorf("DuckDB accepted %q; it no longer rejects U& syntax", q)
 		}
 	}
 }

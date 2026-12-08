@@ -1652,6 +1652,15 @@ func (c *clientConn) handleQuery(body []byte) (retErr error) {
 		_ = c.flushWriter()
 		return nil
 	}
+	// The client text was checked above; the transpiled text is checked too,
+	// because the transpiler decodes escaped identifiers (U&"...") and may
+	// rewrite a statement into a form that names the setting.
+	if err := c.checkClientHTTPProxyOverride(result.SQL); err != nil {
+		c.sendError("ERROR", "42501", err.Error())
+		_ = c.writeReadyForQuery(c.txStatus)
+		_ = c.flushWriter()
+		return nil
+	}
 
 	// Handle fallback to native DuckDB: PostgreSQL parsing failed, try DuckDB directly
 	if result.FallbackToNative {

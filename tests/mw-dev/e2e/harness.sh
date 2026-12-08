@@ -1661,7 +1661,14 @@ http_proxy_guard() { # org password
   for stmt in "SET http_proxy = ''" "SET GLOBAL http_proxy = '10.0.0.5:3128'" \
               "RESET http_proxy" "PRAGMA http_proxy = ''" \
               "SET http_proxy_username = 'x'" \
-              "CREATE TEMPORARY SECRET e2e_http_proxy (TYPE http, HTTP_PROXY '10.0.0.5:3128')"; do
+              "CREATE TEMPORARY SECRET e2e_http_proxy (TYPE http, HTTP_PROXY '10.0.0.5:3128')" \
+              "SET U&\"http\\005Fproxy\" = ''" \
+              "set u&\"http!005fproxy\" UESCAPE '!' TO '10.0.0.5:3128'" \
+              "RESET U&\"http\\005Fproxy\"" \
+              "SET GLOBAL U&\"http\\005Fproxy\" = ''"; do
+    # The U& spellings are PostgreSQL Unicode-escaped identifiers that the
+    # parser decodes to http_proxy; the guard must decode them too, and
+    # refuse one it cannot decode (SET GLOBAL is not PostgreSQL syntax).
     if out="$(pg_try "$1" "$2" ducklake "$stmt")"; then
       fail "$1 '$stmt' succeeded; client statements must not change the HTTP proxy"
     fi
@@ -1682,6 +1689,13 @@ http_proxy_guard() { # org password
   case "$out" in
     *"$guard_msg"*) ;;
     *) fail "$1 extended-protocol SET http_proxy failed for an unexpected reason: $out" ;;
+  esac
+  if out="$(pg_script "$1" "$2" ducklake "SET U&\"http\\005Fproxy\" = '' \\bind \\g" 2>&1)"; then
+    fail "$1 extended-protocol escaped SET http_proxy succeeded: $out"
+  fi
+  case "$out" in
+    *"$guard_msg"*) ;;
+    *) fail "$1 extended-protocol escaped SET http_proxy failed for an unexpected reason: $out" ;;
   esac
   # A multi-statement batch is refused as a whole.
   if out="$(pg_try "$1" "$2" ducklake "SELECT 1; SET http_proxy = ''")"; then
@@ -4155,6 +4169,14 @@ admin_impersonation_audited() { # org
     -d '{"username":"root","sql":"CREATE TABLE imp_x(i int)","allow_write":false}' \
     "$API/api/v1/orgs/$org/impersonate/query")"
   [ "$code" = "400" ] || fail "impersonate: write without allow_write returned $code, want 400"
+  # Impersonation applies the HTTP proxy guard too, before acquiring a worker.
+  out="$(curl -s -w '\n%{http_code}' --max-time 60 -H "$H" -H 'Content-Type: application/json' \
+    -d '{"username":"root","sql":"SET http_proxy = '"''"'","allow_write":true}' \
+    "$API/api/v1/orgs/$org/impersonate/query")"
+  case "$out" in
+    *"HTTP proxy settings are not allowed"*502) ;;
+    *) fail "impersonate: SET http_proxy was not refused by the guard: $out" ;;
+  esac
   # The successful impersonation must have left an audit row attributing the admin.
   curl -fsS -H "$H" "$API/api/v1/audit?org=$org" \
     | jq -e --arg o "$org" '.entries | map(select(.action=="impersonate.query" and .target_user=="root" and .org==$o)) | length >= 1' >/dev/null \

@@ -29,6 +29,10 @@ var (
 		Name: "duckgres_worker_cache_proxy_recoveries_total",
 		Help: "Total recoveries that re-enabled the node-local cache proxy",
 	})
+	cacheProxyDirectRefusalsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "duckgres_worker_cache_proxy_direct_refusals_total",
+		Help: "Direct (bypass-path) requests the worker's cache-proxy router refused because the destination is not public or, for CONNECT, not port 443",
+	}, []string{"path"})
 
 	ducklakeConflictTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "duckgres_worker_ducklake_conflict_total",

@@ -190,6 +190,11 @@ func (c *clientConn) handleParse(body []byte) {
 		c.observeExtendedParseQueryError(transformErrorSQLState(result.Error), result.Error.Error())
 		return
 	}
+	// Same post-transpile check as the simple-query path.
+	if err := c.checkClientHTTPProxyOverride(result.SQL); err != nil {
+		c.observeExtendedParseQueryError("42501", err.Error())
+		return
+	}
 
 	// Handle fallback to native DuckDB: PostgreSQL parsing failed, try DuckDB directly
 	if result.FallbackToNative {
