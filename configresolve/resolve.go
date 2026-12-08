@@ -645,6 +645,13 @@ func ResolveEffective(fileCfg *configloader.FileConfig, cli CLIInputs, getenv fu
 			warn("Invalid DUCKGRES_DISABLE_PARQUET_PREFETCHING: " + err.Error())
 		}
 	}
+	if v := getenv("DUCKGRES_DISABLE_EXTENSION_LOCKDOWN"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.DisableExtensionLockdown = b
+		} else {
+			warn("Invalid DUCKGRES_DISABLE_EXTENSION_LOCKDOWN (extension lockdown stays on): " + err.Error())
+		}
+	}
 	if v := getenv("DUCKGRES_PROCESS_MIN_WORKERS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			processMinWorkers = n

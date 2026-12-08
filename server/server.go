@@ -341,6 +341,12 @@ type Config struct {
 	// prefetch's coalesced reads cause byte amplification the proxy can't
 	// avoid. See applyParquetPrefetchPolicy / parquetPrefetchPolicyStatements.
 	DisableParquetPrefetching bool
+
+	// DisableExtensionLockdown keeps DuckDB's extension gates open after
+	// startup, letting clients INSTALL/LOAD community and unsigned extensions
+	// (e.g. shellfs, which executes shell commands). Escape hatch only; the
+	// lockdown is on by default. See lockDownExtensions.
+	DisableExtensionLockdown bool
 }
 
 // QueryLogConfig configures the query log feature.
@@ -1064,7 +1070,26 @@ func ConfigureMainDB(db *sql.DB, cfg Config, username string) error {
 
 	// Load configured extensions
 	if err := LoadExtensions(db, cfg.Extensions); err != nil {
-		slog.Warn("Failed to load some extensions.", "user", username, "error", err)
+		if cfg.DisableExtensionLockdown {
+			slog.Warn("Failed to load some extensions.", "user", username, "error", err)
+		} else {
+			// Not fatal (a degraded database beats an outage), but with the
+			// lockdown below a community or unsigned extension that failed here
+			// cannot be loaded later in this database's lifetime.
+			slog.Error("Failed to load some configured extensions; community or unsigned ones cannot be loaded later because extensions are locked down.", "user", username, "error", err)
+		}
+	}
+
+	// Must run after every extension the server itself loads from an unsigned
+	// or community source (configured extensions above, bundled forks inside
+	// applyExtensionLockdown): from here on only DuckDB-signed core extensions
+	// can be installed or loaded, for the lifetime of this database.
+	if !cfg.DisableExtensionLockdown {
+		if err := applyExtensionLockdown(db); err != nil {
+			return err
+		}
+	} else {
+		slog.Warn("DuckDB extension lockdown disabled: clients can install and load community and unsigned extensions.", "user", username)
 	}
 
 	// Enable query profiling so per-query operator timing can be extracted

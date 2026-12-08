@@ -148,22 +148,7 @@ func (s *Server) spawnChildForTLS(conn net.Conn) (*ChildProcess, error) {
 	// Generate backend key for this connection (used for cancel requests)
 	backendSecretKey := generateSecretKey()
 
-	// Prepare child configuration
-	// Note: Username is not known yet - child will read it from the startup message after TLS
-	childCfg := ChildConfig{
-		RemoteAddr:           remoteAddr,
-		DataDir:              s.cfg.DataDir,
-		Extensions:           s.cfg.Extensions,
-		IdleTimeout:          int64(s.cfg.IdleTimeout),
-		ClientIdleTimeoutMax: int64(s.cfg.ClientIdleTimeoutMax),
-		TLSCertFile:          s.cfg.TLSCertFile,
-		TLSKeyFile:           s.cfg.TLSKeyFile,
-		DuckLake:             s.cfg.DuckLake,
-		Users:                s.cfg.Users, // Pass all users - child will look up after getting username
-		BackendSecretKey:     backendSecretKey,
-		ServerStartTime:      processStartTime.UnixNano(),
-		ServerVersion:        processVersion,
-	}
+	childCfg := newChildConfig(s.cfg, remoteAddr, backendSecretKey)
 
 	configJSON, err := json.Marshal(childCfg)
 	if err != nil {

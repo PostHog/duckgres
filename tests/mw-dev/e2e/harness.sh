@@ -1611,6 +1611,37 @@ assert_fork_extensions() { # org password
     fail "httpfs extension version '$hf' != fork '$EXPECT_HTTPFS_SHA' (upstream swap?)"
 }
 
+# ---- extension lockdown ---------------------------------------------------
+# ConfigureMainDB preloads the bundled forks, then turns off DuckDB's
+# allow_unsigned_extensions / allow_community_extensions for the worker's
+# lifetime (server/extension_lockdown.go). Asserted on the real patchline
+# engine as root (unscoped; project logins never reach INSTALL/LOAD at all).
+# Every other DuckLake / S3 / postgres_scanner check in this lane already runs
+# on a locked worker, so those passing is the evidence the forks survive it.
+#
+# Not asserted in-Job: that an unsigned binary is refused at INSTALL/LOAD. That
+# needs a new *.duckdb_extension file on the worker (INSTALL of an
+# already-installed name is a no-op, and COPY refuses that file suffix), and
+# the Job has no pod exec. server/extension_lockdown_test.go covers it against
+# the same DuckDB source; the patchline does not touch extension load/install.
+extension_lockdown() { # org password
+  log "DuckDB extension lockdown on $1"
+  for s in allow_unsigned_extensions allow_community_extensions; do
+    v="$(pg "$1" "$2" ducklake "SELECT value FROM duckdb_settings() WHERE name='$s'")"
+    [ "$v" = "false" ] || fail "$1 $s='$v' on a worker, want false (extension lockdown not applied)"
+    # SET GLOBAL is DuckDB-only syntax, so it reaches the engine through native
+    # passthrough instead of the PG transpiler's SET handling. Match DuckDB's
+    # exact refusal so a failure for any other reason does not pass.
+    if out="$(pg_try "$1" "$2" ducklake "SET GLOBAL $s = true")"; then
+      fail "$1 SET GLOBAL $s = true succeeded; the extension lockdown must be one-way"
+    fi
+    case "$out" in
+      *"Cannot change $s setting while database is running"*) ;;
+      *) fail "$1 SET GLOBAL $s = true failed for an unexpected reason: $out" ;;
+    esac
+  done
+}
+
 # ---- catalog read/write ---------------------------------------------------
 rw_ducklake() { # org password
   log "DuckLake R/W on $1"
@@ -4763,6 +4794,7 @@ lane_cnpg() { # full wire/catalog/concurrency/sizing coverage on the cnpg org
   server_side_cursors    "$CNPG" "$cnpg_pw"
   cancel_then_reuse_same_session "$CNPG" "$cnpg_pw"
   assert_fork_extensions "$CNPG" "$cnpg_pw"   # after a DuckLake R/W (httpfs loaded)
+  extension_lockdown     "$CNPG" "$cnpg_pw"   # forks loaded above, then gates closed
   assert_worker_pod      "$CNPG" "$cnpg_pw"  # reacquires a live DuckLake worker if one just retired
   concurrent_connections "$CNPG" "$cnpg_pw"
   concurrent_writers     "$CNPG" "$cnpg_pw"

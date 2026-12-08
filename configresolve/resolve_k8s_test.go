@@ -167,3 +167,25 @@ func TestExploratoryTierEnvKnobsInvalid(t *testing.T) {
 		t.Fatalf("want 2 warnings, got %v", warned)
 	}
 }
+
+func TestResolveEffectiveDisableExtensionLockdownEnv(t *testing.T) {
+	if r := ResolveEffective(nil, CLIInputs{}, func(string) string { return "" }, nil); r.Server.DisableExtensionLockdown {
+		t.Fatal("extension lockdown must be on by default")
+	}
+
+	env := map[string]string{"DUCKGRES_DISABLE_EXTENSION_LOCKDOWN": "true"}
+	r := ResolveEffective(nil, CLIInputs{}, func(k string) string { return env[k] }, nil)
+	if !r.Server.DisableExtensionLockdown {
+		t.Fatal("DUCKGRES_DISABLE_EXTENSION_LOCKDOWN=true did not disable the lockdown")
+	}
+
+	var warned []string
+	env["DUCKGRES_DISABLE_EXTENSION_LOCKDOWN"] = "banana"
+	r = ResolveEffective(nil, CLIInputs{}, func(k string) string { return env[k] }, func(w string) { warned = append(warned, w) })
+	if r.Server.DisableExtensionLockdown {
+		t.Fatal("an invalid value must leave the lockdown on")
+	}
+	if len(warned) != 1 {
+		t.Fatalf("want 1 warning, got %v", warned)
+	}
+}

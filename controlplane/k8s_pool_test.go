@@ -2821,7 +2821,18 @@ func TestK8sPool_SpawnWorkerCreatesCorrectPod(t *testing.T) {
 }
 
 func TestK8sPool_SpawnWorkerPropagatesDisableParquetPrefetching(t *testing.T) {
-	const key = "DUCKGRES_DISABLE_PARQUET_PREFETCHING"
+	assertSpawnWorkerPropagatesBoolEnv(t, "DUCKGRES_DISABLE_PARQUET_PREFETCHING")
+}
+
+func TestK8sPool_SpawnWorkerPropagatesDisableExtensionLockdown(t *testing.T) {
+	assertSpawnWorkerPropagatesBoolEnv(t, "DUCKGRES_DISABLE_EXTENSION_LOCKDOWN")
+}
+
+// assertSpawnWorkerPropagatesBoolEnv checks that a boolean worker knob set on
+// the control plane reaches spawned worker pods as a literal "true", and is
+// omitted when false, invalid, or unset.
+func assertSpawnWorkerPropagatesBoolEnv(t *testing.T, key string) {
+	t.Helper()
 	tests := []struct {
 		name        string
 		value       string

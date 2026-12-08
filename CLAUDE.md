@@ -184,6 +184,16 @@ Generated per team (`duckgres_org_users.access_mode` + `team_id`, migrations 000
 - Service credentials are not project-scoped and never touch `duckgres_org_users`.
 - Tests: `server/query_access_test.go`, `configstore/query_access_test.go`, `admin/api_test.go`, `org_router_test.go`, `tests/configstore/{org_teams,migrations}_postgres_test.go`, `docs/postgres-compatibility.md`, harness `project_reader_isolation` / `project_user_isolation`.
 
+## DuckDB Extension Lockdown — LOAD-BEARING
+
+DuckDB opens with `allow_unsigned_extensions=true` (DSN, `server.DuckDBDSN`) only so the unsigned bundled forks (httpfs, ducklake, postgres_scanner) can load. `ConfigureMainDB` then calls `applyExtensionLockdown` (`server/extension_lockdown.go`): after the configured `extensions:` load, it LOADs every bundled extension built for the engine's own version dir (`pragma_version()` tag or source id) and `pragma_platform()`, then `SET GLOBAL allow_unsigned_extensions = false` and `allow_community_extensions = false`. From then on only DuckDB-signed core extensions INSTALL/LOAD, for every client including unscoped/root ones.
+- **Never use `duckdb_extensions()` (or anything that scans the extension directory) on the DB-open path.** The directory is shared across processes; a scan fails on another process's locked in-progress INSTALL temp files and fails the open (`TestConfigureMainDBIgnoresUnreadableFilesInExtensionDirectory`, `TestConcurrentFirstConnections`).
+- Both settings are one-way while the DB runs (DuckDB rejects `true` and `RESET allow_community_extensions`), so no SQL-level filter is needed. Already-loaded extensions skip the signature check on re-LOAD/autoload, which is why the forks are preloaded.
+- **Any extension the server loads from an unsigned or community source must load before the lockdown** (via `cfg.Extensions` or the bundled preload). A new lazy load of such an extension after `ConfigureMainDB` will fail with a signature error.
+- A failed `SET` fails the DB open (fail closed); a failed preload or configured-extension load is logged at error and is permanent for that DB.
+- Opt-out (env-only): `DUCKGRES_DISABLE_EXTENSION_LOCKDOWN=true`, propagated to K8s worker pods (`k8s_pool_spawn.go`) and process-isolation children (`ChildConfig`).
+- Tests: `server/extension_lockdown_test.go`, `TestChildConfigCarriesExtensionLockdownOptOut`, `TestK8sPool_SpawnWorkerPropagatesDisableExtensionLockdown`, `tests/integration/extension_lockdown_test.go` (per-PR, real pgwire); harness `extension_lockdown` (duckdb suite).
+
 ## Service Credentials — LOAD-BEARING
 
 Short-lived credentials for PostHog backend jobs, each its own `duckgres_service_grants` row (never `duckgres_org_users`), root-shaped at org level.

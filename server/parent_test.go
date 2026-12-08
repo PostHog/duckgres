@@ -265,3 +265,35 @@ func TestBackendKeyGeneration(t *testing.T) {
 		t.Errorf("Expected mostly unique keys, got only %d unique out of 100", len(keys))
 	}
 }
+
+// A process-isolation child rebuilds its Config from ChildConfig rather than
+// configresolve, so the extension-lockdown opt-out has to travel through it.
+// A missing field (e.g. an older parent) decodes to false: lockdown stays on.
+func TestChildConfigCarriesExtensionLockdownOptOut(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		child := newChildConfig(Config{DataDir: "/data", DisableExtensionLockdown: disabled}, "10.0.0.1:5432", 42)
+		data, err := json.Marshal(child)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var decoded ChildConfig
+		if err := json.Unmarshal(data, &decoded); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		got := decoded.serverConfig()
+		if got.DisableExtensionLockdown != disabled {
+			t.Fatalf("DisableExtensionLockdown = %v after parent->child round trip, want %v", got.DisableExtensionLockdown, disabled)
+		}
+		if got.DataDir != "/data" {
+			t.Fatalf("DataDir = %q, want /data", got.DataDir)
+		}
+	}
+
+	var legacy ChildConfig
+	if err := json.Unmarshal([]byte(`{"data_dir":"/data"}`), &legacy); err != nil {
+		t.Fatalf("unmarshal legacy: %v", err)
+	}
+	if legacy.serverConfig().DisableExtensionLockdown {
+		t.Fatal("a ChildConfig without the field must keep the lockdown on")
+	}
+}

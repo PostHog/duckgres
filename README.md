@@ -461,6 +461,7 @@ Run with config file:
 | `DUCKGRES_MEMORY_LIMIT` | DuckDB memory_limit per session (e.g., `4GB`) | Auto-detected |
 | `DUCKGRES_THREADS` | DuckDB threads per session | `2.5 × runtime.NumCPU()`, rounded up |
 | `DUCKGRES_DISABLE_PARQUET_PREFETCHING` | Disable DuckDB Parquet prefetching for standalone/process workers and control-plane-spawned K8s workers. Boolean values use Go's accepted forms (`true`, `TRUE`, `1`, etc.). | `false` |
+| `DUCKGRES_DISABLE_EXTENSION_LOCKDOWN` | Keep DuckDB's community/unsigned extension gates open after startup, letting clients install and load community and unsigned extensions (see [Extension lockdown](#extension-lockdown)). Applies to standalone/process workers and control-plane-spawned K8s workers. An invalid value leaves the lockdown on. | `false` |
 | `DUCKGRES_PROCESS_ISOLATION` | Enable process isolation (`1` or `true`) | `false` |
 | `DUCKGRES_PROCESS_RETIRE_ON_SESSION_END` | Retire a process worker immediately after its last session ends instead of keeping it warm for reuse | `false` |
 | `DUCKGRES_IDLE_TIMEOUT` | Connection idle timeout (e.g., `30m`, `1h`, `-1` to disable) | `24h` standalone, `5m` control-plane |
@@ -742,6 +743,14 @@ extensions:
   - json        # JSON support (built-in)
   - postgres    # PostgreSQL scanner
 ```
+
+### Extension lockdown
+
+Once the server has loaded its own extensions (the configured list above, plus every extension bundled in the container image), it turns off DuckDB's `allow_unsigned_extensions` and `allow_community_extensions` for the lifetime of the database. After that, clients can only `INSTALL`/`LOAD` extensions signed by DuckDB (core extensions). Community extensions (for example `shellfs`, which executes shell commands) and unsigned binaries from a path, URL, or custom repository are refused. DuckDB does not allow either setting to be turned back on while the database is running, so a client cannot undo this with `SET` or `RESET`.
+
+Extensions listed under `extensions:` are loaded before the lockdown, so an operator can still opt into a specific community extension (e.g. `cache_httpfs FROM community`). If one of them fails to load at startup (for example a network error during `INSTALL`), it is logged as an error and cannot be loaded later in that database's lifetime.
+
+To turn the lockdown off entirely, set the environment variable `DUCKGRES_DISABLE_EXTENSION_LOCKDOWN=true` (not recommended for multi-tenant deployments). It is environment-only: there is no YAML key or CLI flag. It applies to standalone servers, process-isolation children, process workers, and control-plane-spawned K8s workers. Running databases keep their setting until they are reopened (for workers, until they recycle).
 
 ## DuckLake Integration
 
