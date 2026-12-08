@@ -42,6 +42,11 @@ type ChildConfig struct {
 	IdleTimeout          int64    `json:"idle_timeout"`            // nanoseconds
 	ClientIdleTimeoutMax int64    `json:"client_idle_timeout_max"` // nanoseconds
 
+	// DisableExtensionLockdown mirrors Config.DisableExtensionLockdown. The
+	// child does not run configresolve, so the opt-out must travel here; an
+	// absent field (older parent) decodes to false and keeps the lockdown on.
+	DisableExtensionLockdown bool `json:"disable_extension_lockdown,omitempty"`
+
 	// TLS config
 	TLSCertFile string `json:"tls_cert_file"`
 	TLSKeyFile  string `json:"tls_key_file"`
@@ -190,6 +195,42 @@ func notifyQueryCancel(ch chan struct{}) {
 	}
 }
 
+// newChildConfig builds the config a parent hands to a child worker process.
+// Username is not known yet: the child reads it from the startup message
+// after TLS.
+func newChildConfig(cfg Config, remoteAddr string, backendSecretKey int32) ChildConfig {
+	return ChildConfig{
+		RemoteAddr:               remoteAddr,
+		DataDir:                  cfg.DataDir,
+		Extensions:               cfg.Extensions,
+		IdleTimeout:              int64(cfg.IdleTimeout),
+		ClientIdleTimeoutMax:     int64(cfg.ClientIdleTimeoutMax),
+		DisableExtensionLockdown: cfg.DisableExtensionLockdown,
+		TLSCertFile:              cfg.TLSCertFile,
+		TLSKeyFile:               cfg.TLSKeyFile,
+		DuckLake:                 cfg.DuckLake,
+		Users:                    cfg.Users, // Pass all users - child will look up after getting username
+		BackendSecretKey:         backendSecretKey,
+		ServerStartTime:          processStartTime.UnixNano(),
+		ServerVersion:            processVersion,
+	}
+}
+
+// serverConfig is the minimal server Config a child worker runs with.
+func (cfg *ChildConfig) serverConfig() Config {
+	return Config{
+		DataDir:                  cfg.DataDir,
+		Extensions:               cfg.Extensions,
+		DuckLake:                 cfg.DuckLake,
+		IdleTimeout:              time.Duration(cfg.IdleTimeout),
+		ClientIdleTimeoutMax:     time.Duration(cfg.ClientIdleTimeoutMax),
+		TLSCertFile:              cfg.TLSCertFile,
+		TLSKeyFile:               cfg.TLSKeyFile,
+		Users:                    cfg.Users,
+		DisableExtensionLockdown: cfg.DisableExtensionLockdown,
+	}
+}
+
 // runChildWorker handles a single client connection in a child process.
 // Returns the appropriate exit code.
 func runChildWorker(tcpConn *net.TCPConn, cfg *ChildConfig) int {
@@ -291,17 +332,7 @@ func runChildWorker(tcpConn *net.TCPConn, cfg *ChildConfig) int {
 
 	slog.Info("User authenticated", "user", username, "remote_addr", cfg.RemoteAddr)
 
-	// Create a minimal server config for the worker
-	serverCfg := Config{
-		DataDir:              cfg.DataDir,
-		Extensions:           cfg.Extensions,
-		DuckLake:             cfg.DuckLake,
-		IdleTimeout:          time.Duration(cfg.IdleTimeout),
-		ClientIdleTimeoutMax: time.Duration(cfg.ClientIdleTimeoutMax),
-		TLSCertFile:          cfg.TLSCertFile,
-		TLSKeyFile:           cfg.TLSKeyFile,
-		Users:                cfg.Users,
-	}
+	serverCfg := cfg.serverConfig()
 
 	// Reconstruct parent server start time for uptime() macro.
 	// Fall back to this process's start time if the field is missing (e.g.,

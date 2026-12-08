@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -25,25 +26,91 @@ var extensionLockdownStatements = []string{
 
 var bundledExtensionNamePattern = regexp.MustCompile(`^[a-z0-9_]+$`)
 
-// lockDownExtensions loads every bundled extension, then closes the extension
-// trust gates for the rest of the database's lifetime.
+// extensionState is what duckdb_extensions() reports for one extension.
+// installed means LOAD-by-name can find it in this engine's extension
+// directory (its own version/platform); loaded means it is already in memory.
+type extensionState struct {
+	installed bool
+	loaded    bool
+}
+
+// applyExtensionLockdown preloads the bundled extensions this engine can
+// resolve, then closes the extension trust gates for the rest of the
+// database's lifetime.
 //
 // The DSN opens DuckDB with allow_unsigned_extensions=true because the bundled
 // PostHog-fork binaries (httpfs, ducklake, postgres_scanner) are not signed by
-// DuckDB. They must therefore be loaded while the gate is still open. Several
-// are otherwise loaded lazily (httpfs by DuckLake's first S3 access,
+// DuckDB, so they must be loaded while the gate is still open. Several are
+// otherwise loaded lazily (httpfs on DuckLake's first S3 access,
 // postgres_scanner on ATTACH); once loaded, DuckDB treats a later LOAD or
 // autoload as a no-op and never re-checks the signature, so those paths keep
 // working.
 //
-// A preload failure is only logged: the same binary would fail the same way
-// when loaded lazily, so it is no reason to keep the gates open. Failing to
-// close a gate is returned as an error so the database is never served while
-// it can still load arbitrary native code.
-func lockDownExtensions(db duckLakeSQLExecer) error {
-	for _, name := range bundledExtensionNames() {
+// What to preload is asked of the engine rather than derived from the bundled
+// directory layout, so a version or platform naming mismatch cannot make the
+// preload silently skip everything, and LOAD is never issued for a name the
+// engine would have to download.
+func applyExtensionLockdown(db *sql.DB) error {
+	state, err := queryExtensionStates(db)
+	if err != nil {
+		return fmt.Errorf("extension lockdown: read duckdb_extensions(): %w", err)
+	}
+	toLoad, missing := planBundledPreload(bundledExtensionNames(), state)
+	for _, name := range missing {
+		slog.Error("Bundled extension is not installed for this DuckDB engine; it cannot be loaded once extensions are locked down.",
+			"extension", name, "bundled_dir", bundledDuckDBExtensionsDir)
+	}
+	return lockDownExtensions(db, toLoad)
+}
+
+func queryExtensionStates(db *sql.DB) (map[string]extensionState, error) {
+	rows, err := db.Query("SELECT extension_name, installed, loaded FROM duckdb_extensions()")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	state := make(map[string]extensionState)
+	for rows.Next() {
+		var name string
+		var s extensionState
+		if err := rows.Scan(&name, &s.installed, &s.loaded); err != nil {
+			return nil, err
+		}
+		state[name] = s
+	}
+	return state, rows.Err()
+}
+
+// planBundledPreload picks the bundled extensions to LOAD before the lockdown:
+// those the engine reports installed but not yet loaded. Bundled names the
+// engine does not see at all are returned as missing.
+func planBundledPreload(bundled []string, state map[string]extensionState) (toLoad, missing []string) {
+	for _, name := range bundled {
+		s, known := state[name]
+		switch {
+		case known && s.loaded:
+			// Already loaded (statically linked or a configured extension).
+		case known && s.installed:
+			toLoad = append(toLoad, name)
+		default:
+			missing = append(missing, name)
+		}
+	}
+	return toLoad, missing
+}
+
+// lockDownExtensions loads preload, then closes the extension trust gates.
+//
+// A preload failure is logged at error level but does not keep the gates open:
+// the extension cannot be loaded later in this database's lifetime, which the
+// log says, but leaving the instance able to load untrusted native code would
+// be worse. Failing to close a gate is returned as an error so the database is
+// never served in that state.
+func lockDownExtensions(db duckLakeSQLExecer, preload []string) error {
+	for _, name := range preload {
 		if _, err := db.Exec("LOAD " + name); err != nil {
-			slog.Warn("Failed to preload bundled extension before extension lockdown.", "extension", name, "error", err)
+			slog.Error("Failed to preload bundled extension; it cannot be loaded later because extensions are locked down.",
+				"extension", name, "error", err)
 		}
 	}
 	for _, stmt := range extensionLockdownStatements {

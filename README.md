@@ -748,7 +748,9 @@ extensions:
 
 Once the server has loaded its own extensions (the configured list above, plus every extension bundled in the container image), it turns off DuckDB's `allow_unsigned_extensions` and `allow_community_extensions` for the lifetime of the database. After that, clients can only `INSTALL`/`LOAD` extensions signed by DuckDB (core extensions). Community extensions (for example `shellfs`, which executes shell commands) and unsigned binaries from a path, URL, or custom repository are refused. DuckDB does not allow either setting to be turned back on while the database is running, so a client cannot undo this with `SET` or `RESET`.
 
-Extensions listed under `extensions:` are loaded before the lockdown, so an operator can still opt into a specific community extension (e.g. `cache_httpfs FROM community`). Set `DUCKGRES_DISABLE_EXTENSION_LOCKDOWN=true` to turn the lockdown off entirely (not recommended for multi-tenant deployments).
+Extensions listed under `extensions:` are loaded before the lockdown, so an operator can still opt into a specific community extension (e.g. `cache_httpfs FROM community`). If one of them fails to load at startup (for example a network error during `INSTALL`), it is logged as an error and cannot be loaded later in that database's lifetime.
+
+To turn the lockdown off entirely, set the environment variable `DUCKGRES_DISABLE_EXTENSION_LOCKDOWN=true` (not recommended for multi-tenant deployments). It is environment-only: there is no YAML key or CLI flag. It applies to standalone servers, process-isolation children, process workers, and control-plane-spawned K8s workers. Running databases keep their setting until they are reopened (for workers, until they recycle).
 
 ## DuckLake Integration
 

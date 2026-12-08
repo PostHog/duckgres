@@ -69,6 +69,11 @@ func TestConfigureMainDBLocksDownExtensionLoading(t *testing.T) {
 			t.Errorf("%q succeeded after lockdown; want it rejected", stmt)
 		}
 	}
+	// RESET of the unsigned gate is allowed (its default is false) and must
+	// leave it closed.
+	if _, err := db.Exec("RESET allow_unsigned_extensions"); err != nil {
+		t.Fatalf("RESET allow_unsigned_extensions: %v", err)
+	}
 	for _, name := range []string{"allow_unsigned_extensions", "allow_community_extensions"} {
 		if boolSetting(t, db, name) {
 			t.Fatalf("%s re-enabled by a client statement", name)
@@ -100,21 +105,32 @@ func unsignedExtensionBinary(duckdbVersion, platform string) []byte {
 	return append(append(body, metadata...), signature...)
 }
 
-// End to end without network: an INSTALL of an unsigned binary from a
-// repository (what `INSTALL x FROM community` or a custom repository does)
-// succeeds on an unlocked instance and is refused once locked down.
-func TestConfigureMainDBRejectsInstallOfUnsignedExtension(t *testing.T) {
+// engineVersionAndPlatform returns the DuckDB version directory name and
+// platform string the engine uses to resolve extensions.
+func engineVersionAndPlatform(t *testing.T) (string, string) {
+	t.Helper()
 	probe, err := sql.Open("duckdb", ":memory:")
 	if err != nil {
 		t.Fatalf("open probe: %v", err)
 	}
+	defer func() { _ = probe.Close() }()
 	var version, platform string
 	if err := probe.QueryRow("SELECT library_version, platform FROM pragma_version(), pragma_platform()").Scan(&version, &platform); err != nil {
-		_ = probe.Close()
 		t.Fatalf("read version/platform: %v", err)
 	}
-	_ = probe.Close()
+	return version, platform
+}
 
+// End to end without network: an INSTALL of an unsigned binary from a
+// repository (what `INSTALL x FROM community` or a custom repository does)
+// succeeds on an unlocked instance and is refused once locked down.
+//
+// The community gate cannot be exercised the same way offline: that needs a
+// binary carrying a real community signature. It is covered by the setting
+// assertions in TestConfigureMainDBLocksDownExtensionLoading, since DuckDB
+// only trusts community keys while allow_community_extensions is true.
+func TestConfigureMainDBRejectsInstallOfUnsignedExtension(t *testing.T) {
+	version, platform := engineVersionAndPlatform(t)
 	repo := t.TempDir()
 	extDir := filepath.Join(repo, version, platform)
 	if err := os.MkdirAll(extDir, 0o755); err != nil {
@@ -131,12 +147,41 @@ func TestConfigureMainDBRejectsInstallOfUnsignedExtension(t *testing.T) {
 	}
 
 	locked := openLockdownTestDB(t, Config{})
-	_, err = locked.Exec(install)
+	_, err := locked.Exec(install)
 	if err == nil {
 		t.Fatal("INSTALL of unsigned extension succeeded after lockdown")
 	}
 	if !strings.Contains(err.Error(), "signature") {
 		t.Fatalf("INSTALL failed for an unexpected reason: %v", err)
+	}
+}
+
+// A full-path LOAD of an unsigned binary is refused at the signature check.
+// There is deliberately no unlocked control here: on an unlocked instance
+// DuckDB would hand the junk file to dlopen.
+func TestConfigureMainDBRejectsLoadOfUnsignedExtension(t *testing.T) {
+	version, platform := engineVersionAndPlatform(t)
+	path := filepath.Join(t.TempDir(), "untrusted_probe.duckdb_extension")
+	if err := os.WriteFile(path, unsignedExtensionBinary(version, platform), 0o644); err != nil {
+		t.Fatalf("write fake extension: %v", err)
+	}
+
+	locked := openLockdownTestDB(t, Config{})
+	_, err := locked.Exec("LOAD '" + path + "'")
+	if err == nil {
+		t.Fatal("LOAD of unsigned extension succeeded after lockdown")
+	}
+	if !strings.Contains(err.Error(), "signature") {
+		t.Fatalf("LOAD failed for an unexpected reason: %v", err)
+	}
+}
+
+func TestConfigureMainDBLocksDownFilePersistedDatabase(t *testing.T) {
+	db := openLockdownTestDB(t, Config{FilePersistence: true})
+	for _, name := range []string{"allow_unsigned_extensions", "allow_community_extensions"} {
+		if boolSetting(t, db, name) {
+			t.Fatalf("%s = true on a file-persisted database, want false", name)
+		}
 	}
 }
 
@@ -181,18 +226,48 @@ func withBundledExtensions(t *testing.T, files ...string) {
 	t.Cleanup(func() { bundledDuckDBExtensionsDir = prev })
 }
 
-// The bundled PostHog-fork binaries are unsigned, so every one of them must be
-// loaded before the gates close; later LOADs/autoloads of an already-loaded
-// extension are no-ops in DuckDB and never re-check the signature.
-func TestLockDownExtensionsPreloadsBundledExtensionsBeforeRatchet(t *testing.T) {
+func TestBundledExtensionNames(t *testing.T) {
 	withBundledExtensions(t,
 		"v1.5.5/linux_arm64/postgres_scanner.duckdb_extension",
 		"v1.5.5/linux_arm64/httpfs.duckdb_extension",
 		"v1.5.5/linux_arm64/httpfs.duckdb_extension.info",
 		"v1.5.5/linux_amd64/httpfs.duckdb_extension",
+		"v1.5.5/linux_arm64/Bad-Name.duckdb_extension",
 	)
+	want := []string{"httpfs", "postgres_scanner"}
+	if got := bundledExtensionNames(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("bundledExtensionNames() = %q, want %q", got, want)
+	}
+}
+
+// Only bundled extensions the engine can resolve by name (installed for its own
+// version/platform) and has not loaded yet are preloaded. A bundled name the
+// engine cannot see is reported, not loaded: LOAD would otherwise try a network
+// autoinstall.
+func TestPlanBundledPreload(t *testing.T) {
+	bundled := []string{"ducklake", "httpfs", "json", "other_version_only", "postgres_scanner"}
+	state := map[string]extensionState{
+		"ducklake":         {installed: true, loaded: true},
+		"httpfs":           {installed: true},
+		"json":             {installed: true, loaded: true}, // statically linked
+		"postgres_scanner": {installed: true},
+		"parquet":          {installed: true}, // installed but not bundled
+	}
+	toLoad, missing := planBundledPreload(bundled, state)
+	if want := []string{"httpfs", "postgres_scanner"}; !reflect.DeepEqual(toLoad, want) {
+		t.Fatalf("toLoad = %q, want %q", toLoad, want)
+	}
+	if want := []string{"other_version_only"}; !reflect.DeepEqual(missing, want) {
+		t.Fatalf("missing = %q, want %q", missing, want)
+	}
+}
+
+// The bundled PostHog-fork binaries are unsigned, so they must be loaded
+// before the gates close; later LOADs/autoloads of an already-loaded
+// extension are no-ops in DuckDB and never re-check the signature.
+func TestLockDownExtensionsLoadsBeforeRatchet(t *testing.T) {
 	ex := &recordingExecer{}
-	if err := lockDownExtensions(ex); err != nil {
+	if err := lockDownExtensions(ex, []string{"httpfs", "postgres_scanner"}); err != nil {
 		t.Fatalf("lockDownExtensions: %v", err)
 	}
 	want := []string{
@@ -206,17 +281,15 @@ func TestLockDownExtensionsPreloadsBundledExtensionsBeforeRatchet(t *testing.T) 
 	}
 }
 
-// A bundled extension that fails to load would fail the same way when loaded
-// lazily, so it must not keep the instance unlocked.
+// A preload failure must not keep the instance unlocked.
 func TestLockDownExtensionsStillRatchetsWhenPreloadFails(t *testing.T) {
-	withBundledExtensions(t, "v1.5.5/linux_arm64/httpfs.duckdb_extension")
 	ex := &recordingExecer{failOn: func(q string) error {
 		if strings.HasPrefix(q, "LOAD ") {
 			return errors.New("boom")
 		}
 		return nil
 	}}
-	if err := lockDownExtensions(ex); err != nil {
+	if err := lockDownExtensions(ex, []string{"httpfs"}); err != nil {
 		t.Fatalf("lockDownExtensions: %v", err)
 	}
 	if got := ex.stmts[len(ex.stmts)-1]; got != "SET GLOBAL allow_community_extensions = false" {
@@ -224,17 +297,20 @@ func TestLockDownExtensionsStillRatchetsWhenPreloadFails(t *testing.T) {
 	}
 }
 
-// Failing to close a gate must fail the DB open rather than serve clients from
-// an instance that can still load arbitrary native code.
+// Failing to close either gate must fail the DB open rather than serve clients
+// from an instance that can still load untrusted native code.
 func TestLockDownExtensionsFailsClosed(t *testing.T) {
-	withBundledExtensions(t)
-	ex := &recordingExecer{failOn: func(q string) error {
-		if strings.Contains(q, "allow_unsigned_extensions") {
-			return errors.New("boom")
-		}
-		return nil
-	}}
-	if err := lockDownExtensions(ex); err == nil {
-		t.Fatal("lockDownExtensions returned nil after a ratchet failure")
+	for _, setting := range []string{"allow_unsigned_extensions", "allow_community_extensions"} {
+		t.Run(setting, func(t *testing.T) {
+			ex := &recordingExecer{failOn: func(q string) error {
+				if strings.Contains(q, setting) {
+					return errors.New("boom")
+				}
+				return nil
+			}}
+			if err := lockDownExtensions(ex, nil); err == nil {
+				t.Fatalf("lockDownExtensions returned nil after failing to set %s", setting)
+			}
+		})
 	}
 }
