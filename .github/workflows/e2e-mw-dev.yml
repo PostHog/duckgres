@@ -107,6 +107,9 @@ jobs:
         include:
           - suite: trino
             lane_prefix: "3"
+          # Short security lane: the DuckDB lockdown gates on a real worker.
+          - suite: lockdown
+            lane_prefix: "4"
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     env:
@@ -230,6 +233,8 @@ jobs:
         include:
           - suite: trino
             lane_prefix: "3"
+          - suite: lockdown
+            lane_prefix: "4"
     env:
       PR_NUMBER: ${{ format('{0}{1}', matrix.lane_prefix, github.event.pull_request.number || github.run_id) }}
       NAMESPACE: duckgres-ci-pr-${{ format('{0}{1}', matrix.lane_prefix, github.event.pull_request.number || github.run_id) }}
