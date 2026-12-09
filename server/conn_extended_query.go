@@ -39,7 +39,7 @@ func (c *clientConn) handleParse(body []byte) {
 		c.sendError("ERROR", "08P01", "invalid Parse message")
 		return
 	}
-	if err := CheckBlockedFunctions(query); err != nil {
+	if err := CheckBlockedFunctionsAllowing(query, c.federatedCatalogs()); err != nil {
 		c.observeExtendedParseQueryError("42501", err.Error())
 		return
 	}

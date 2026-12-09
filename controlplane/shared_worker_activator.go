@@ -20,6 +20,7 @@ import (
 	"github.com/posthog/duckgres/controlplane/provisioner"
 	"github.com/posthog/duckgres/server"
 	"github.com/posthog/duckgres/server/ducklake"
+	"github.com/posthog/duckgres/server/pgfederation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -44,6 +45,9 @@ type SharedWorkerActivator struct {
 	activateReservedWorker func(context.Context, *ManagedWorker, TenantActivationPayload) error
 	setMigrating           func(orgID string)
 	clearMigrating         func(orgID string)
+	// postgresFederation returns the control plane's federation manager, or
+	// nil. A func so an activator built before the manager exists sees it.
+	postgresFederation func() *PostgresFederation
 
 	// migrationChecked caches per-org migration check results to avoid
 	// redundant pgx roundtrips on every worker activation.
@@ -67,6 +71,9 @@ type TenantActivationPayload struct {
 	OrgID     string                `json:"org_id"`
 	Usernames []string              `json:"usernames,omitempty"`
 	DuckLake  server.DuckLakeConfig `json:"ducklake"`
+	// PostgresFederation lists the read-only Postgres catalogs the worker
+	// attaches before its runtime lockdown. Carries credentials.
+	PostgresFederation []pgfederation.Catalog `json:"postgres_federation,omitempty"`
 	// S3CredentialsExpiresAt is the absolute expiration time of the STS
 	// credentials embedded in DuckLake.{S3AccessKey,S3SecretKey,S3SessionToken}.
 	// nil for non-STS payloads (config-store-driven warehouses use static
@@ -167,8 +174,9 @@ func (a *SharedWorkerActivator) ActivateReservedWorker(ctx context.Context, work
 				OwnerEpoch:   worker.OwnerEpoch(),
 				CPInstanceID: worker.OwnerCPInstanceID(),
 			},
-			OrgID:    payload.OrgID,
-			DuckLake: payload.DuckLake,
+			OrgID:              payload.OrgID,
+			DuckLake:           payload.DuckLake,
+			PostgresFederation: payload.PostgresFederation,
 		})
 	}
 
@@ -393,10 +401,16 @@ func (a *SharedWorkerActivator) BuildActivationRequest(ctx context.Context, org 
 	}
 	dl.SpecVersion = targetSpecVersion
 
+	var federation []pgfederation.Catalog
+	if a.postgresFederation != nil {
+		federation = a.postgresFederation().CatalogsForActivation(ctx, assignment.OrgID)
+	}
+
 	return TenantActivationPayload{
 		OrgID:                  assignment.OrgID,
 		Usernames:              usernames,
 		DuckLake:               dl,
+		PostgresFederation:     federation,
 		S3CredentialsExpiresAt: expiresAt,
 	}, nil
 }

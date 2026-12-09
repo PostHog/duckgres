@@ -151,7 +151,11 @@ func formatSQLStringList(items []string) string {
 // Finally, lock_configuration = true makes every DuckDB setting (except
 // runtimeAllowedConfigs, search_path, USE, and SET VARIABLE) immutable for the
 // lifetime of the database so clients cannot undo any lockdown setting.
-func runtimeLockdownStatements(copySpoolDir string) []string {
+func runtimeLockdownStatements(copySpoolDir string, extraAllowedConfigs ...string) []string {
+	allowedConfigs := runtimeAllowedConfigs
+	if len(extraAllowedConfigs) > 0 {
+		allowedConfigs = append(append([]string{}, runtimeAllowedConfigs...), extraAllowedConfigs...)
+	}
 	return []string{
 		// Initialize DuckDB's SecretManager (which registers local_file storage
 		// against secret_directory) BEFORE enable_external_access = false so
@@ -162,7 +166,7 @@ func runtimeLockdownStatements(copySpoolDir string) []string {
 		"SET GLOBAL allowed_directories = " + formatSQLStringList(runtimeAllowedDirectories(copySpoolDir)),
 		"SET GLOBAL allowed_paths = " + formatSQLStringList(runtimeAllowedPaths()),
 		"SET GLOBAL disabled_filesystems = 'HTTPFileSystem'",
-		"SET GLOBAL allowed_configs = " + formatSQLStringList(runtimeAllowedConfigs),
+		"SET GLOBAL allowed_configs = " + formatSQLStringList(allowedConfigs),
 		"SET GLOBAL enable_external_access = false",
 		"SET GLOBAL lock_configuration = true",
 	}
@@ -180,7 +184,11 @@ func applyRuntimeLockdown(db duckLakeSQLExecer, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("runtime lockdown: %w", err)
 	}
-	for _, stmt := range runtimeLockdownStatements(copySpoolDir) {
+	var extraAllowedConfigs []string
+	if len(cfg.PostgresFederation) > 0 {
+		extraAllowedConfigs = postgresFederationAllowedConfigs
+	}
+	for _, stmt := range runtimeLockdownStatements(copySpoolDir, extraAllowedConfigs...) {
 		if _, err := db.Exec(stmt); err != nil {
 			return fmt.Errorf("runtime lockdown: %s: %w", stmt, err)
 		}

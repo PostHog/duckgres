@@ -27,6 +27,7 @@ import (
 	"github.com/posthog/duckgres/server/chsql"
 	"github.com/posthog/duckgres/server/ducklake"
 	"github.com/posthog/duckgres/server/observe"
+	"github.com/posthog/duckgres/server/pgfederation"
 	"github.com/posthog/duckgres/server/sysinfo"
 	"github.com/posthog/duckgres/server/wire"
 	"github.com/prometheus/client_golang/prometheus"
@@ -317,6 +318,17 @@ type Config struct {
 	// lock_configuration = true). Shared-warm workers refuse all client
 	// sessions until ActivateDBConnection finishes and locks the instance.
 	DeferLockdownUntilActivate bool
+
+	// PostgresFederationManager is the control plane's hook for
+	// operator-enabled Postgres federation: it captures an opted-in user's
+	// CREATE SECRET and names the org's federated catalogs. nil when the
+	// feature is off. Set by the multitenant control plane.
+	PostgresFederationManager PostgresFederationManager
+
+	// PostgresFederation lists the read-only Postgres catalogs that tenant
+	// activation attaches BEFORE the runtime lockdown, for an org the operator
+	// opted in (see server/pgfederation). Carries credentials: never log it.
+	PostgresFederation []pgfederation.Catalog
 
 	// UserSecrets persists per-user CREATE PERSISTENT SECRET statements
 	// across sessions and worker pods. Set by the multitenant control plane
@@ -1489,6 +1501,10 @@ func ActivateDBConnection(db *sql.DB, cfg Config, duckLakeSem chan struct{}, use
 	// applyHTTPFSRetryBudget for why this can't run in ConfigureMainDB.
 	applyHTTPFSRetryBudget(db)
 	applyParquetPrefetchPolicy(db, cfg.DisableParquetPrefetching)
+
+	// Operator-enabled Postgres federation. It must run here: the lockdown
+	// below refuses ATTACH ... (TYPE postgres) for the life of the instance.
+	AttachPostgresFederation(db, cfg.PostgresFederation)
 
 	if err := applyRuntimeLockdown(db, cfg); err != nil {
 		return err

@@ -184,8 +184,9 @@ func (p *K8sWorkerPool) ActivateReservedWorker(ctx context.Context, worker *Mana
 					OwnerEpoch:   worker.OwnerEpoch(),
 					CPInstanceID: worker.OwnerCPInstanceID(),
 				},
-				OrgID:    payload.OrgID,
-				DuckLake: payload.DuckLake,
+				OrgID:              payload.OrgID,
+				DuckLake:           payload.DuckLake,
+				PostgresFederation: payload.PostgresFederation,
 			})
 		}
 	}

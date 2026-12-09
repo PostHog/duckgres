@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/posthog/duckgres/server/ducklake"
+	"github.com/posthog/duckgres/server/pgfederation"
 )
 
 // WorkerControlMetadata identifies the logical worker owner on a control
@@ -20,6 +21,11 @@ type WorkerActivationPayload struct {
 	WorkerControlMetadata
 	OrgID    string          `json:"org_id"`
 	DuckLake ducklake.Config `json:"ducklake"`
+	// PostgresFederation lists the read-only Postgres catalogs the worker
+	// attaches before it applies the runtime lockdown. Set on the first
+	// activation only; a credential refresh leaves it empty. Carries
+	// credential material: never log this payload.
+	PostgresFederation []pgfederation.Catalog `json:"postgres_federation,omitempty"`
 }
 
 // WorkerCreateSessionPayload is the control plane request body for creating
@@ -35,6 +41,11 @@ type WorkerCreateSessionPayload struct {
 	// ephemeral, so this is the only way a user secret survives across
 	// sessions. Carries credential material: never log this payload.
 	SecretStatements []string `json:"secret_statements,omitempty"`
+	// ExpectedFederation lists the federated Postgres catalogs this user
+	// relies on, with the fingerprint of the user's current secret. A worker
+	// whose activation used a different fingerprint refuses the session so
+	// the control plane can recycle it.
+	ExpectedFederation []pgfederation.Expected `json:"expected_federation,omitempty"`
 	// PID is the control-plane backend-key pid. Optional so older CPs
 	// and tests can omit it; zero means "not stamped on the session logger".
 	PID int32 `json:"pid,omitempty"`

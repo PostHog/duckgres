@@ -57,7 +57,29 @@ func isGloballyBlockedFunction(name string) bool {
 //  2. A pg_query AST walk whenever the query parses as PostgreSQL (catches
 //     PostgreSQL-specific identifier spellings such as U&"..." unicode escapes).
 func CheckBlockedFunctions(query string) error {
-	if err := scanBlockedFunctionCalls(query); err != nil {
+	return CheckBlockedFunctionsAllowing(query, nil)
+}
+
+// federatedQueryFunction is the one blocked function a federated catalog
+// re-opens. postgres_query('<catalog>', '<sql>') runs SQL on a database that is
+// ALREADY attached; it takes no connection string, so it cannot reach a
+// destination the worker did not attach before the lockdown.
+const federatedQueryFunction = "postgres_query"
+
+// CheckBlockedFunctionsAllowing is CheckBlockedFunctions with one exception:
+// postgres_query is allowed when its first argument is a plain string literal
+// naming one of federatedCatalogs (the read-only Postgres catalogs the worker
+// attached before the lockdown, see server/pgfederation). Every other blocked
+// function, and postgres_query in any other form, is still refused.
+func CheckBlockedFunctionsAllowing(query string, federatedCatalogs []string) error {
+	var allowed map[string]struct{}
+	if len(federatedCatalogs) > 0 {
+		allowed = make(map[string]struct{}, len(federatedCatalogs))
+		for _, name := range federatedCatalogs {
+			allowed[strings.ToLower(name)] = struct{}{}
+		}
+	}
+	if err := scanBlockedFunctionCalls(query, allowed); err != nil {
 		return err
 	}
 	tree, err := pg_query.Parse(query)
@@ -66,7 +88,7 @@ func CheckBlockedFunctions(query string) error {
 			if raw == nil || raw.Stmt == nil {
 				continue
 			}
-			if err := walkBlockedFunctionAST(raw.Stmt.ProtoReflect()); err != nil {
+			if err := walkBlockedFunctionAST(raw.Stmt.ProtoReflect(), allowed); err != nil {
 				return err
 			}
 		}
@@ -74,17 +96,54 @@ func CheckBlockedFunctions(query string) error {
 	return nil
 }
 
-func walkBlockedFunctionAST(msg protoreflect.Message) error {
+// isFederatedQueryCallText reports whether the call whose '(' is at parenIdx is
+// postgres_query('<allowed catalog>', ...). The first argument must be a plain
+// single-quoted literal followed by a comma: no E-string, no concatenation,
+// no expression, so the catalog name cannot be assembled at run time.
+func isFederatedQueryCallText(name, sql string, parenIdx int, allowed map[string]struct{}) bool {
+	if len(allowed) == 0 || name != federatedQueryFunction {
+		return false
+	}
+	pos := skipSQLSpaceAndComments(sql, parenIdx+1)
+	if pos >= len(sql) || sql[pos] != '\'' {
+		return false
+	}
+	end := skipSingleQuotedLiteral(sql, pos, false)
+	if end <= pos+1 || end > len(sql) || sql[end-1] != '\'' {
+		return false
+	}
+	literal := strings.ReplaceAll(sql[pos+1:end-1], "''", "'")
+	if _, ok := allowed[strings.ToLower(literal)]; !ok {
+		return false
+	}
+	next := skipSQLSpaceAndComments(sql, end)
+	return next < len(sql) && sql[next] == ','
+}
+
+// isFederatedQueryCallAST is the parsed-tree form of isFederatedQueryCallText.
+func isFederatedQueryCallAST(name string, call *pg_query.FuncCall, allowed map[string]struct{}) bool {
+	if len(allowed) == 0 || name != federatedQueryFunction || call == nil || len(call.Args) < 2 {
+		return false
+	}
+	constant := call.Args[0].GetAConst()
+	if constant == nil || constant.GetSval() == nil {
+		return false
+	}
+	_, ok := allowed[strings.ToLower(constant.GetSval().GetSval())]
+	return ok
+}
+
+func walkBlockedFunctionAST(msg protoreflect.Message, allowed map[string]struct{}) error {
 	switch typed := msg.Interface().(type) {
 	case *pg_query.FuncCall:
 		name := functionName(typed)
-		if isGloballyBlockedFunction(name) {
+		if isGloballyBlockedFunction(name) && !isFederatedQueryCallAST(strings.ToLower(name), typed, allowed) {
 			return &BlockedFunctionError{Function: name}
 		}
 	case *pg_query.CallStmt:
 		if typed.Funccall != nil {
 			name := functionName(typed.Funccall)
-			if isGloballyBlockedFunction(name) {
+			if isGloballyBlockedFunction(name) && !isFederatedQueryCallAST(strings.ToLower(name), typed.Funccall, allowed) {
 				return &BlockedFunctionError{Function: name}
 			}
 		}
@@ -93,27 +152,27 @@ func walkBlockedFunctionAST(msg protoreflect.Message) error {
 	var blocked error
 	msg.Range(func(_ protoreflect.FieldDescriptor, value protoreflect.Value) bool {
 		if value.IsValid() {
-			return walkBlockedFunctionValue(value, &blocked)
+			return walkBlockedFunctionValue(value, &blocked, allowed)
 		}
 		return true
 	})
 	return blocked
 }
 
-func walkBlockedFunctionValue(value protoreflect.Value, blocked *error) bool {
+func walkBlockedFunctionValue(value protoreflect.Value, blocked *error, allowed map[string]struct{}) bool {
 	switch v := value.Interface().(type) {
 	case protoreflect.List:
 		for i := 0; i < v.Len(); i++ {
 			elem := v.Get(i)
 			if msg, ok := elem.Interface().(protoreflect.Message); ok {
-				if err := walkBlockedFunctionAST(msg); err != nil {
+				if err := walkBlockedFunctionAST(msg, allowed); err != nil {
 					*blocked = err
 					return false
 				}
 			}
 		}
 	case protoreflect.Message:
-		if err := walkBlockedFunctionAST(v); err != nil {
+		if err := walkBlockedFunctionAST(v, allowed); err != nil {
 			*blocked = err
 			return false
 		}
@@ -124,7 +183,7 @@ func walkBlockedFunctionValue(value protoreflect.Value, blocked *error) bool {
 // scanBlockedFunctionCalls tokenizes SQL (PostgreSQL + DuckDB dialect) and
 // rejects any identifier matching isGloballyBlockedFunction when followed by
 // '(' (ignoring intervening whitespace and comments).
-func scanBlockedFunctionCalls(sql string) error {
+func scanBlockedFunctionCalls(sql string, allowed map[string]struct{}) error {
 	i := 0
 	n := len(sql)
 	// prevWord holds the previous non-dot significant token (uppercased) to
@@ -205,7 +264,8 @@ func scanBlockedFunctionCalls(sql string) error {
 					if lastWasDot {
 						contextWord = prevBeforeDot
 					}
-					if !isRelationDeclarationContext(sql, contextWord, parenIdx) {
+					if !isRelationDeclarationContext(sql, contextWord, parenIdx) &&
+						!isFederatedQueryCallText(lower, sql, parenIdx, allowed) {
 						return &BlockedFunctionError{Function: lower}
 					}
 				}
@@ -234,7 +294,8 @@ func scanBlockedFunctionCalls(sql string) error {
 					if lastWasDot {
 						contextWord = prevBeforeDot
 					}
-					if !isRelationDeclarationContext(sql, contextWord, parenIdx) {
+					if !isRelationDeclarationContext(sql, contextWord, parenIdx) &&
+						!isFederatedQueryCallText(lower, sql, parenIdx, allowed) {
 						return &BlockedFunctionError{Function: lower}
 					}
 				}

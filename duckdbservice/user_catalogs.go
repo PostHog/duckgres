@@ -58,7 +58,18 @@ func isSystemCatalog(name string) bool {
 // concurrent session it would detach a catalog out from under a live query.
 //
 // Returns the names that were detached.
-func detachUserCatalogs(ctx context.Context, h secretDBHandle) ([]string, error) {
+//
+// keepPostgres names the federated Postgres catalogs that tenant activation
+// attached before the lockdown (see server/pgfederation). They are kept, but
+// only while they are still of type postgres: the lockdown stops a client from
+// attaching a Postgres database, so a postgres catalog under one of these
+// names can only be the one activation attached. A client that detaches it and
+// attaches something else under the same name gets that catalog detached.
+func detachUserCatalogs(ctx context.Context, h secretDBHandle, keepPostgres []string) ([]string, error) {
+	keep := make(map[string]struct{}, len(keepPostgres))
+	for _, name := range keepPostgres {
+		keep[strings.ToLower(name)] = struct{}{}
+	}
 	// The primary database is the one the instance was opened on — the lowest
 	// non-internal oid, since everything else is attached afterwards. It is
 	// `memory` on k8s workers but a file stem when DataDir is set, so resolve it
@@ -73,7 +84,8 @@ func detachUserCatalogs(ctx context.Context, h secretDBHandle) ([]string, error)
 	// for that reload already, so this is belt and braces, not a measured win.
 	rows, err := h.QueryContext(ctx, `
 		SELECT database_name,
-		       database_oid = (SELECT MIN(database_oid) FROM system.main.duckdb_databases() WHERE NOT internal) AS is_primary
+		       database_oid = (SELECT MIN(database_oid) FROM system.main.duckdb_databases() WHERE NOT internal) AS is_primary,
+		       COALESCE(type, '') AS type
 		FROM system.main.duckdb_databases()
 		WHERE NOT internal`)
 	if err != nil {
@@ -83,11 +95,15 @@ func detachUserCatalogs(ctx context.Context, h secretDBHandle) ([]string, error)
 	for rows.Next() {
 		var name string
 		var isPrimary bool
-		if err := rows.Scan(&name, &isPrimary); err != nil {
+		var dbType string
+		if err := rows.Scan(&name, &isPrimary, &dbType); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
 		if isPrimary || isSystemCatalog(name) {
+			continue
+		}
+		if _, federated := keep[strings.ToLower(name)]; federated && strings.EqualFold(dbType, "postgres") {
 			continue
 		}
 		candidates = append(candidates, name)

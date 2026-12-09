@@ -236,6 +236,13 @@ func (h *FlightSQLHandler) doCreateSession(body []byte, stream flight.FlightServ
 		}
 	}
 
+	// A worker whose federated Postgres catalog does not match this user's
+	// current secret cannot be fixed in place (the lockdown refuses a new
+	// attach). Refuse the session so the control plane recycles the worker.
+	if err := h.pool.checkExpectedFederation(req.ExpectedFederation); err != nil {
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+
 	session, secretWarnings, err := h.pool.CreateSession(req.Username, req.MemoryLimit, req.Threads, req.SecretStatements)
 	attachSessionLog(session, req.Username, req.PID)
 	if drainErr := workerDrainingStatus(err); drainErr != nil {
@@ -621,7 +628,7 @@ func (h *FlightSQLHandler) GetFlightInfoStatement(ctx context.Context, cmd fligh
 	}()
 
 	query := cmd.GetQuery()
-	if err := server.CheckBlockedFunctions(query); err != nil {
+	if err := server.CheckBlockedFunctionsAllowing(query, h.pool.federatedCatalogNames()); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
 	var tx *sql.Tx
@@ -914,7 +921,7 @@ func (h *FlightSQLHandler) DoPutCommandStatementUpdate(ctx context.Context,
 	}
 
 	query := cmd.GetQuery()
-	if err := server.CheckBlockedFunctions(query); err != nil {
+	if err := server.CheckBlockedFunctionsAllowing(query, h.pool.federatedCatalogNames()); err != nil {
 		return 0, status.Error(codes.PermissionDenied, err.Error())
 	}
 	var endConnWork func()

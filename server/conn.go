@@ -1479,7 +1479,7 @@ func (c *clientConn) handleQuery(body []byte) (retErr error) {
 		_ = c.flushWriter()
 		return nil
 	}
-	if err := CheckBlockedFunctions(query); err != nil {
+	if err := CheckBlockedFunctionsAllowing(query, c.federatedCatalogs()); err != nil {
 		c.sendError("ERROR", "42501", err.Error())
 		_ = c.writeReadyForQuery(c.txStatus)
 		_ = c.flushWriter()

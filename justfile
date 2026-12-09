@@ -325,6 +325,12 @@ test-cache-proxy:
 test-integration:
     go test -v ./tests/integration/...
 
+# Postgres federation against a live Postgres. DUCKGRES_TEST_FEDERATION_PG is
+# "host port database user password"; the tests skip without it.
+[group('test')]
+test-federation:
+    go test -count=1 -run 'Federat' ./server ./duckdbservice
+
 # Verify Silo S3 permissions and admin credential revocation after starting the integration stack.
 [group('test')]
 test-silo:

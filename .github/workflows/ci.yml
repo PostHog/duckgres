@@ -189,6 +189,12 @@ jobs:
       - name: Run integration tests
         run: just test-integration
 
+      # The attach-before-lockdown path needs a real Postgres to attach.
+      - name: Run Postgres federation tests
+        env:
+          DUCKGRES_TEST_FEDERATION_PG: "127.0.0.1 35432 testdb postgres postgres"
+        run: just test-federation
+
   controlplane-tests:
     needs: unit-tests
     runs-on: ubuntu-24.04-arm

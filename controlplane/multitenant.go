@@ -354,10 +354,20 @@ func SetupMultiTenant(
 		}
 	}
 
+	// Operator-enabled Postgres federation (DUCKGRES_POSTGRES_FEDERATION).
+	postgresFederation, err := NewPostgresFederationFromEnv(userSecrets)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, err
+	}
+	if postgresFederation != nil {
+		server.SetPostgresFederationManager(srv, postgresFederation)
+	}
+
 	router, err := NewOrgRouter(store, baseCfg, cfg, srv, stsBroker, userSecrets, resolveDucklingStatus)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, err
 	}
+	router.SetPostgresFederation(postgresFederation)
 
 	metadataSessions := newMetadataProxySessionRegistry(cfg.MetadataProxyMaxConns)
 	adpt := &orgRouterAdapter{router: router, metadataSessions: metadataSessions}

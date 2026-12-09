@@ -553,6 +553,15 @@ normal `go test ./...` lane.
   cached-fallback forward paths, direct CONNECT port and address rules). The
   SQL guard that keeps httpfs on the proxy is asserted in-Job
   (`http_proxy_guard`, `admin_impersonation_audited`).
+- **Postgres federation's positive path is not asserted in-Job.** The rules
+  (`DUCKGRES_POSTGRES_FEDERATION`) are control-plane env keyed by org id, and
+  the harness creates its orgs after the control plane starts, so no rule can
+  name one. The attach-before-lockdown path, catalog retention across
+  sessions and the stale-worker check run against a real Postgres in CI
+  (`just test-federation`, `integration-tests` job); capture, destination
+  validation and the recycle classifier are unit tests in `controlplane/`.
+  The harness asserts the negative: `postgres_query('db', …)` stays refused
+  for an org with no rule (`runtime_lockdown`).
 - **`--statement-timeout` (`DUCKGRES_STATEMENT_TIMEOUT`) is unit-only, deliberately.**
   The knob is server-global and defaults to `0` (unbounded), so asserting it
   in-Job needs one of two bad options: set a short global timeout on the e2e

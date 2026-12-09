@@ -20,6 +20,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/posthog/duckgres/server"
 	"github.com/posthog/duckgres/server/flightclient"
+	"github.com/posthog/duckgres/server/pgfederation"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -1332,6 +1333,13 @@ func recoverWorkerPanic(err *error) {
 // are the user's persistent secrets to replay on the worker before the
 // session serves queries; secretWarnings reports any that failed to apply.
 func (w *ManagedWorker) CreateSession(ctx context.Context, username, memoryLimit string, threads int, secretStatements []string, pid int32) (token string, secretWarnings []string, err error) {
+	return w.CreateSessionWithFederation(ctx, username, memoryLimit, threads, secretStatements, nil, pid)
+}
+
+// CreateSessionWithFederation is CreateSession plus the federated Postgres
+// catalogs the user expects on the worker; the worker refuses the session
+// (pgfederation.ErrStaleWorker) when its own catalogs do not match.
+func (w *ManagedWorker) CreateSessionWithFederation(ctx context.Context, username, memoryLimit string, threads int, secretStatements []string, expectedFederation []pgfederation.Expected, pid int32) (token string, secretWarnings []string, err error) {
 	defer recoverWorkerPanic(&err)
 
 	body, _ := json.Marshal(server.WorkerCreateSessionPayload{
@@ -1340,11 +1348,12 @@ func (w *ManagedWorker) CreateSession(ctx context.Context, username, memoryLimit
 			OwnerEpoch:   w.OwnerEpoch(),
 			CPInstanceID: w.OwnerCPInstanceID(),
 		},
-		Username:         username,
-		MemoryLimit:      memoryLimit,
-		Threads:          threads,
-		SecretStatements: secretStatements,
-		PID:              pid,
+		Username:           username,
+		MemoryLimit:        memoryLimit,
+		Threads:            threads,
+		SecretStatements:   secretStatements,
+		ExpectedFederation: expectedFederation,
+		PID:                pid,
 	})
 
 	stream, err := w.client.Client.DoAction(ctx, &flight.Action{
