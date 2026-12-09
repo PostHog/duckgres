@@ -65,11 +65,14 @@ type secretDDLError struct {
 // DuckDB secrets are not transactional, so the store write is immediate even
 // inside an explicit transaction block; a ROLLBACK does not undo it.
 func (c *clientConn) execUserSecretDDL(query string) (handled bool, tag string, secErr *secretDDLError) {
+	st := usersecrets.Classify(query)
+	if secErr := c.observeFederationSecret(st, query); secErr != nil {
+		return true, "", secErr
+	}
 	mgr := c.server.cfg.UserSecrets
 	if mgr == nil {
 		return false, "", nil
 	}
-	st := usersecrets.Classify(query)
 	if st.Kind == usersecrets.KindNone || st.Temporary {
 		return false, "", nil
 	}

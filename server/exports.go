@@ -503,6 +503,13 @@ func SetUserSecretManager(s *Server, mgr UserSecretManager) {
 	s.cfg.UserSecrets = mgr
 }
 
+// SetPostgresFederationManager installs the control plane's Postgres
+// federation manager on a Server. Must be called before the server starts
+// accepting connections.
+func SetPostgresFederationManager(s *Server, mgr PostgresFederationManager) {
+	s.cfg.PostgresFederationManager = mgr
+}
+
 // UserSecretManager returns the installed per-user persistent secret manager
 // (nil when the feature is not configured).
 func (s *Server) UserSecretManager() UserSecretManager {

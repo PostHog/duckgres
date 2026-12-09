@@ -14,6 +14,7 @@ import (
 	"github.com/posthog/duckgres/controlplane/configstore"
 	"github.com/posthog/duckgres/server"
 	"github.com/posthog/duckgres/server/flightclient"
+	"github.com/posthog/duckgres/server/pgfederation"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -99,6 +100,10 @@ type SessionManager struct {
 	// multitenant/remote backend. A loader error must not block the session:
 	// callers log and continue without secrets.
 	userSecretLoader func(ctx context.Context, username string) ([]string, error)
+	// federationExpecter returns the federated Postgres catalogs the user
+	// relies on, from the user's stored secret statements. nil = none.
+	// It also returns the statements to replay (the input minus federation secrets).
+	federationExpecter func(username string, statements []string) ([]pgfederation.Expected, []string)
 }
 
 type connectionWaiter struct {
@@ -147,6 +152,14 @@ func (sm *SessionManager) SetUserSecretLoader(loader func(ctx context.Context, u
 // SetConnectionLimiter replaces the local process limiter with a cluster-wide
 // admission limiter. Local session maps still track only this control-plane's
 // live sessions.
+// SetFederationExpecter installs the lookup of the federated Postgres catalogs
+// a user's sessions expect on their worker.
+func (sm *SessionManager) SetFederationExpecter(fn func(username string, statements []string) ([]pgfederation.Expected, []string)) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.federationExpecter = fn
+}
+
 func (sm *SessionManager) SetConnectionLimiter(limiter connectionLimiter) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
@@ -363,6 +376,7 @@ func (sm *SessionManager) CreateSessionWithProtocol(ctx context.Context, usernam
 	// inconsistent worker and try a fresh one (bounded), logging loudly so the
 	// drift is visible. ctx is the budget; each attempt also re-checks it.
 	var lastCapDriftErr error
+	federationStaleRecycles := 0
 	for attempt := 1; attempt <= maxWorkerSessionCapDriftRetries+1; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return 0, nil, err
@@ -445,6 +459,20 @@ func (sm *SessionManager) CreateSessionWithProtocol(ctx context.Context, usernam
 				"attempt", attempt,
 				"error", err,
 			)
+		case isWorkerFederationStaleError(err) && federationStaleRecycles < maxFederationStaleRecycles:
+			// The worker attached its federated Postgres catalog from an older
+			// secret, or not at all. The runtime lockdown stops it attaching
+			// again, so replace it. A freshly activated worker reads the
+			// current secret. These recycles have their own budget: after a
+			// secret change every idle worker of the org is stale at once.
+			federationStaleRecycles++
+			attempt--
+			sm.log.Info("Worker holds a stale Postgres federation catalog; recycling and re-acquiring.",
+				"pid", pid,
+				"user", username,
+				"worker", worker.ID,
+				"recycle", federationStaleRecycles,
+			)
 		default:
 			return 0, nil, err
 		}
@@ -465,6 +493,17 @@ func (sm *SessionManager) CreateSessionWithProtocol(ctx context.Context, usernam
 // accounting drift). Total attempts = this + 1. Small: a single drift is a rare
 // race that a fresh worker fixes; persistent drift is a bug to surface, not spin on.
 const maxWorkerSessionCapDriftRetries = 2
+
+// maxFederationStaleRecycles bounds how many workers one session create may
+// recycle because their federated Postgres catalog is stale.
+const maxFederationStaleRecycles = 8
+
+// isWorkerFederationStaleError reports whether err is a worker's refusal of a
+// session because its federated Postgres catalog does not match the user's
+// current secret (duckdbservice.checkExpectedFederation).
+func isWorkerFederationStaleError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), pgfederation.ErrStaleWorker)
+}
 
 // isWorkerSessionCapError reports whether err is a worker's rejection of a new
 // session because it already holds its configured maximum (MaxSessions). The
@@ -540,7 +579,12 @@ func (sm *SessionManager) createSessionOnWorker(ctx context.Context, username st
 		}
 	}
 
-	sessionToken, secretWarnings, err := worker.CreateSession(ctx, username, memoryLimit, threads, secretStatements, pid)
+	var expectedFederation []pgfederation.Expected
+	if sm.federationExpecter != nil {
+		expectedFederation, secretStatements = sm.federationExpecter(username, secretStatements)
+	}
+
+	sessionToken, secretWarnings, err := worker.CreateSessionWithFederation(ctx, username, memoryLimit, threads, secretStatements, expectedFederation, pid)
 	if err != nil {
 		sm.log.Warn("Failed to create session on worker.",
 			"pid", pid,

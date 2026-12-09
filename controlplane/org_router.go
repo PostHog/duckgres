@@ -13,6 +13,7 @@ import (
 	"github.com/posthog/duckgres/controlplane/configstore"
 	"github.com/posthog/duckgres/controlplane/provisioner"
 	"github.com/posthog/duckgres/server"
+	"github.com/posthog/duckgres/server/pgfederation"
 )
 
 // OrgStack holds the isolated worker pool and session manager for an org.
@@ -35,6 +36,7 @@ type OrgRouter struct {
 	srv                   *server.Server
 	stsBroker             *STSBroker
 	userSecrets           *CPUserSecretManager
+	postgresFederation    atomic.Pointer[PostgresFederation]
 	resolveDucklingStatus func(context.Context, string) (*provisioner.DucklingStatus, error)
 	nextWorkerID          atomic.Int32
 	draining              atomic.Bool
@@ -49,6 +51,12 @@ type OrgRouter struct {
 	// During migration, new connections for the org are rejected with a
 	// retry-friendly error instead of timing out waiting for a worker.
 	migrating sync.Map // orgID (string) → struct{}
+}
+
+// SetPostgresFederation installs the federation manager. Org stacks read it
+// through the router at use time, so it applies to stacks that already exist.
+func (tr *OrgRouter) SetPostgresFederation(f *PostgresFederation) {
+	tr.postgresFederation.Store(f)
 }
 
 // NewOrgRouter creates an OrgRouter from the initial config snapshot.
@@ -154,6 +162,7 @@ func (tr *OrgRouter) createOrgStackWhileMutationHeld(tc *configstore.OrgConfig) 
 	activator.resolveDucklingStatus = tr.resolveDucklingStatus
 	activator.setMigrating = tr.SetMigrating
 	activator.clearMigrating = tr.ClearMigrating
+	activator.postgresFederation = tr.postgresFederation.Load
 	pool.activateReservedWorker = activator.ActivateReservedWorker
 	// In K8s mode, normal client sessions supply pod-derived limits directly.
 	// Keep the default worker's thread count here as the fallback for internal
@@ -163,6 +172,10 @@ func (tr *OrgRouter) createOrgStackWhileMutationHeld(tc *configstore.OrgConfig) 
 	if tr.userSecrets != nil {
 		sessions.SetUserSecretLoader(tr.userSecrets.SessionSecretLoader(tc.Name))
 	}
+	orgID := tc.Name
+	sessions.SetFederationExpecter(func(username string, statements []string) ([]pgfederation.Expected, []string) {
+		return tr.postgresFederation.Load().ExpectedForUser(orgID, username, statements)
+	})
 	sessions.SetResourceLimitsProvider(tr.resourceLimitsForOrg(tc.Name))
 	sessions.SetRequestedVCPUsResolver(func(profile *WorkerProfile) (int, error) {
 		return requestedWorkerVCPUs(profile, tr.baseCfg.WorkerCPURequest)
@@ -203,7 +216,6 @@ func (tr *OrgRouter) createOrgStackWhileMutationHeld(tc *configstore.OrgConfig) 
 	}
 
 	// Start candidate-owned background work only after successful publication.
-	orgID := tc.Name
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()

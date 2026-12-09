@@ -54,7 +54,7 @@ func TestDetachUserCatalogs(t *testing.T) {
 	mustExecDB(t, db, "ATTACH '"+filepath.Join(dir, "a.duckdb")+"' AS db")
 	mustExecDB(t, db, "ATTACH ':memory:' AS \"My \"\"odd\"\" Db\"")
 
-	detached, err := detachUserCatalogs(context.Background(), db)
+	detached, err := detachUserCatalogs(context.Background(), db, nil)
 	if err != nil {
 		t.Fatalf("detachUserCatalogs: %v", err)
 	}
@@ -91,7 +91,7 @@ func TestDetachUserCatalogsKeepsFileBackedPrimary(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	mustExecDB(t, db, "ATTACH '"+filepath.Join(dir, "other.duckdb")+"' AS db")
 
-	detached, err := detachUserCatalogs(context.Background(), db)
+	detached, err := detachUserCatalogs(context.Background(), db, nil)
 	if err != nil {
 		t.Fatalf("detachUserCatalogs: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestDetachUserCatalogsKeepsFileBackedPrimary(t *testing.T) {
 
 func TestDetachUserCatalogsNoop(t *testing.T) {
 	db := openSecretTestDB(t)
-	detached, err := detachUserCatalogs(context.Background(), db)
+	detached, err := detachUserCatalogs(context.Background(), db, nil)
 	if err != nil {
 		t.Fatalf("detachUserCatalogs: %v", err)
 	}

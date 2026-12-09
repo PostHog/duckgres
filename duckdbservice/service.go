@@ -85,8 +85,11 @@ type SessionPool struct {
 	cacheListener        net.Listener
 	cacheRouterAttempted bool
 
-	sharedWarmMode       bool
-	activation           *activatedTenantRuntime
+	sharedWarmMode bool
+	activation     *activatedTenantRuntime
+	// federation is the worker's record of the Postgres catalogs tenant
+	// activation attached before the lockdown. nil when the org has none.
+	federation           *federationState
 	ownerEpoch           int64
 	ownerCPInstanceID    string
 	workerID             int
@@ -1264,7 +1267,7 @@ func (p *SessionPool) CreateSession(username, memoryLimit string, threads int, s
 		// the same reason as the wipe — see detachUserCatalogs.
 		// Own deadline: a slow detach must not eat the replay's budget below.
 		detachCtx, detachCancel := context.WithTimeout(context.Background(), userSecretOpTimeout)
-		detached, detachErr := detachUserCatalogs(detachCtx, conn)
+		detached, detachErr := detachUserCatalogs(detachCtx, conn, p.federatedCatalogNames())
 		detachCancel()
 		if detachErr != nil {
 			secretCancel()
@@ -1477,7 +1480,7 @@ func (p *SessionPool) DestroySession(token string) error {
 		// of the credentials. Best-effort here; mandatory at CreateSession.
 		wipeCancel()
 		detachCtx, detachCancel := context.WithTimeout(context.Background(), userSecretOpTimeout)
-		if _, err := detachUserCatalogs(detachCtx, session.DB); err != nil {
+		if _, err := detachUserCatalogs(detachCtx, session.DB, p.federatedCatalogNames()); err != nil {
 			log.Warn("Failed to detach user catalogs on session destroy.", "user", session.Username, "error", err)
 		}
 		detachCancel()

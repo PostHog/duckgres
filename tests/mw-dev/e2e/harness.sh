@@ -1705,6 +1705,9 @@ runtime_lockdown() { # org password
     esac
   done
 
+  # postgres_query('db', ...) is the one form that Postgres federation
+  # (DUCKGRES_POSTGRES_FEDERATION) re-opens, and only for an org with a rule.
+  # No e2e org has a rule, so it must be refused here like every other form.
   for stmt in \
     "SELECT * FROM read_text('/proc/self/environ')" \
     "SELECT * FROM read_blob('/etc/hostname')" \
@@ -1712,6 +1715,7 @@ runtime_lockdown() { # org password
     "SELECT * FROM postgres_scan('host=shard-001-pooler', 'pg_catalog', 'pg_roles')" \
     "SELECT * FROM postgres_scan_pushdown('host=shard-001-pooler', 'pg_catalog', 'pg_roles')" \
     "SELECT * FROM postgres_query('host=shard-001-pooler', 'SELECT 1')" \
+    "SELECT * FROM postgres_query('db', 'SELECT 1')" \
     "CALL postgres_execute('host=shard-001-pooler', 'SELECT 1')" \
     "SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT 1'))" \
     "SELECT * FROM query('SELECT 1')"; do

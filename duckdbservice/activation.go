@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/posthog/duckgres/server"
+	"github.com/posthog/duckgres/server/pgfederation"
 	"github.com/posthog/duckgres/transpiler/transform"
 )
 
@@ -19,6 +20,10 @@ type ActivationPayload struct {
 	server.WorkerControlMetadata
 	OrgID    string                `json:"org_id"`
 	DuckLake server.DuckLakeConfig `json:"ducklake"`
+	// PostgresFederation lists the read-only Postgres catalogs to attach
+	// before the runtime lockdown (see server/pgfederation). Only the first
+	// activation carries it. Holds credentials: never log it.
+	PostgresFederation []pgfederation.Catalog `json:"postgres_federation,omitempty"`
 }
 
 type activatedTenantRuntime struct {
@@ -81,6 +86,7 @@ func (p *SessionPool) activateTenant(payload ActivationPayload) error {
 
 	cfg := p.cfg
 	cfg.DuckLake = payload.DuckLake
+	cfg.PostgresFederation = payload.PostgresFederation
 	p.overrideS3EndpointForCacheProxy(&cfg.DuckLake)
 	// Tag postgres_scanner libpq connections with an application_name that
 	// includes the org so Aurora's pg_stat_activity / Performance Insights
@@ -114,6 +120,7 @@ func (p *SessionPool) activateTenant(payload ActivationPayload) error {
 	if err := p.activateDBConnection(db, cfg, p.duckLakeSem, "duckgres"); err != nil {
 		return fmt.Errorf("activate tenant runtime: %w", err)
 	}
+	federation := newFederationState(payload.PostgresFederation, db)
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -151,6 +158,7 @@ func (p *SessionPool) activateTenant(payload ActivationPayload) error {
 		payload: payload,
 		db:      db,
 	}
+	p.federation = federation
 	// A fresh activation always attaches with the cache-proxy transport
 	// (overrideS3EndpointForCacheProxy above), so the bypass flag starts clean.
 	p.s3CacheMode = transform.S3CacheOn
