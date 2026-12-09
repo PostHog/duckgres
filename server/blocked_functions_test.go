@@ -14,6 +14,21 @@ func TestCheckBlockedFunctionsRejectsAttacks(t *testing.T) {
 		want  string
 	}{
 		{
+			name:  "line comment ended by a carriage return",
+			query: "FROM --\r read_text('/proc/self/environ')\n",
+			want:  "read_text",
+		},
+		{
+			name:  "no-break space between the name and the parenthesis",
+			query: "SELECT * FROM postgres_scan\u00a0('host=x', 'public', 't')",
+			want:  "postgres_scan",
+		},
+		{
+			name:  "zero-width space between the name and the parenthesis",
+			query: "FROM read_blob\u200b('/etc/hostname')",
+			want:  "read_blob",
+		},
+		{
 			name:  "read_text proc environ",
 			query: "SELECT * FROM read_text('/proc/self/environ')",
 			want:  "read_text",
