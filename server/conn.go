@@ -2160,7 +2160,7 @@ func scanForReturning(upper string, topLevelOnly bool) bool {
 			// Line comment: -- ... \n
 			if i+1 < len(upper) && upper[i+1] == '-' {
 				i += 2
-				for i < len(upper) && upper[i] != '\n' {
+				for i < len(upper) && upper[i] != '\n' && upper[i] != '\r' {
 					i++
 				}
 			} else {
@@ -2387,7 +2387,7 @@ func skipBalancedParens(upper string, i int) int {
 			// Line comment: -- ... \n
 			if i+1 < len(upper) && upper[i+1] == '-' {
 				i += 2
-				for i < len(upper) && upper[i] != '\n' {
+				for i < len(upper) && upper[i] != '\n' && upper[i] != '\r' {
 					i++
 				}
 			} else {
@@ -2424,7 +2424,7 @@ func skipWhitespaceAndComments(upper string, i int) int {
 			i++
 		} else if i+1 < len(upper) && upper[i] == '-' && upper[i+1] == '-' {
 			i += 2
-			for i < len(upper) && upper[i] != '\n' {
+			for i < len(upper) && upper[i] != '\n' && upper[i] != '\r' {
 				i++
 			}
 		} else if i+1 < len(upper) && upper[i] == '/' && upper[i+1] == '*' {
