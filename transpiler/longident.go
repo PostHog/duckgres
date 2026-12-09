@@ -77,7 +77,7 @@ func protectLongIdentifiers(sql string) (string, []identReplacement) {
 		case ch == '-' && i+1 < n && sql[i+1] == '-':
 			// Line comment: skip to end of line.
 			j := i + 2
-			for j < n && sql[j] != '\n' {
+			for j < n && sql[j] != '\n' && sql[j] != '\r' {
 				j++
 			}
 			b.WriteString(sql[i:j])

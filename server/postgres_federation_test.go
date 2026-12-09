@@ -43,6 +43,13 @@ func TestCheckBlockedFunctionsAllowingFederatedQuery(t *testing.T) {
 		`select * from postgres_query('db', 'select 1'), read_text('/etc/passwd')`,
 		`select * from query('select 1')`,
 		`select postgres_configure_pool()`,
+		// The engine ends a line comment at a carriage return, so it reads
+		// 'other' as the first argument here.
+		"FROM postgres_query(--\r'other', 'select 1' /*\n'db', */)",
+		"FROM postgres_query('db'--\r||'x', 'select 1')",
+		"FROM postgres_query('db'/*, */ || 'other', 'select 1')",
+		"FROM postgres_query('d\u200bb', 'select 1')",
+		"FROM postgres_scan\u00a0('db', 'public', 't')",
 	} {
 		if err := CheckBlockedFunctionsAllowing(q, allowed); err == nil {
 			t.Errorf("blocked call allowed: %s", q)

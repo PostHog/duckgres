@@ -3,6 +3,8 @@ package server
 import (
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	pg_query "github.com/pganalyze/pg_query_go/v6"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -79,6 +81,7 @@ func CheckBlockedFunctionsAllowing(query string, federatedCatalogs []string) err
 			allowed[strings.ToLower(name)] = struct{}{}
 		}
 	}
+	query = normalizeGateWhitespace(query)
 	if err := scanBlockedFunctionCalls(query, allowed); err != nil {
 		return err
 	}
@@ -180,6 +183,46 @@ func walkBlockedFunctionValue(value protoreflect.Value, blocked *error, allowed 
 	return true
 }
 
+// normalizeGateWhitespace returns query with every character that an engine
+// may read as whitespace replaced by an ASCII space, so the gate tokenizes the
+// text the way the engine does.
+//
+// DuckDB replaces Unicode spaces (no-break space, the U+2000 block, zero-width
+// space, the byte order mark, ...) with a space before it parses. PostgreSQL's
+// lexer, and so pg_query, reads the same bytes as identifier characters. Left
+// alone, `read_text<U+00A0>(...)` is a call to read_text for DuckDB and an
+// unknown name for both scanners below.
+//
+// The set here is deliberately wider than DuckDB's: every Unicode space,
+// separator, format and control character. Replacing a character DuckDB does
+// not treat as a space can only make the gate see a call the engine would not
+// run. It applies inside literals too, which changes nothing the gate reads.
+func normalizeGateWhitespace(query string) string {
+	clean := true
+	for i := 0; i < len(query); i++ {
+		if c := query[i]; c >= 0x80 || (c < 0x20 && c != '\t' && c != '\n' && c != '\r' && c != '\f') || c == 0x7f {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return query
+	}
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\t' || r == '\n' || r == '\r' || r == '\f':
+			return r
+		case r == utf8.RuneError:
+			// Invalid UTF-8: keep it out of identifiers.
+			return ' '
+		case unicode.IsSpace(r), unicode.IsControl(r),
+			unicode.In(r, unicode.Zs, unicode.Zl, unicode.Zp, unicode.Cf):
+			return ' '
+		}
+		return r
+	}, query)
+}
+
 // scanBlockedFunctionCalls tokenizes SQL (PostgreSQL + DuckDB dialect) and
 // rejects any identifier matching isGloballyBlockedFunction when followed by
 // '(' (ignoring intervening whitespace and comments).
@@ -206,7 +249,7 @@ func scanBlockedFunctionCalls(sql string, allowed map[string]struct{}) error {
 		// Line comment: -- ... \n
 		if c == '-' && i+1 < n && sql[i+1] == '-' {
 			i += 2
-			for i < n && sql[i] != '\n' {
+			for i < n && sql[i] != '\n' && sql[i] != '\r' {
 				i++
 			}
 			continue
@@ -468,7 +511,7 @@ func skipSQLSpaceAndComments(s string, i int) int {
 			i++
 		} else if c == '-' && i+1 < n && s[i+1] == '-' {
 			i += 2
-			for i < n && s[i] != '\n' {
+			for i < n && s[i] != '\n' && s[i] != '\r' {
 				i++
 			}
 		} else if c == '/' && i+1 < n && s[i+1] == '*' {
@@ -498,7 +541,7 @@ func skipSQLBalancedParens(s string, i int) int {
 		case '-':
 			if i+1 < n && s[i+1] == '-' {
 				i += 2
-				for i < n && s[i] != '\n' {
+				for i < n && s[i] != '\n' && s[i] != '\r' {
 					i++
 				}
 			} else {
