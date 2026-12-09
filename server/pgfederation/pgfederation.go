@@ -323,15 +323,49 @@ type scanner struct {
 	pos int
 }
 
+// skipSpace skips whitespace and comments: DuckDB reads comments as
+// whitespace, and these rules match its lexer.
 func (s *scanner) skipSpace() {
 	for s.pos < len(s.src) {
-		switch s.src[s.pos] {
-		case ' ', '\t', '\r', '\n', '\f':
+		switch c := s.src[s.pos]; {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f':
 			s.pos++
+		case c == '-' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '-':
+			for s.pos < len(s.src) && s.src[s.pos] != '\n' && s.src[s.pos] != '\r' {
+				s.pos++
+			}
+		case c == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*':
+			end, ok := blockCommentEnd(s.src, s.pos)
+			if !ok {
+				return
+			}
+			s.pos = end
 		default:
 			return
 		}
 	}
+}
+
+// blockCommentEnd returns the offset just past the nested block comment that
+// starts at src[start], or false when it never closes.
+func blockCommentEnd(src string, start int) (int, bool) {
+	depth := 0
+	for i := start; i+1 < len(src); {
+		switch {
+		case src[i] == '/' && src[i+1] == '*':
+			depth++
+			i += 2
+		case src[i] == '*' && src[i+1] == '/':
+			depth--
+			i += 2
+			if depth == 0 {
+				return i, true
+			}
+		default:
+			i++
+		}
+	}
+	return 0, false
 }
 
 func (s *scanner) atEnd() bool {

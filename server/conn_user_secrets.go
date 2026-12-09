@@ -66,7 +66,7 @@ type secretDDLError struct {
 // inside an explicit transaction block; a ROLLBACK does not undo it.
 func (c *clientConn) execUserSecretDDL(query string) (handled bool, tag string, secErr *secretDDLError) {
 	st := usersecrets.Classify(query)
-	if secErr := c.observeFederationSecret(st, query); secErr != nil {
+	if secErr := c.observeFederationSecret(query); secErr != nil {
 		return true, "", secErr
 	}
 	mgr := c.server.cfg.UserSecrets
