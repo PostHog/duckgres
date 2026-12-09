@@ -96,10 +96,11 @@ func findSecret(statements []string, secretName string) (pgfederation.Params, bo
 }
 
 // ObserveSecret implements server.PostgresFederationManager. It is called for
-// a client's single-statement CREATE SECRET. When the statement is the secret
-// a rule names, and its parameters differ from the stored ones, it stores the
-// statement and reports changed=true: workers activated before this moment
-// hold no catalog, or one built from the old parameters.
+// each top-level CREATE SECRET of a client's query, alone or in a batch. When
+// the statement is the secret a rule names, and its parameters differ from the
+// stored ones, it stores the statement and reports changed=true: workers
+// activated before this moment hold no catalog, or one built from the old
+// parameters.
 func (f *PostgresFederation) ObserveSecret(ctx context.Context, orgID, username, secretName, statement string) (bool, error) {
 	if f == nil {
 		return false, nil
@@ -108,11 +109,20 @@ func (f *PostgresFederation) ObserveSecret(ctx context.Context, orgID, username,
 	if !ok {
 		return false, nil
 	}
-	_, params, err := pgfederation.ParseCreateSecret(statement)
-	if err != nil {
+	parsedName, params, err := pgfederation.ParseCreateSecret(statement)
+	reason := ""
+	switch {
+	case err != nil:
+		reason = err.Error()
+	case !strings.EqualFold(parsedName, rule.Secret):
+		// The caller found secretName with another scanner, whose comment
+		// rules differ. Store the statement only when the strict parse agrees.
+		reason = "the statement creates a different secret"
+	}
+	if reason != "" {
 		// The reason never contains parameter values.
 		slog.Warn("Postgres federation: the user's secret cannot drive a federated catalog.",
-			"org", orgID, "user", username, "secret", rule.Secret, "reason", err.Error())
+			"org", orgID, "user", username, "secret", rule.Secret, "reason", reason)
 		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, postgresFederationOpTimeout)

@@ -14,6 +14,8 @@ func TestParseCreateSecretAcceptsClientForms(t *testing.T) {
 		`create or replace secret "app_db" (type "postgres", host 'db.example.com', port '6543', dbname 'app', user 'reader', password 'p''w');`,
 		`CREATE TEMPORARY SECRET IF NOT EXISTS app_db ( TYPE POSTGRES , HOST 'db.example.com' , PORT 6543 , DATABASE 'app' , USER 'reader' , PASSWORD 'p''w' ) ; `,
 		`CREATE PERSISTENT SECRET app_db (PASSWORD 'p''w', USER 'reader', DATABASE 'app', PORT 6543, HOST 'db.example.com', TYPE postgres)`,
+		"-- register\nCREATE SECRET app_db (TYPE postgres, /* c */ HOST 'db.example.com', PORT 6543, DATABASE 'app', USER 'reader', PASSWORD 'p''w') /* a /* b */ c */ -- tail",
+		"CREATE SECRET app_db (TYPE postgres, -- one\rHOST 'db.example.com', PORT 6543, DATABASE 'app', USER 'reader', PASSWORD 'p''w')",
 	} {
 		name, got, err := ParseCreateSecret(stmt)
 		if err != nil {
@@ -49,7 +51,7 @@ func TestParseCreateSecretRefusesEverythingElse(t *testing.T) {
 		"function value":      `CREATE SECRET s (TYPE postgres, HOST getenv('X'), DATABASE 'd', USER 'u', PASSWORD '` + password + `')`,
 		"dollar quoted value": `CREATE SECRET s (TYPE postgres, HOST $$h$$, DATABASE 'd', USER 'u', PASSWORD '` + password + `')`,
 		"escape string value": `CREATE SECRET s (TYPE postgres, HOST E'h', DATABASE 'd', USER 'u', PASSWORD '` + password + `')`,
-		"comment":             `CREATE SECRET s (TYPE postgres, /* x */ HOST 'h', DATABASE 'd', USER 'u', PASSWORD '` + password + `')`,
+		"open block comment":  `CREATE SECRET s (TYPE postgres, /* x HOST 'h', DATABASE 'd', USER 'u', PASSWORD '` + password + `')`,
 		"duplicate parameter": `CREATE SECRET s (TYPE postgres, HOST 'h', HOST 'i', DATABASE 'd', USER 'u', PASSWORD '` + password + `')`,
 		"host with options":   `CREATE SECRET s (TYPE postgres, HOST 'h options=-c', DATABASE 'd', USER 'u', PASSWORD '` + password + `')`,
 		"host is a socket":    `CREATE SECRET s (TYPE postgres, HOST '/var/run/postgresql', DATABASE 'd', USER 'u', PASSWORD '` + password + `')`,

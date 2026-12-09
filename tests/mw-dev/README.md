@@ -559,7 +559,8 @@ normal `go test ./...` lane.
   name one. The attach-before-lockdown path, catalog retention across
   sessions and the stale-worker check run against a real Postgres in CI
   (`just test-federation`, `integration-tests` job); capture, destination
-  validation and the recycle classifier are unit tests in `controlplane/`.
+  validation and the recycle classifier are unit tests in `controlplane/`;
+  capture from a client statement or batch is a unit test in `server/` too.
   The harness asserts the negative: `postgres_query('db', …)` stays refused
   for an org with no rule (`runtime_lockdown`).
 - **`--statement-timeout` (`DUCKGRES_STATEMENT_TIMEOUT`) is unit-only, deliberately.**

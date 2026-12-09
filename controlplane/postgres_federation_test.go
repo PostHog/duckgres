@@ -69,6 +69,11 @@ func TestPostgresFederationObserveSecret(t *testing.T) {
 	if changed || err != nil || store.puts != 0 {
 		t.Fatalf("unusable statement: %v, %v, %d put(s)", changed, err, store.puts)
 	}
+	// The strict parse must name the rule's secret too.
+	changed, err = fed.ObserveSecret(ctx, "org1", "analyst", "app_db", `CREATE SECRET other (TYPE postgres, HOST 'h', DATABASE 'd', USER 'u')`)
+	if changed || err != nil || store.puts != 0 {
+		t.Fatalf("statement naming another secret: %v, %v, %d put(s)", changed, err, store.puts)
+	}
 
 	changed, err = fed.ObserveSecret(ctx, "org1", "analyst", "APP_DB", federationSecretV1)
 	if !changed || err != nil || store.puts != 1 {
