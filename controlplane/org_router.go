@@ -216,7 +216,6 @@ func (tr *OrgRouter) createOrgStackWhileMutationHeld(tc *configstore.OrgConfig) 
 	}
 
 	// Start candidate-owned background work only after successful publication.
-	orgID := tc.Name
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
