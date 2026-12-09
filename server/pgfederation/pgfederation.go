@@ -22,6 +22,7 @@ package pgfederation
 
 import (
 	"context"
+	"crypto/pbkdf2"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -32,6 +33,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/posthog/duckgres/internal/egress"
 )
@@ -131,17 +133,42 @@ type Params struct {
 	SSLMode  string `json:"sslmode,omitempty"`
 }
 
+// fingerprintIterations is the PBKDF2 work factor of Fingerprint. The
+// fingerprint appears in logs and in the session-create message, and the
+// password is one of its inputs, so a fast hash would let a reader of the logs
+// test password guesses cheaply.
+const fingerprintIterations = 600_000
+
+// fingerprintCache holds computed fingerprints by parameter set. It lives in
+// memory only; the control plane computes a fingerprint on every session
+// create of an opted-in user, and the derivation is deliberately slow.
+var fingerprintCache sync.Map // Params -> string
+
 // Fingerprint identifies the parameter set without revealing it. The worker
 // and the control plane compare fingerprints to detect a worker whose
 // attachment is older than the user's current secret.
 func (p Params) Fingerprint() string {
-	h := sha256.New()
-	for _, part := range []string{p.Host, strconv.Itoa(p.Port), p.Database, p.User, p.Password, p.SSLMode} {
-		h.Write([]byte(strconv.Itoa(len(part))))
-		h.Write([]byte{0})
-		h.Write([]byte(part))
+	if cached, ok := fingerprintCache.Load(p); ok {
+		return cached.(string)
 	}
-	return hex.EncodeToString(h.Sum(nil))[:32]
+	var public []byte
+	for _, part := range []string{p.Host, strconv.Itoa(p.Port), p.Database, p.User, p.SSLMode} {
+		public = append(public, strconv.Itoa(len(part))...)
+		public = append(public, 0)
+		public = append(public, part...)
+	}
+	// The public parameters are the salt, so equal passwords on different
+	// destinations give unrelated fingerprints.
+	salt := append([]byte("duckgres-postgres-federation-v1\x00"), public...)
+	key, err := pbkdf2.Key(sha256.New, p.Password, salt, fingerprintIterations, 16)
+	if err != nil {
+		// Unreachable with these fixed arguments; never fall back to a value
+		// two different parameter sets could share.
+		panic("pgfederation: fingerprint derivation failed: " + err.Error())
+	}
+	fp := hex.EncodeToString(key)
+	fingerprintCache.Store(p, fp)
+	return fp
 }
 
 // Catalog is one worker-managed catalog, as sent to the worker at activation.
