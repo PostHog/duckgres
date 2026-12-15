@@ -309,7 +309,13 @@ func copyProxyResponse(w http.ResponseWriter, resp *http.Response) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		// Headers are committed, so the response can no longer be replaced.
+		// Abort it: returning normally would end a chunked response cleanly
+		// and hand DuckDB a truncated body as if it were complete.
+		slog.Warn("Cache proxy router body copy failed; aborting response.", "host", resp.Request.URL.Host, "path", resp.Request.URL.Path, "error", err)
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func isHopByHopHeader(key string) bool {

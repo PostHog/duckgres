@@ -296,3 +296,40 @@ func TestCacheProxySupervisorBypassesRuntimeLossAndRecovers(t *testing.T) {
 		t.Fatal("cache-proxy supervisor did not stop")
 	}
 }
+
+// When the node cache aborts a response after streaming part of it, as it
+// does when its origin disconnects mid-body, the router must abort DuckDB's
+// response too. Finishing it normally would end a chunked 206 cleanly with
+// bytes missing.
+func TestCacheProxyRouterAbortsTruncatedCacheResponse(t *testing.T) {
+	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	defer cache.Close()
+	cacheURL, err := url.Parse(cache.URL)
+	if err != nil {
+		t.Fatalf("parse cache URL: %v", err)
+	}
+
+	router := newCacheProxyRouter(cacheURL.Host, false)
+	router.setMode(cacheProxyModeCached)
+	proxy := httptest.NewServer(router)
+	defer proxy.Close()
+	proxyURL, _ := url.Parse(proxy.URL)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	resp, err := client.Get("http://s3.example.invalid/warehouse/file.parquet")
+	if err != nil {
+		return // the response broke before headers, which also signals the failure
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if body, err := io.ReadAll(resp.Body); err == nil {
+		t.Fatalf("client read %q with no error; a truncated cache response must abort", body)
+	}
+}
