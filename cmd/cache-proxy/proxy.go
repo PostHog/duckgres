@@ -1069,12 +1069,16 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 	defer func() { _ = resp.Body.Close() }()
 	span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
 
-	for k, vv := range resp.Header {
-		if hopByHop[strings.ToLower(k)] {
-			continue
-		}
-		for _, v := range vv {
-			w.Header().Add(k, v)
+	// Copy origin headers only once the response is committed to forwarding,
+	// so a generated 502 below does not inherit them (e.g. Content-Encoding).
+	copyOriginHeaders := func() {
+		for k, vv := range resp.Header {
+			if hopByHop[strings.ToLower(k)] {
+				continue
+			}
+			for _, v := range vv {
+				w.Header().Add(k, v)
+			}
 		}
 	}
 
@@ -1084,6 +1088,7 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 	// body straight through to the client without buffering — successful
 	// writes can be large.
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		copyOriginHeaders()
 		w.WriteHeader(resp.StatusCode)
 		n, err := io.Copy(w, resp.Body)
 		span.SetAttributes(attribute.Int64("duckgres.bytes", n))
@@ -1119,6 +1124,7 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 	slog.Warn("Forward-proxy origin returned non-2xx.",
 		"method", r.Method, "url", logURL(r.URL),
 		"status", resp.StatusCode, "s3_code", s3ErrorCode(head))
+	copyOriginHeaders()
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(head)
 	if _, err := io.Copy(w, resp.Body); err != nil {

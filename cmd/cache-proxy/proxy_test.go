@@ -1684,3 +1684,26 @@ func TestForwardLegacyModeAllowsAllHosts(t *testing.T) {
 		t.Fatalf("origin calls = %d, want 1", got)
 	}
 }
+
+// TestForwardUncachedTruncatedErrorBodyDropsOriginHeaders: when the origin's
+// error body breaks before any byte is sent, the proxy answers with its own
+// plain-text 502. The origin's headers must not leak onto it: a stale
+// Content-Encoding would make the client fail to decode the 502 body.
+func TestForwardUncachedTruncatedErrorBodyDropsOriginHeaders(t *testing.T) {
+	proxy := newTestProxy(t)
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("short"))
+	})
+
+	rec := doForwardProxyRequest(proxy, http.MethodPut, originURL+"/b/k",
+		http.Header{"Accept-Encoding": {"gzip"}})
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+	if v := rec.Header().Get("Content-Encoding"); v != "" {
+		t.Errorf("502 carries origin Content-Encoding %q", v)
+	}
+}

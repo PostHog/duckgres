@@ -159,3 +159,68 @@ func TestOriginRedirectToPrivateAddressIsRefused(t *testing.T) {
 		t.Fatal("the allowed origin was never reached, so the redirect was not exercised")
 	}
 }
+
+// A redirect to another origin must not carry the caller's S3 credentials,
+// SSE-C key, or the previous hop's (possibly presigned) URL.
+func TestOriginClientRedirectDropsCredentialsAcrossOrigins(t *testing.T) {
+	credentialHeaders := []string{
+		"Authorization",
+		"X-Amz-Security-Token",
+		"X-Amz-Server-Side-Encryption-Customer-Key",
+		"X-Amz-Server-Side-Encryption-Customer-Key-Md5",
+	}
+	var got http.Header
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+	}))
+	defer other.Close()
+	var sameOrigin http.Header
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same":
+			http.Redirect(w, r, "/landed?X-Amz-Signature=abc", http.StatusTemporaryRedirect)
+		case "/landed":
+			sameOrigin = r.Header.Clone()
+		default:
+			http.Redirect(w, r, other.URL+"/moved", http.StatusTemporaryRedirect)
+		}
+	}))
+	defer first.Close()
+
+	client := newOriginClient(&egress.Policy{AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}}, 5*time.Second)
+	send := func(path string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, first.URL+path+"?X-Amz-Signature=abc", nil)
+		for _, h := range credentialHeaders {
+			req.Header.Set(h, "secret")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	send("/cross")
+	if got == nil {
+		t.Fatal("redirect target was not reached")
+	}
+	for _, h := range append(credentialHeaders, "Referer") {
+		if v := got.Get(h); v != "" {
+			t.Errorf("cross-origin redirect forwarded %s", h)
+		}
+	}
+
+	// S3 can redirect within the same endpoint; the request must still
+	// authenticate there, but the signed URL stays out of Referer.
+	send("/same")
+	if sameOrigin == nil {
+		t.Fatal("same-origin redirect target was not reached")
+	}
+	if sameOrigin.Get("X-Amz-Security-Token") == "" {
+		t.Error("same-origin redirect dropped X-Amz-Security-Token")
+	}
+	if v := sameOrigin.Get("Referer"); v != "" {
+		t.Errorf("same-origin redirect sent Referer %q", v)
+	}
+}
