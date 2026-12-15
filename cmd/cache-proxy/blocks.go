@@ -9,12 +9,21 @@ import (
 	"strings"
 )
 
+// parseDecimal parses a non-negative decimal integer of digits only, as
+// range fields require; strconv.ParseInt alone also accepts a sign.
+func parseDecimal(s string) (int64, error) {
+	if s == "" || strings.TrimLeft(s, "0123456789") != "" {
+		return 0, strconv.ErrSyntax
+	}
+	return strconv.ParseInt(s, 10, 64)
+}
+
 // parseAbsoluteRange parses a Range header of the exact form "bytes=start-end"
 // (both bounds present, start <= end < MaxInt64). Every other shape — suffix ("bytes=-N"),
-// open-ended ("bytes=N-"), multi-range, empty — returns ok=false and the
-// caller falls back to the legacy exact-range cache path. DuckDB httpfs knows
-// file sizes up front (it HEADs first) and only issues absolute ranges, so the
-// fallback is expected to be cold-path only.
+// open-ended ("bytes=N-"), multi-range, empty — returns ok=false, and
+// HandleProxy forwards such a request uncached in both cache modes. DuckDB
+// httpfs knows file sizes up front (it HEADs first) and only issues absolute
+// ranges, so the bypass is expected to be cold-path only.
 func parseAbsoluteRange(rangeHeader string) (start, end int64, ok bool) {
 	// Range unit names are case-insensitive (RFC 9110 section 14.1).
 	const unit = "bytes="
@@ -26,12 +35,12 @@ func parseAbsoluteRange(rangeHeader string) (start, end int64, ok bool) {
 	if !found || lo == "" || hi == "" || strings.Contains(hi, ",") {
 		return 0, 0, false
 	}
-	start, err := strconv.ParseInt(lo, 10, 64)
+	start, err := parseDecimal(lo)
 	if err != nil || start < 0 {
 		return 0, 0, false
 	}
 	// The largest int64 end is refused so end+1 and span lengths never wrap.
-	end, err = strconv.ParseInt(hi, 10, 64)
+	end, err = parseDecimal(hi)
 	if err != nil || end < start || end == math.MaxInt64 {
 		return 0, 0, false
 	}
@@ -74,15 +83,15 @@ func parsePartialContentRange(header string) (start, end, completeLength int64, 
 	if !found || lo == "" || hi == "" {
 		return 0, 0, 0, false
 	}
-	start, err := strconv.ParseInt(lo, 10, 64)
+	start, err := parseDecimal(lo)
 	if err != nil || start < 0 {
 		return 0, 0, 0, false
 	}
-	end, err = strconv.ParseInt(hi, 10, 64)
+	end, err = parseDecimal(hi)
 	if err != nil || end < start {
 		return 0, 0, 0, false
 	}
-	completeLength, err = strconv.ParseInt(total, 10, 64)
+	completeLength, err = parseDecimal(total)
 	if err != nil || completeLength <= end {
 		return 0, 0, 0, false
 	}
@@ -96,7 +105,7 @@ func parseUnsatisfiedContentRange(header string) (completeLength int64, ok bool)
 	if !found || !isUnsatisfied || total == "" {
 		return 0, false
 	}
-	completeLength, err := strconv.ParseInt(total, 10, 64)
+	completeLength, err := parseDecimal(total)
 	if err != nil || completeLength < 0 {
 		return 0, false
 	}

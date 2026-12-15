@@ -1069,8 +1069,13 @@ func TestPurgeLegacyCacheRemovesRetiredGenerations(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := purgeLegacyCache(context.Background(), root); err != nil {
+	removed, err := purgeLegacyCache(context.Background(), root)
+	if err != nil {
 		t.Fatal(err)
+	}
+	// The count drives the completion log, so retired entries are counted.
+	if removed != len(retiredCacheGenerations) {
+		t.Fatalf("removed = %d, want %d (one entry per retired generation)", removed, len(retiredCacheGenerations))
 	}
 	if len(retiredCacheGenerations) == 0 || retiredCacheGenerations[0] != "g2" {
 		t.Fatalf("retired generations = %v, want g2 retired", retiredCacheGenerations)

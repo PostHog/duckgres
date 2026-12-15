@@ -124,15 +124,17 @@ func purgeLegacyCache(ctx context.Context, root string) (int, error) {
 		}
 		stagingErr = fmt.Errorf("remove legacy temp dir: %w", err)
 	}
+	removed := 0
 	for _, gen := range retiredCacheGenerations {
-		if _, err := removeTemporaryTree(ctx, filepath.Join(root, gen)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		n, err := removeTemporaryTree(ctx, filepath.Join(root, gen))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return 0, ctxErr
 			}
 			stagingErr = errors.Join(stagingErr, fmt.Errorf("remove retired cache generation %s: %w", gen, err))
 		}
+		removed += n
 	}
-	removed := 0
 	// Deleting while enumerating may skip entries, so repeat until a pass
 	// removes nothing. Files that fail to delete never count as removed, so
 	// they cannot keep the loop going.
