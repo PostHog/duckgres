@@ -405,19 +405,27 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		p.forward(w, r)
 		return
 	}
+	// Only cache URLs that look like DuckLake bucket traffic. Anything else
+	// (non-bucket HTTP) is a passthrough.
+	if !p.shouldCache(r) {
+		p.forward(w, r)
+		return
+	}
 	// The cache key is URL + Range. A request whose response cannot be
 	// checked against that key is never cached: several Range lines (the
 	// origin may honor another), a Range other than one absolute span
 	// (suffix, open-ended, multi-range), or a conditional header (the origin
 	// may answer 304, or a full 200 for a failed If-Range).
-	if !cacheableRange(r) || hasConditionalHeader(r) {
+	if !cacheableRange(r) {
+		if p.blockMode {
+			// The rollout runbook watches this series for range shapes the
+			// block cache cannot serve.
+			blockFallbackTotal.WithLabelValues("range_shape").Inc()
+		}
 		p.forward(w, r)
 		return
 	}
-
-	// Only cache URLs that look like DuckLake bucket traffic. Anything else
-	// (non-bucket HTTP) is a passthrough.
-	if !p.shouldCache(r) {
+	if hasConditionalHeader(r) {
 		p.forward(w, r)
 		return
 	}
@@ -714,7 +722,14 @@ func (p *CacheProxy) fetchOriginOnce(cacheKey string, r *http.Request) (int64, s
 	if start, end, ok := parseAbsoluteRange(r.Header.Get("Range")); ok {
 		// Like fetchOriginSpan: the 206 must cover exactly the requested
 		// span (clamped at EOF), and exactly that many bytes are stored.
-		gotStart, gotEnd, objectSize, ok := parsePartialContentRange(resp.Header.Get("Content-Range"))
+		// An unknown object length ("/*") hides whether a shorter span was
+		// clamped at EOF, so it must match the requested span exactly:
+		// standing in end+1 for the length makes the clamp a no-op.
+		contentRange := resp.Header.Get("Content-Range")
+		if spec, unknown := strings.CutSuffix(contentRange, "/*"); unknown {
+			contentRange = spec + "/" + strconv.FormatInt(end+1, 10)
+		}
+		gotStart, gotEnd, objectSize, ok := parsePartialContentRange(contentRange)
 		if !ok || gotStart != start || gotEnd != min(end, objectSize-1) {
 			return 0, "", fmt.Errorf("origin returned Content-Range %q for requested bytes %d-%d: refusing to cache", resp.Header.Get("Content-Range"), start, end)
 		}
