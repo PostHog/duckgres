@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -66,15 +67,21 @@ func (r *exactLengthReader) Read(p []byte) (int, error) {
 
 // Object sizes are keyed by tenant scope like the blocks they describe: an
 // object's length is private metadata, and a request outside the scope that
-// learned it must ask the origin, which authorizes it.
+// learned it must ask the origin, which authorizes it. The key is a digest so
+// the entry bound of objectSizes also bounds its memory, whatever the URL
+// length.
+func objectSizeKey(scope, url string) [sha256.Size]byte {
+	return sha256.Sum256([]byte(scope + "\x00" + url))
+}
+
 func (p *CacheProxy) rememberObjectSize(scope, url string, size int64) {
 	if size >= 0 {
-		p.objectSizes.Add(scope+"\x00"+url, size)
+		p.objectSizes.Add(objectSizeKey(scope, url), size)
 	}
 }
 
 func (p *CacheProxy) knownObjectSize(scope, url string) (int64, bool) {
-	return p.objectSizes.Get(scope + "\x00" + url)
+	return p.objectSizes.Get(objectSizeKey(scope, url))
 }
 
 func writeRangeNotSatisfiable(w http.ResponseWriter, objectSize int64) {

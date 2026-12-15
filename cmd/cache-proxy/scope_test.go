@@ -40,6 +40,9 @@ func TestTenantScope(t *testing.T) {
 		{name: "algorithm without credential", auth: []string{"AWS4-HMAC-SHA256 SignedHeaders=host, Signature=abc"}, token: []string{"TOKEN-A"}},
 		{name: "credential without scope path", auth: []string{"AWS4-HMAC-SHA256 Credential=ASIAEXAMPLE123"}, token: []string{"TOKEN-A"}},
 		{name: "empty access key id", auth: []string{"AWS4-HMAC-SHA256 Credential=/20260101/us-east-1/s3/aws4_request"}, token: []string{"TOKEN-A"}},
+		{name: "missing signed headers", auth: []string{"AWS4-HMAC-SHA256 Credential=ASIAEXAMPLE123/20260101/us-east-1/s3/aws4_request, Signature=abc"}, token: []string{"TOKEN-A"}},
+		{name: "missing signature", auth: []string{"AWS4-HMAC-SHA256 Credential=ASIAEXAMPLE123/20260101/us-east-1/s3/aws4_request, SignedHeaders=host"}, token: []string{"TOKEN-A"}},
+		{name: "empty signature", auth: []string{"AWS4-HMAC-SHA256 Credential=ASIAEXAMPLE123/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature="}, token: []string{"TOKEN-A"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -579,5 +582,28 @@ func TestHandleProxyUnboundCredentialsGETWithBodyNotRetried(t *testing.T) {
 	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("origin calls = %d, want 1 (a GET with a body must not be retried)", got)
+	}
+}
+
+// TestHandleProxyUnboundCredentialsLargeTerminalError: a terminal origin error
+// on a bypassed GET reaches the client intact even when its body exceeds the
+// error-body buffer, which only bounds what the proxy holds in memory.
+func TestHandleProxyUnboundCredentialsLargeTerminalError(t *testing.T) {
+	proxy := newTestProxy(t)
+	body := strings.Repeat("x", originErrorBodyCap+4096)
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(body))
+	})
+	h := http.Header{
+		"Range":         []string{"bytes=0-12"},
+		"Authorization": []string{"AWS4-HMAC-SHA256 Credential=AKIASTATIC/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc"},
+	}
+	rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/org-a/data.parquet", h)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if rec.Body.Len() != len(body) {
+		t.Fatalf("body length = %d, want %d", rec.Body.Len(), len(body))
 	}
 }

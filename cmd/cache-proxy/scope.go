@@ -57,18 +57,26 @@ func TenantScope(r *http.Request) (scope string, cacheable bool) {
 }
 
 // sigV4AccessKeyID returns the access key ID from a SigV4 Authorization header
-// ("AWS4-HMAC-SHA256 Credential=<ACCESS_KEY_ID>/<date>/<region>/s3/aws4_request, ...")
-// or "" when the header is not SigV4 or carries no access key ID.
+// ("AWS4-HMAC-SHA256 Credential=<ACCESS_KEY_ID>/<date>/<region>/s3/aws4_request,
+// SignedHeaders=..., Signature=...") or "" when the header is not SigV4 or
+// lacks any of the three mandatory non-empty fields.
 func sigV4AccessKeyID(auth string) string {
-	if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 ") {
+	params, ok := strings.CutPrefix(auth, "AWS4-HMAC-SHA256 ")
+	if !ok {
 		return ""
 	}
-	const marker = "Credential="
-	i := strings.Index(auth, marker)
-	if i < 0 {
+	fields := map[string]string{}
+	for _, part := range strings.Split(params, ",") {
+		k, v, found := strings.Cut(strings.TrimSpace(part), "=")
+		if !found {
+			return ""
+		}
+		fields[k] = v
+	}
+	if fields["SignedHeaders"] == "" || fields["Signature"] == "" {
 		return ""
 	}
-	id, _, found := strings.Cut(auth[i+len(marker):], "/")
+	id, _, found := strings.Cut(fields["Credential"], "/")
 	if !found {
 		return ""
 	}

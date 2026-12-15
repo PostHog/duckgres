@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -90,9 +91,9 @@ type CacheProxy struct {
 	// Content-Range responses. Disk blocks remain the durable cache; this map
 	// lets subsequent requests in the same process emit precise range headers
 	// and reject starts beyond EOF without another origin request.
-	// Keyed by scope + NUL + full object URL and bounded, because every
+	// Keyed by objectSizeKey(scope, URL) and bounded, because every
 	// credential rotation adds an entry per object it reads.
-	objectSizes *lru.Cache[string, int64]
+	objectSizes *lru.Cache[[sha256.Size]byte, int64]
 }
 
 // fetchResult describes a body that fetchDedup has materialized onto local
@@ -175,13 +176,13 @@ func NewCacheProxy(store *DiskCache, peers *PeerManager, cacheHostSuffixes []str
 		cacheHostSuffixes:         cacheHostSuffixes,
 	}
 	// lru.New fails only for a non-positive size.
-	p.objectSizes, _ = lru.New[string, int64](objectSizeCacheEntries)
+	p.objectSizes, _ = lru.New[[sha256.Size]byte, int64](objectSizeCacheEntries)
 	p.setOriginAddressPolicy(&egress.Policy{AllowedPrefixes: defaultOriginAllowedPrefixes})
 	return p
 }
 
 // objectSizeCacheEntries bounds the block-mode object-size cache. An entry is
-// one key of about 100 bytes plus an int64, so the cache stays near 10 MiB.
+// a 32-byte digest plus an int64 and LRU bookkeeping, a few MiB in total.
 const objectSizeCacheEntries = 65536
 
 // defaultOriginAllowedPrefixes seeds each new proxy's policy: nil in the
@@ -1050,12 +1051,15 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 	}
 
 	span.SetStatus(codes.Error, fmt.Sprintf("origin %d", resp.StatusCode))
-	body, _ := io.ReadAll(resp.Body)
+	// Buffer at most originErrorBodyCap for the log preview and stream the
+	// rest, so a huge error body cannot exhaust the shared proxy's memory.
+	head, _ := io.ReadAll(io.LimitReader(resp.Body, originErrorBodyCap))
 	slog.Warn("Forward-proxy origin returned non-2xx.",
 		"method", r.Method, "url", r.URL.String(),
-		"status", resp.StatusCode, "body_preview", previewBody(body))
+		"status", resp.StatusCode, "body_preview", previewBody(head))
 	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(body)
+	_, _ = w.Write(head)
+	_, _ = io.Copy(w, resp.Body)
 }
 
 // HandlePeerHas answers "do you have this cache key?" from peers:
