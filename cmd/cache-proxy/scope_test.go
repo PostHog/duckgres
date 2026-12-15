@@ -861,3 +861,69 @@ func TestPurgeLegacyCacheContinuesPastStagingFailure(t *testing.T) {
 		t.Fatalf("legacy entry still exists (err=%v)", statErr)
 	}
 }
+
+// TestHandleProxySSECRequestsBypassCache: an SSE-C read carries a decryption
+// key the cache key cannot include, so it is never cached. Otherwise a caller
+// holding only a presigned URL would get the decrypted bytes.
+func TestHandleProxySSECRequestsBypassCache(t *testing.T) {
+	const keyHeader = "X-Amz-Server-Side-Encryption-Customer-Key"
+	for _, blockMode := range []bool{false, true} {
+		var calls atomic.Int32
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.Header.Get(keyHeader) != "customer-key" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			serveSyntheticRanged(w, r, []byte("plaintext-bytes"))
+		})
+		proxy := newTestProxy(t)
+		proxy.blockMode = blockMode
+		proxy.blockSize = 8
+		proxy.maxSpanBlocks = 8
+		target := originURL + "/bucket/public/data.parquet?X-Amz-Signature=presigned"
+		withKey := http.Header{"Range": []string{"bytes=0-9"}, keyHeader: []string{"customer-key"}}
+		if rec := doForwardProxyRequest(proxy, http.MethodGet, target, withKey); rec.Code != http.StatusPartialContent {
+			t.Fatalf("block=%v: SSE-C read: status = %d, want 206", blockMode, rec.Code)
+		}
+		rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-9"}})
+		if rec.Code != http.StatusBadRequest || strings.Contains(rec.Body.String(), "plaintext") {
+			t.Fatalf("block=%v: read without the key: status = %d body = %q, want the origin's 400", blockMode, rec.Code, rec.Body.String())
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("block=%v: origin calls = %d, want 2", blockMode, got)
+		}
+	}
+}
+
+// TestHandleProxyAbortsTruncatedErrorResponse: a terminal error whose body
+// breaks mid-stream must not reach the client as a complete response.
+func TestHandleProxyAbortsTruncatedErrorResponse(t *testing.T) {
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n<Error>\r\n")
+		_ = buf.Flush()
+		_ = conn.Close()
+	})
+	proxySrv := httptest.NewServer(http.HandlerFunc(newTestProxy(t).HandleProxy))
+	t.Cleanup(proxySrv.Close)
+	proxyURL, _ := neturl.Parse(proxySrv.URL)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	req, _ := http.NewRequest(http.MethodGet, originURL+"/bucket/org-a/data.parquet", nil)
+	req.Header.Set("Range", "bytes=0-9")
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKIASTATIC/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc")
+	resp, err := client.Do(req)
+	if err != nil {
+		return // broke before headers, which also signals the failure
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusForbidden {
+		if body, err := io.ReadAll(resp.Body); err == nil {
+			t.Fatalf("client read a complete 403 %q from a truncated origin response", body)
+		}
+	}
+}

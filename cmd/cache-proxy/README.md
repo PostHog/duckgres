@@ -202,7 +202,8 @@ where tenants share a bucket with per-org path prefixes:
   namespace. Entries there come from anonymous reads or from presigned URLs,
   whose signature is part of the URL and therefore of the key.
   Any other signed request (long-term keys without a session token, SigV2, a
-  malformed or repeated header) is forwarded verbatim and never cached, so the
+  malformed or repeated header), and any request carrying an SSE-C
+  customer key, is forwarded verbatim and never cached, so the
   origin authorizes it every time, with the same retries as a cacheable miss;
   a warehouse configured with long-term keys therefore gets no node caching
   (`cache_proxy_credential_bypass_total` counts these requests). Block mode

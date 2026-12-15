@@ -24,7 +24,7 @@ var (
 	}, []string{"method"})
 	credentialBypassTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "cache_proxy_credential_bypass_total",
-		Help: "Cacheable GETs forwarded uncached because their credentials carry no session token the cache scope can bind to",
+		Help: "Cacheable GETs forwarded uncached because their credentials carry no session token the cache scope can bind to, or they carry an SSE-C key",
 	})
 	inflightRequests = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "cache_proxy_inflight_requests",

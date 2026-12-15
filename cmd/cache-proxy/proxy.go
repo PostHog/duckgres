@@ -35,20 +35,28 @@ func logURL(u *url.URL) string {
 }
 
 // telemetryError renders err for logs and traces without URL query strings.
-// A transport error embeds the URL of the hop that failed, which after a
-// redirect is not the inbound one, so both are reduced to logURL form.
+// A transport error carries the URL of the hop that failed, which after a
+// redirect is not the inbound one, and a redirect it could not follow puts
+// the raw Location in its cause. The message is rebuilt from the error's
+// fields with the hop in logURL form, and any query left in the text, such
+// as that Location's, is cut.
 func telemetryError(err error, u *url.URL) string {
 	msg := err.Error()
 	var ue *url.Error
-	if errors.As(err, &ue) && ue.URL != "" {
+	if errors.As(err, &ue) {
 		hop := "<url>"
 		if parsed, perr := url.Parse(ue.URL); perr == nil {
 			hop = logURL(parsed)
 		}
-		msg = strings.ReplaceAll(msg, ue.URL, hop)
+		msg = fmt.Sprintf("%s %q: %v", ue.Op, hop, ue.Err)
 	}
-	return strings.ReplaceAll(msg, u.String(), logURL(u))
+	msg = strings.ReplaceAll(msg, u.String(), logURL(u))
+	return queryInText.ReplaceAllString(msg, "?<redacted>")
 }
+
+// queryInText matches a URL query string inside free text, up to the next
+// whitespace.
+var queryInText = regexp.MustCompile(`\?\S*=\S*`)
 
 // requestSpanAttrs returns the attributes common to every proxied request,
 // chosen to be the cross-reference anchors for correlating a cache-proxy trace
@@ -1014,11 +1022,15 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 	var resp *http.Response
 	// Only a bodiless GET can be replayed: an attempt consumes the inbound body.
 	if retryGET && r.Method == http.MethodGet && (r.Body == nil || r.Body == http.NoBody) {
+		attemptReq := req
 		err = p.retryOriginFetch(r, span, func() error {
-			attemptReq, err := newRequest()
-			if err != nil {
-				return err
+			if attemptReq == nil {
+				var err error
+				if attemptReq, err = newRequest(); err != nil {
+					return err
+				}
 			}
+			defer func() { attemptReq = nil }() // later attempts need a fresh request
 			res, err := p.client.Do(attemptReq)
 			if err != nil {
 				return err
@@ -1095,13 +1107,25 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 	span.SetStatus(codes.Error, fmt.Sprintf("origin %d", resp.StatusCode))
 	// Buffer at most originErrorBodyCap for the log preview and stream the
 	// rest, so a huge error body cannot exhaust the shared proxy's memory.
-	head, _ := io.ReadAll(io.LimitReader(resp.Body, originErrorBodyCap))
+	head, err := io.ReadAll(io.LimitReader(resp.Body, originErrorBodyCap))
+	if err != nil {
+		// Nothing is committed yet, so report the broken origin response
+		// instead of forwarding a partial error envelope as complete.
+		slog.Warn("Forward-proxy origin error body read failed.",
+			"method", r.Method, "url", logURL(r.URL), "status", resp.StatusCode, "error", telemetryError(err, r.URL))
+		http.Error(w, "origin error response truncated", http.StatusBadGateway)
+		return
+	}
 	slog.Warn("Forward-proxy origin returned non-2xx.",
 		"method", r.Method, "url", logURL(r.URL),
 		"status", resp.StatusCode, "s3_code", s3ErrorCode(head))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(head)
-	_, _ = io.Copy(w, resp.Body)
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		slog.Warn("Forward-proxy error body copy failed; aborting response.",
+			"method", r.Method, "url", logURL(r.URL), "status", resp.StatusCode, "error", telemetryError(err, r.URL))
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // HandlePeerHas answers "do you have this cache key?" from peers:

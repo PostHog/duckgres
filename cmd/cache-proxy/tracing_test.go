@@ -419,9 +419,19 @@ func TestTelemetryOmitsPresignedQuery(t *testing.T) {
 		"cached":   {"Range": []string{"bytes=0-99"}},
 		"bypassed": {"Range": []string{"bytes=0-99"}, "Authorization": []string{"AWS4-HMAC-SHA256 Credential=AKIAX/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc"}},
 	}
+	// A Location the client cannot parse lands in the nested error verbatim.
+	_, badRedirectURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "http://[::1/x?X-Amz-Signature="+sig)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	})
+	// A query byte that %q escapes must not defeat the redaction.
+	_, quoteRedirectURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", deadURL+"/bucket/q.parquet?a=\"b&X-Amz-Signature="+sig)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	})
 	for name, h := range headers {
 		for _, blockMode := range []bool{false, true} {
-			for _, origin := range []string{liveURL, deadURL, redirectURL} {
+			for _, origin := range []string{liveURL, deadURL, redirectURL, badRedirectURL, quoteRedirectURL} {
 				sr := withSpanRecorder(t)
 				logs, restore := captureSlog(t)
 				proxy := newTestProxy(t)

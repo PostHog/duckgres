@@ -26,6 +26,7 @@ import (
 //   - SigV4 with a single non-empty X-Amz-Security-Token: a digest of the
 //     access key ID and the session token, cacheable. A request missing the
 //     token misses and goes to the origin, where S3 authorization applies.
+//   - Any SSE-C header: not cacheable, whatever the Authorization.
 //   - Any other Authorization (long-term keys without a session token, SigV2,
 //     malformed or repeated headers): not cacheable. The request is forwarded
 //     verbatim, so it is authorized by the origin every time and never
@@ -34,6 +35,14 @@ import (
 // The scope is a digest, so neither the session token nor the access key ID
 // appears in cache keys or anywhere else the scope flows.
 func TenantScope(r *http.Request) (scope string, cacheable bool) {
+	// An SSE-C read carries a customer decryption key, a secret the scope
+	// cannot include. Caching it would serve plaintext to anyone holding the
+	// URL, such as a presigned one, without the key.
+	for name := range r.Header {
+		if strings.HasPrefix(http.CanonicalHeaderKey(name), "X-Amz-Server-Side-Encryption-Customer-") {
+			return "", false
+		}
+	}
 	auths := r.Header.Values("Authorization")
 	if len(auths) == 0 {
 		return "", true
