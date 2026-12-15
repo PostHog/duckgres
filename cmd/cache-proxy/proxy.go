@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -476,7 +477,7 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &oe) {
 			span.SetAttributes(attribute.Int("http.response.status_code", oe.status))
 			slog.Warn("Origin returned non-2xx; forwarding verbatim.",
-				"url", r.URL.String(), "range", rangeHeader, "status", oe.status, "body_preview", previewBody(oe.body))
+				"url", r.URL.String(), "range", rangeHeader, "status", oe.status, "s3_code", s3ErrorCode(oe.body))
 			oe.writeTo(w)
 			return
 		}
@@ -835,9 +836,29 @@ type originStatusError struct {
 	body    []byte
 }
 
+// Error names only the status and S3's error code. The body goes to the
+// client verbatim, but it must not reach logs or traces: S3 signature errors
+// echo the canonical request, including the session token that binds a cache
+// scope.
 func (e *originStatusError) Error() string {
-	return fmt.Sprintf("origin %d: %s", e.status, strings.TrimSpace(string(e.body)))
+	if code := s3ErrorCode(e.body); code != "" {
+		return fmt.Sprintf("origin %d: %s", e.status, code)
+	}
+	return fmt.Sprintf("origin %d", e.status)
 }
+
+// s3ErrorCode returns the <Code> of an S3 XML error envelope, or "" when the
+// body has none. The code is a short fixed identifier such as AccessDenied,
+// safe to log, unlike the rest of the envelope.
+func s3ErrorCode(body []byte) string {
+	m := s3ErrorCodePattern.FindSubmatch(body)
+	if m == nil {
+		return ""
+	}
+	return string(m[1])
+}
+
+var s3ErrorCodePattern = regexp.MustCompile(`<Code>([A-Za-z0-9.]{1,64})</Code>`)
 
 // writeTo replays the captured origin response onto w. Any header the origin
 // set that isn't a hop-by-hop is forwarded — except Content-Length, which is
@@ -857,17 +878,6 @@ func (e *originStatusError) writeTo(w http.ResponseWriter) {
 	w.Header().Set("Content-Length", strconv.Itoa(len(e.body)))
 	w.WriteHeader(e.status)
 	_, _ = w.Write(e.body)
-}
-
-// previewBody returns up to 256 bytes of the body for log lines so we don't
-// spam multi-KiB XML envelopes into structured logs while still keeping the
-// useful prefix (S3 puts the <Code>...</Code> first).
-func previewBody(body []byte) string {
-	const max = 256
-	if len(body) <= max {
-		return string(body)
-	}
-	return string(body[:max]) + "...(truncated)"
 }
 
 // serveStream copies a cached body from r back to the client, reconstructing
@@ -1011,7 +1021,7 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 		if errors.As(err, &oe) {
 			slog.Warn("Forward-proxy origin returned non-2xx.",
 				"method", r.Method, "url", r.URL.String(),
-				"status", oe.status, "body_preview", previewBody(oe.body))
+				"status", oe.status, "s3_code", s3ErrorCode(oe.body))
 			oe.writeTo(w)
 			return
 		}
@@ -1064,7 +1074,7 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 	head, _ := io.ReadAll(io.LimitReader(resp.Body, originErrorBodyCap))
 	slog.Warn("Forward-proxy origin returned non-2xx.",
 		"method", r.Method, "url", r.URL.String(),
-		"status", resp.StatusCode, "body_preview", previewBody(head))
+		"status", resp.StatusCode, "s3_code", s3ErrorCode(head))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(head)
 	_, _ = io.Copy(w, resp.Body)

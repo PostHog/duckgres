@@ -104,7 +104,8 @@ var removeLegacyFile = os.Remove
 // directly under root and root's temporary directory. Anything else under
 // root, including generation directories, is left alone. It returns the
 // number of entries removed. A file that cannot be deleted does not stop the
-// purge; its failure is reported after the scan. The purge normally runs
+// purge; the failures are reported after the scan as a count and the first
+// error, so a read-only volume cannot make the report grow with the cache. The purge normally runs
 // after the current generation is serving, so it never delays startup; the
 // legacy files are unreachable either way.
 func purgeLegacyCache(ctx context.Context, root string) (int, error) {
@@ -116,27 +117,30 @@ func purgeLegacyCache(ctx context.Context, root string) (int, error) {
 	// removes nothing. Files that fail to delete never count as removed, so
 	// they cannot keep the loop going.
 	for {
-		n, passFailures, err := purgeLegacyCachePass(ctx, root)
+		n, failed, firstFailure, err := purgeLegacyCachePass(ctx, root)
 		removed += n
 		if err != nil {
 			return removed, err
 		}
 		if n == 0 {
-			// Report each undeletable file once: the last pass saw all of them.
-			return removed, errors.Join(passFailures...)
+			// The last pass saw every undeletable file exactly once.
+			if failed > 0 {
+				return removed, fmt.Errorf("%d legacy cache entries could not be removed; first: %w", failed, firstFailure)
+			}
+			return removed, nil
 		}
 	}
 }
 
-func purgeLegacyCachePass(ctx context.Context, root string) (removed int, failures []error, err error) {
+func purgeLegacyCachePass(ctx context.Context, root string) (removed, failed int, firstFailure, err error) {
 	dir, err := os.Open(root)
 	if err != nil {
-		return 0, nil, fmt.Errorf("open cache root %s: %w", root, err)
+		return 0, 0, nil, fmt.Errorf("open cache root %s: %w", root, err)
 	}
 	defer func() { _ = dir.Close() }()
 	for {
 		if err := ctx.Err(); err != nil {
-			return removed, failures, err
+			return removed, failed, firstFailure, err
 		}
 		entries, readErr := dir.ReadDir(1024)
 		for _, entry := range entries {
@@ -144,16 +148,19 @@ func purgeLegacyCachePass(ctx context.Context, root string) (removed int, failur
 				continue
 			}
 			if err := removeLegacyFile(filepath.Join(root, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
-				failures = append(failures, fmt.Errorf("remove legacy cache entry %s: %w", keyRef(entry.Name()), redactKeyError(err, entry.Name())))
+				if failed == 0 {
+					firstFailure = fmt.Errorf("remove legacy cache entry %s: %w", keyRef(entry.Name()), redactKeyError(err, entry.Name()))
+				}
+				failed++
 				continue
 			}
 			removed++
 		}
 		if errors.Is(readErr, io.EOF) {
-			return removed, failures, nil
+			return removed, failed, firstFailure, nil
 		}
 		if readErr != nil {
-			return removed, failures, fmt.Errorf("read cache root %s: %w", root, readErr)
+			return removed, failed, firstFailure, fmt.Errorf("read cache root %s: %w", root, readErr)
 		}
 	}
 }

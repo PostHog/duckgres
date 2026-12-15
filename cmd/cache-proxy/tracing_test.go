@@ -338,3 +338,61 @@ func TestTracesOmitCacheKeys(t *testing.T) {
 		}
 	}
 }
+
+// TestOriginErrorTelemetryOmitsCredentials: an S3 signature error echoes the
+// canonical request, which carries the session token that binds a cache
+// scope. The body still reaches the client, but logs and spans never carry
+// it.
+func TestOriginErrorTelemetryOmitsCredentials(t *testing.T) {
+	const token = "SESSION-TOKEN-ECHOED-BY-S3"
+	errorBody := "<Error><Code>SignatureDoesNotMatch</Code><CanonicalRequest>GET /bucket/f\nx-amz-security-token:" + token + "</CanonicalRequest></Error>"
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(errorBody))
+	})
+	cases := map[string]http.Header{
+		"cached": {
+			"Range":                []string{"bytes=0-9"},
+			"Authorization":        []string{"AWS4-HMAC-SHA256 Credential=ASIAX/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-security-token, Signature=abc"},
+			"X-Amz-Security-Token": []string{token},
+		},
+		"bypassed": {
+			"Range":         []string{"bytes=0-9"},
+			"Authorization": []string{"AWS4-HMAC-SHA256 Credential=AKIAX/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc"},
+		},
+	}
+	for name, h := range cases {
+		for _, blockMode := range []bool{false, true} {
+			sr := withSpanRecorder(t)
+			logs, restore := captureSlog(t)
+			proxy := newTestProxy(t)
+			proxy.blockMode = blockMode
+			proxy.blockSize = 1024
+			proxy.maxSpanBlocks = 8
+			rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/f.parquet", h)
+			restore()
+			if rec.Code != http.StatusForbidden || rec.Body.String() != errorBody {
+				t.Fatalf("%s/block=%v: status = %d body = %q, want the origin's 403 verbatim", name, blockMode, rec.Code, rec.Body.String())
+			}
+			if out := logs.String(); strings.Contains(out, token) {
+				t.Errorf("%s/block=%v: logs contain the session token:\n%s", name, blockMode, out)
+			}
+			for _, span := range sr.Ended() {
+				texts := []string{span.Status().Description}
+				for _, attr := range span.Attributes() {
+					texts = append(texts, attr.Value.String())
+				}
+				for _, event := range span.Events() {
+					for _, attr := range event.Attributes {
+						texts = append(texts, attr.Value.String())
+					}
+				}
+				for _, text := range texts {
+					if strings.Contains(text, token) {
+						t.Errorf("%s/block=%v: span %s exports the session token in %q", name, blockMode, span.Name(), text)
+					}
+				}
+			}
+		}
+	}
+}

@@ -1066,11 +1066,10 @@ func TestForwardUncachedLogsSuccess(t *testing.T) {
 // TestForwardUncachedLogsNon2xxWithBodyPreview is the symptomatic case
 // the PR addresses: when an upstream rejects a PUT/POST (e.g. an S3
 // endpoint returning 501 Not Implemented for a parquet write), the proxy
-// must surface the status AND the response body preview so the
-// client-side "HTTP code 501" error has a matching server-side
-// breadcrumb. The previewBody helper truncates at 256 bytes to keep log
-// volume bounded.
-func TestForwardUncachedLogsNon2xxWithBodyPreview(t *testing.T) {
+// must surface the status AND S3's error code so the client-side "HTTP code
+// 501" error has a matching server-side breadcrumb. The rest of the body is
+// not logged: S3 signature errors echo credentials.
+func TestForwardUncachedLogsNon2xxWithS3Code(t *testing.T) {
 	buf, restore := captureSlog(t)
 	defer restore()
 
@@ -1097,8 +1096,11 @@ func TestForwardUncachedLogsNon2xxWithBodyPreview(t *testing.T) {
 	if !strings.Contains(out, `status=501`) {
 		t.Errorf("expected status=501, got:\n%s", out)
 	}
-	if !strings.Contains(out, `<Code>NotImplemented</Code>`) {
-		t.Errorf("expected origin XML <Code> prefix in body_preview, got:\n%s", out)
+	if !strings.Contains(out, `s3_code=NotImplemented`) {
+		t.Errorf("expected s3_code=NotImplemented, got:\n%s", out)
+	}
+	if strings.Contains(out, "implies functionality") {
+		t.Errorf("the error message must not be logged, got:\n%s", out)
 	}
 }
 
@@ -1253,9 +1255,9 @@ func TestHandleConnectLogsDialFailure(t *testing.T) {
 	}
 }
 
-// TestForwardUncachedTruncatesLargeBodyInLog verifies previewBody is
-// applied — a multi-KiB error envelope must not flood log storage.
-func TestForwardUncachedTruncatesLargeBodyInLog(t *testing.T) {
+// TestForwardUncachedOmitsErrorBodyFromLog: an error body without an S3 code
+// leaves no trace of its content in the log.
+func TestForwardUncachedOmitsErrorBodyFromLog(t *testing.T) {
 	buf, restore := captureSlog(t)
 	defer restore()
 
@@ -1269,8 +1271,8 @@ func TestForwardUncachedTruncatesLargeBodyInLog(t *testing.T) {
 	_ = doForwardProxyRequest(proxy, http.MethodPut, originURL+"/b/k", nil)
 
 	out := buf.String()
-	if !strings.Contains(out, `...(truncated)`) {
-		t.Errorf("expected previewBody truncation marker in log, got:\n%s", out)
+	if !strings.Contains(out, "status=400") || strings.Contains(out, "XXXX") {
+		t.Errorf("expected status=400 and no body content in log, got:\n%s", out)
 	}
 }
 
@@ -1469,8 +1471,8 @@ func TestForwardUncachedPreservesResponseBodyBytewise(t *testing.T) {
 }
 
 // TestForwardUncachedPreservesNon2xxResponseBodyBytewise covers the
-// log-preview path on non-2xx — the proxy reads the full body for the
-// body_preview log attr, but must still forward it verbatim to the client.
+// non-2xx path — the proxy reads the body to log S3's error code, but must
+// still forward it verbatim to the client.
 // Specifically the AWS S3 XML error envelope has to reach DuckDB so its
 // own error parsing can extract the <Code>...</Code>.
 func TestForwardUncachedPreservesNon2xxResponseBodyBytewise(t *testing.T) {

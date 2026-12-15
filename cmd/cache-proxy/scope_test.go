@@ -806,7 +806,7 @@ func TestPurgeLegacyCacheContinuesPastFailures(t *testing.T) {
 	if removed != 5 {
 		t.Fatalf("removed = %d, want 5", removed)
 	}
-	if err == nil || !errors.Is(err, syscall.EBUSY) || strings.Contains(err.Error(), stuck) {
+	if err == nil || !errors.Is(err, syscall.EBUSY) || strings.Contains(err.Error(), stuck) || !strings.Contains(err.Error(), "1 legacy cache entries") {
 		t.Fatalf("err = %v, want the EBUSY failure without the key", err)
 	}
 }
