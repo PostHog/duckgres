@@ -537,3 +537,47 @@ func TestCacheGenerationRetiresLegacyEntries(t *testing.T) {
 		}
 	}
 }
+
+// TestObjectSizeCacheIsBounded: credential rotation adds one size entry per
+// session per object, so the scoped size cache must stay within a fixed
+// capacity and drop the least recently used entries.
+func TestObjectSizeCacheIsBounded(t *testing.T) {
+	p := newTestProxy(t)
+	const url = "http://s3/bucket/f.parquet"
+	for i := 0; i <= objectSizeCacheEntries; i++ {
+		p.rememberObjectSize(fmt.Sprintf("session-%d", i), url, int64(i))
+	}
+	if got := p.objectSizes.Len(); got != objectSizeCacheEntries {
+		t.Fatalf("size cache holds %d entries, want %d", got, objectSizeCacheEntries)
+	}
+	if _, ok := p.knownObjectSize("session-0", url); ok {
+		t.Fatal("oldest session's size must be evicted")
+	}
+	if size, ok := p.knownObjectSize(fmt.Sprintf("session-%d", objectSizeCacheEntries), url); !ok || size != objectSizeCacheEntries {
+		t.Fatalf("newest size = %d, %v; want %d, true", size, ok, objectSizeCacheEntries)
+	}
+}
+
+// TestHandleProxyUnboundCredentialsGETWithBodyNotRetried: a body cannot be
+// replayed once the first attempt consumed it, so a bypassed GET that carries
+// one is forwarded once and the origin's answer is returned as is.
+func TestHandleProxyUnboundCredentialsGETWithBodyNotRetried(t *testing.T) {
+	proxy := newTestProxy(t)
+	var calls atomic.Int32
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	req := httptest.NewRequest(http.MethodGet, originURL+"/bucket/org-a/data.parquet", strings.NewReader("payload"))
+	req.Host = req.URL.Host
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKIASTATIC/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc")
+	rec := httptest.NewRecorder()
+	proxy.HandleProxy(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want origin's 503", rec.Code)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("origin calls = %d, want 1 (a GET with a body must not be retried)", got)
+	}
+}

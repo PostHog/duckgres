@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/posthog/duckgres/internal/egress"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -89,7 +90,9 @@ type CacheProxy struct {
 	// Content-Range responses. Disk blocks remain the durable cache; this map
 	// lets subsequent requests in the same process emit precise range headers
 	// and reject starts beyond EOF without another origin request.
-	objectSizes sync.Map // map[string]int64, keyed by scope + NUL + full object URL
+	// Keyed by scope + NUL + full object URL and bounded, because every
+	// credential rotation adds an entry per object it reads.
+	objectSizes *lru.Cache[string, int64]
 }
 
 // fetchResult describes a body that fetchDedup has materialized onto local
@@ -171,9 +174,15 @@ func NewCacheProxy(store *DiskCache, peers *PeerManager, cacheHostSuffixes []str
 		originRetryMaxBackoff:     defaultOriginRetryMaxBackoff,
 		cacheHostSuffixes:         cacheHostSuffixes,
 	}
+	// lru.New fails only for a non-positive size.
+	p.objectSizes, _ = lru.New[string, int64](objectSizeCacheEntries)
 	p.setOriginAddressPolicy(&egress.Policy{AllowedPrefixes: defaultOriginAllowedPrefixes})
 	return p
 }
+
+// objectSizeCacheEntries bounds the block-mode object-size cache. An entry is
+// one key of about 100 bytes plus an int64, so the cache stays near 10 MiB.
+const objectSizeCacheEntries = 65536
 
 // defaultOriginAllowedPrefixes seeds each new proxy's policy: nil in the
 // binary (main applies ORIGIN_ALLOWED_PRIVATE_CIDRS); tests allow loopback in
@@ -924,8 +933,9 @@ func (p *CacheProxy) forward(w http.ResponseWriter, r *http.Request) {
 // Trailer from the inbound request so the proxy is wire-shape-transparent.
 //
 // retryGET applies the origin retry policy of cacheable GETs
-// (retryOriginFetch) to a bodiless GET that bypasses the cache, so a
-// transient S3 503 or transport blip does not fail the read.
+// (retryOriginFetch) to a GET that bypasses the cache, so a transient S3 503
+// or transport blip does not fail the read. A GET with a body is still
+// forwarded once, because its body cannot be replayed.
 func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, retryGET bool) {
 	forwardRequestsTotal.WithLabelValues(r.Method).Inc()
 	forwardStart := time.Now()
@@ -968,7 +978,8 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 	}
 
 	var resp *http.Response
-	if retryGET && r.Method == http.MethodGet {
+	// Only a bodiless GET can be replayed: an attempt consumes the inbound body.
+	if retryGET && r.Method == http.MethodGet && (r.Body == nil || r.Body == http.NoBody) {
 		err = p.retryOriginFetch(r, span, func() error {
 			attemptReq, err := newRequest()
 			if err != nil {

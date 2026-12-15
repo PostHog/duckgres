@@ -69,17 +69,12 @@ func (r *exactLengthReader) Read(p []byte) (int, error) {
 // learned it must ask the origin, which authorizes it.
 func (p *CacheProxy) rememberObjectSize(scope, url string, size int64) {
 	if size >= 0 {
-		p.objectSizes.Store(scope+"\x00"+url, size)
+		p.objectSizes.Add(scope+"\x00"+url, size)
 	}
 }
 
 func (p *CacheProxy) knownObjectSize(scope, url string) (int64, bool) {
-	v, ok := p.objectSizes.Load(scope + "\x00" + url)
-	if !ok {
-		return 0, false
-	}
-	size, ok := v.(int64)
-	return size, ok
+	return p.objectSizes.Get(scope + "\x00" + url)
 }
 
 func writeRangeNotSatisfiable(w http.ResponseWriter, objectSize int64) {
