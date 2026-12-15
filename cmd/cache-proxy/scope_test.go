@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	neturl "net/url"
@@ -966,4 +967,76 @@ func TestHandleProxyUnboundCredentialsFinalRetryStreamsOriginError(t *testing.T)
 			t.Fatalf("status = %d body length = %d, want 503 with %d bytes", rec.Code, rec.Body.Len(), len(body))
 		}
 	})
+}
+
+// TestHandleProxyForwardsUncachedWhileLegacyPurgeRuns: until the previous
+// generation's files are deleted, the new generation's free-space budget can
+// overstate the disk, so a cache fill could fail an otherwise good S3 read.
+// Cacheable reads are forwarded uncached until the purge finishes, in both
+// cache modes.
+func TestHandleProxyForwardsUncachedWhileLegacyPurgeRuns(t *testing.T) {
+	for _, blockMode := range []bool{false, true} {
+		body := []byte("0123456789abcdefghij")
+		var calls atomic.Int32
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			serveSyntheticRanged(w, r, body)
+		})
+		proxy := newTestProxy(t)
+		proxy.blockMode = blockMode
+		proxy.legacyPurgeRunning.Store(true)
+		h := http.Header{"Range": []string{"bytes=10-19"}}
+		get := func() {
+			t.Helper()
+			rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/public/data.parquet", h)
+			if rec.Code != http.StatusPartialContent || rec.Body.String() != "abcdefghij" {
+				t.Fatalf("block mode %v: got %d %q, want 206 abcdefghij", blockMode, rec.Code, rec.Body.String())
+			}
+		}
+		get()
+		get()
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("block mode %v: origin calls during purge = %d, want 2 (uncached)", blockMode, got)
+		}
+		proxy.legacyPurgeRunning.Store(false)
+		get()
+		get()
+		if got := calls.Load(); got != 3 {
+			t.Fatalf("block mode %v: origin calls after purge = %d, want 3 (cached again)", blockMode, got)
+		}
+	}
+}
+
+// TestHandleProxyUnboundCredentialsRetryReusesConnection: a retried S3 error
+// body is drained, so the retry reuses the connection instead of opening a
+// new one while the origin is throttling.
+func TestHandleProxyUnboundCredentialsRetryReusesConnection(t *testing.T) {
+	var calls, conns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("<Error><Code>SlowDown</Code></Error>"))
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	proxy := newTestProxy(t)
+	h := http.Header{
+		"Authorization": []string{"AWS4-HMAC-SHA256 Credential=AKIASTATIC/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc"},
+	}
+	rec := doForwardProxyRequest(proxy, http.MethodGet, srv.URL+"/bucket/org-a/data.parquet", h)
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+		t.Fatalf("status = %d body = %q, want 200 ok after a retry", rec.Code, rec.Body.String())
+	}
+	if got := conns.Load(); got != 1 {
+		t.Fatalf("origin connections = %d, want 1 (retry reuses the connection)", got)
+	}
 }

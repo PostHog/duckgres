@@ -227,18 +227,6 @@ func main() {
 		}
 		os.Exit(1)
 	}
-	// The previous generation's files are already unreachable; reclaim their
-	// disk in the background.
-	go func() {
-		removed, err := purgeLegacyCache(rootCtx, cacheDir)
-		if err != nil && !errors.Is(err, context.Canceled) {
-			slog.Error("Failed to purge some legacy cache entries.", "removed", removed, "error", err)
-			return
-		}
-		if removed > 0 {
-			slog.Info("Purged legacy cache entries.", "removed", removed)
-		}
-	}()
 	// Track the disk's free space: when something outside the cache consumes
 	// it, the cache's budget shrinks instead of evicting healthy entries for
 	// room it never actually had and then ENOSPC-ing the fill.
@@ -283,6 +271,20 @@ func main() {
 		os.Exit(1)
 	}
 	proxy.setOriginAddressPolicy(&egress.Policy{AllowedPrefixes: allowedPrivate})
+	// The previous generation's files are already unreachable; reclaim their
+	// disk in the background, serving cacheable reads uncached until then.
+	proxy.legacyPurgeRunning.Store(true)
+	go func() {
+		defer proxy.legacyPurgeRunning.Store(false)
+		removed, err := purgeLegacyCache(rootCtx, cacheDir)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			slog.Error("Failed to purge some legacy cache entries.", "removed", removed, "error", err)
+			return
+		}
+		if removed > 0 {
+			slog.Info("Purged legacy cache entries.", "removed", removed)
+		}
+	}()
 	if len(allowedPrivate) > 0 {
 		slog.Warn("Origin address policy allows private destinations.", "cidrs", allowedPrivate)
 	}

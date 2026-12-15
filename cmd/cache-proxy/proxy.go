@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -127,6 +128,12 @@ type CacheProxy struct {
 	// Keyed by objectSizeKey(scope, URL) and bounded, because every
 	// credential rotation adds an entry per object it reads.
 	objectSizes *lru.Cache[[sha256.Size]byte, int64]
+
+	// legacyPurgeRunning is set while the previous cache generation's files
+	// are being deleted. They are outside the current generation's index, so
+	// its free-space budget can overstate the disk until the purge ends, and
+	// cacheable reads are forwarded uncached meanwhile.
+	legacyPurgeRunning atomic.Bool
 }
 
 // fetchResult describes a body that fetchDedup has materialized onto local
@@ -464,6 +471,10 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 	scope, cacheable := TenantScope(r)
 	if !cacheable {
 		credentialBypassTotal.Inc()
+		p.forwardUncached(w, r, true)
+		return
+	}
+	if p.legacyPurgeRunning.Load() {
 		p.forwardUncached(w, r, true)
 		return
 	}
@@ -857,6 +868,10 @@ func originRetryReason(err error) string {
 // safety net.
 const originErrorBodyCap = 1 << 20 // 1 MiB
 
+// retryDrainLimit bounds how much of a retried error body is read so its
+// connection can be reused. S3 error envelopes are well under this.
+const retryDrainLimit = 64 << 10
+
 // originStatusError captures a non-2xx response from the origin so the
 // proxy can forward it back to the client verbatim. The status code, body,
 // and response headers are all preserved (minus hop-by-hop) so DuckDB sees
@@ -1042,6 +1057,9 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 			// becomes a 502 or an aborted stream and a large one is streamed.
 			oe := &originStatusError{status: res.StatusCode}
 			if isRetriableOriginFetchError(oe) && attempt < p.originRetryMaxAttempts {
+				// Drain a small error body so the connection can be reused
+				// for the retry while the origin is throttling.
+				_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, retryDrainLimit))
 				_ = res.Body.Close()
 				return oe
 			}

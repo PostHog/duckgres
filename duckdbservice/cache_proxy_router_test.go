@@ -373,7 +373,15 @@ func TestCacheProxyRouterDirectRedirectDropsCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	got := <-gotCh
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 from the redirect target", resp.StatusCode)
+	}
+	var got http.Header
+	select {
+	case got = <-gotCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("redirect target was not reached")
+	}
 	for _, h := range append(credentialHeaders, "Referer") {
 		if got.Get(h) != "" {
 			t.Errorf("bypassed router forwarded %s across origins", h)

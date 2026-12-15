@@ -216,8 +216,9 @@ where tenants share a bucket with per-org path prefixes:
   credential binding sit directly in `CACHE_DIR` under keys anyone can
   compute from an access key ID, so the proxy never opens them, the peer API
   cannot serve them, and a background purge deletes them after startup.
-  Until the purge finishes they count as external disk use, which shrinks the
-  cache budget. The generation tag also stops a peer still on the old image
+  The cache's free-space budget does not see them until the purge finishes,
+  so cacheable reads are forwarded uncached until then, which on an upgraded
+  node can take minutes. The generation tag also stops a peer still on the old image
   from answering a new pod's lookup during a rollout. Rolling back to an image
   without generations leaves `<CACHE_DIR>/g2` as unmanaged disk use; delete
   it by hand.
