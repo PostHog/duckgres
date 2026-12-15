@@ -3,22 +3,25 @@ package main
 import (
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 )
 
 // parseAbsoluteRange parses a Range header of the exact form "bytes=start-end"
-// (both bounds present, start <= end). Every other shape — suffix ("bytes=-N"),
+// (both bounds present, start <= end < MaxInt64). Every other shape — suffix ("bytes=-N"),
 // open-ended ("bytes=N-"), multi-range, empty — returns ok=false and the
 // caller falls back to the legacy exact-range cache path. DuckDB httpfs knows
 // file sizes up front (it HEADs first) and only issues absolute ranges, so the
 // fallback is expected to be cold-path only.
 func parseAbsoluteRange(rangeHeader string) (start, end int64, ok bool) {
-	spec, found := strings.CutPrefix(rangeHeader, "bytes=")
-	if !found {
+	// Range unit names are case-insensitive (RFC 9110 section 14.1).
+	const unit = "bytes="
+	if len(rangeHeader) < len(unit) || !strings.EqualFold(rangeHeader[:len(unit)], unit) {
 		return 0, 0, false
 	}
+	spec := rangeHeader[len(unit):]
 	lo, hi, found := strings.Cut(spec, "-")
 	if !found || lo == "" || hi == "" || strings.Contains(hi, ",") {
 		return 0, 0, false
@@ -27,8 +30,9 @@ func parseAbsoluteRange(rangeHeader string) (start, end int64, ok bool) {
 	if err != nil || start < 0 {
 		return 0, 0, false
 	}
+	// The largest int64 end is refused so end+1 and span lengths never wrap.
 	end, err = strconv.ParseInt(hi, 10, 64)
-	if err != nil || end < start {
+	if err != nil || end < start || end == math.MaxInt64 {
 		return 0, 0, false
 	}
 	return start, end, true

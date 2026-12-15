@@ -2020,3 +2020,56 @@ func TestHandleProxyAcceptsMixedCaseRangeUnit(t *testing.T) {
 		}
 	}
 }
+
+// TestHandleProxyCachesMixedCaseRangeUnit: range unit names are
+// case-insensitive, so "Bytes=10-19" is an absolute range and is cached.
+func TestHandleProxyCachesMixedCaseRangeUnit(t *testing.T) {
+	for _, blockMode := range []bool{false, true} {
+		body := []byte("0123456789abcdefghij")
+		var calls atomic.Int32
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			serveSyntheticRanged(w, r, body)
+		})
+		proxy := newTestProxy(t)
+		proxy.blockMode = blockMode
+		for i := 0; i < 2; i++ {
+			rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/public/data.parquet", http.Header{"Range": []string{"Bytes=10-19"}})
+			if rec.Code != http.StatusPartialContent || rec.Body.String() != "abcdefghij" ||
+				!strings.HasPrefix(rec.Header().Get("Content-Range"), "bytes 10-19/") {
+				t.Fatalf("block mode %v, request %d: got %d %q Content-Range %q, want 206 abcdefghij bytes 10-19/",
+					blockMode, i, rec.Code, rec.Body.String(), rec.Header().Get("Content-Range"))
+			}
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("block mode %v: origin calls = %d, want 1 (second request cached)", blockMode, got)
+		}
+	}
+}
+
+// TestHandleProxyMaxInt64RangeEndIsForwarded: a range ending at the largest
+// int64 leaves no room for span arithmetic, so it is forwarded uncached and
+// the origin's answer reaches the client.
+func TestHandleProxyMaxInt64RangeEndIsForwarded(t *testing.T) {
+	const rng = "bytes=9223372036854775806-9223372036854775807"
+	for _, blockMode := range []bool{false, true} {
+		var calls atomic.Int32
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Range", "bytes 9223372036854775806-9223372036854775807/*")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("xy"))
+		})
+		proxy := newTestProxy(t)
+		proxy.blockMode = blockMode
+		for i := 0; i < 2; i++ {
+			rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/public/data.parquet", http.Header{"Range": []string{rng}})
+			if rec.Code != http.StatusPartialContent || rec.Body.String() != "xy" {
+				t.Fatalf("block mode %v: got %d %q, want the origin's 206 xy", blockMode, rec.Code, rec.Body.String())
+			}
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("block mode %v: origin calls = %d, want 2 (never cached)", blockMode, got)
+		}
+	}
+}
