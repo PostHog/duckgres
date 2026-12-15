@@ -333,3 +333,50 @@ func TestCacheProxyRouterAbortsTruncatedCacheResponse(t *testing.T) {
 		t.Fatalf("client read %q with no error; a truncated cache response must abort", body)
 	}
 }
+
+// TestCacheProxyRouterDirectRedirectDropsCredentials: while the router bypasses
+// the node cache it talks to S3 itself, so a redirect to another origin must
+// not carry the caller's S3 credentials, SSE-C key, or presigned URL.
+func TestCacheProxyRouterDirectRedirectDropsCredentials(t *testing.T) {
+	credentialHeaders := []string{
+		"Authorization",
+		"X-Amz-Security-Token",
+		"X-Amz-Server-Side-Encryption-Customer-Key",
+	}
+	gotCh := make(chan http.Header, 1)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCh <- r.Header.Clone()
+	}))
+	defer other.Close()
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/moved", http.StatusTemporaryRedirect)
+	}))
+	defer first.Close()
+
+	router := newCacheProxyRouter(closedLocalAddress(t), false)
+	if router.Mode() != cacheProxyModeBypassed {
+		t.Fatalf("router mode = %q, want bypassed", router.Mode())
+	}
+	proxy := httptest.NewServer(router)
+	defer proxy.Close()
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	req, _ := http.NewRequest(http.MethodGet, first.URL+"/bucket/f.parquet?X-Amz-Signature=abc", nil)
+	for _, h := range credentialHeaders {
+		req.Header.Set(h, "secret")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	got := <-gotCh
+	for _, h := range append(credentialHeaders, "Referer") {
+		if got.Get(h) != "" {
+			t.Errorf("bypassed router forwarded %s across origins", h)
+		}
+	}
+}

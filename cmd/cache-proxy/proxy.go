@@ -1023,7 +1023,9 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 	// Only a bodiless GET can be replayed: an attempt consumes the inbound body.
 	if retryGET && r.Method == http.MethodGet && (r.Body == nil || r.Body == http.NoBody) {
 		attemptReq := req
+		attempt := 0
 		err = p.retryOriginFetch(r, span, func() error {
+			attempt++
 			if attemptReq == nil {
 				var err error
 				if attemptReq, err = newRequest(); err != nil {
@@ -1035,10 +1037,11 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 			if err != nil {
 				return err
 			}
+			// A retriable status is retried while attempts remain. The last
+			// answer is forwarded below like any other, so a broken body
+			// becomes a 502 or an aborted stream and a large one is streamed.
 			oe := &originStatusError{status: res.StatusCode}
-			if isRetriableOriginFetchError(oe) {
-				oe.headers = res.Header.Clone()
-				oe.body, _ = io.ReadAll(io.LimitReader(res.Body, originErrorBodyCap))
+			if isRetriableOriginFetchError(oe) && attempt < p.originRetryMaxAttempts {
 				_ = res.Body.Close()
 				return oe
 			}
@@ -1051,14 +1054,6 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 	if err != nil {
 		span.SetStatus(codes.Error, telemetryError(err, r.URL))
 		if writeOriginAddressRefusal(w, r, "forward", err) {
-			return
-		}
-		var oe *originStatusError
-		if errors.As(err, &oe) {
-			slog.Warn("Forward-proxy origin returned non-2xx.",
-				"method", r.Method, "url", logURL(r.URL),
-				"status", oe.status, "s3_code", s3ErrorCode(oe.body))
-			oe.writeTo(w)
 			return
 		}
 		slog.Warn("Forward-proxy origin transport failed.",

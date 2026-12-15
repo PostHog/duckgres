@@ -118,7 +118,9 @@ func newCacheProxyRouterWithTransport(cacheAddr string, directUseTLS bool, cfg c
 		cacheClient:  &http.Client{Transport: newCacheProxyTransport(cacheURL, cfg, nil)},
 		// Never inherit HTTP_PROXY here: bypass must not accidentally route back
 		// through another proxy when the node-local cache daemon is unhealthy.
-		directClient: &http.Client{Transport: newCacheProxyTransport(nil, cfg, directPolicy)},
+		// The direct path signs nothing itself, so it must not carry the
+		// caller's S3 credentials to whatever host a redirect names.
+		directClient: &http.Client{Transport: newCacheProxyTransport(nil, cfg, directPolicy), CheckRedirect: egress.CheckRedirect},
 		directPolicy: directPolicy,
 		mode:         cacheProxyModeBypassed,
 	}

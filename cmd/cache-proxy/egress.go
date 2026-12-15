@@ -31,31 +31,7 @@ func newOriginClient(pol *egress.Policy, timeout time.Duration) *http.Client {
 	t.Proxy = nil
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: pol.Control}
 	t.DialContext = dialer.DialContext
-	return &http.Client{Timeout: timeout, Transport: t, CheckRedirect: checkOriginRedirect}
-}
-
-// checkOriginRedirect keeps the default redirect limit, drops Referer (it can
-// hold the previous hop's presigned URL), and strips S3 credentials when a
-// redirect leaves the origin. Go's default copies X-Amz-Security-Token and
-// SSE-C keys to any host, and Authorization to other ports of the same host.
-// Go rebuilds every hop from the first request's headers, so each hop is
-// compared with the first request's origin, not the previous hop's.
-func checkOriginRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 10 {
-		return errors.New("stopped after 10 redirects")
-	}
-	req.Header.Del("Referer")
-	first := via[0].URL
-	if strings.EqualFold(req.URL.Scheme, first.Scheme) && strings.EqualFold(req.URL.Host, first.Host) {
-		return nil
-	}
-	for name := range req.Header {
-		if c := http.CanonicalHeaderKey(name); c == "Authorization" || c == "X-Amz-Security-Token" ||
-			strings.HasPrefix(c, "X-Amz-Server-Side-Encryption-Customer-") {
-			delete(req.Header, name)
-		}
-	}
-	return nil
+	return &http.Client{Timeout: timeout, Transport: t, CheckRedirect: egress.CheckRedirect}
 }
 
 // newConnectDialer returns the dial function for CONNECT tunnel targets.

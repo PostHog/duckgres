@@ -927,3 +927,43 @@ func TestHandleProxyAbortsTruncatedErrorResponse(t *testing.T) {
 		}
 	}
 }
+
+// TestHandleProxyUnboundCredentialsFinalRetryStreamsOriginError: once the
+// retries are spent, the last origin error goes through the bounded
+// forwarding path. A body that breaks early becomes a 502 instead of a
+// complete-looking partial 503, and a body past the error-body buffer
+// reaches the client intact.
+func TestHandleProxyUnboundCredentialsFinalRetryStreamsOriginError(t *testing.T) {
+	h := http.Header{
+		"Authorization": []string{"AWS4-HMAC-SHA256 Credential=AKIASTATIC/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc"},
+	}
+	t.Run("truncated", func(t *testing.T) {
+		proxy := newTestProxy(t)
+		var calls atomic.Int32
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("<Err"))
+		})
+		rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/org-a/data.parquet", h)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d body = %q, want 502", rec.Code, rec.Body.String())
+		}
+		if got := calls.Load(); got != int32(proxy.originRetryMaxAttempts) {
+			t.Fatalf("origin calls = %d, want %d", got, proxy.originRetryMaxAttempts)
+		}
+	})
+	t.Run("large", func(t *testing.T) {
+		proxy := newTestProxy(t)
+		body := strings.Repeat("x", originErrorBodyCap+4096)
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(body))
+		})
+		rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/org-a/data.parquet", h)
+		if rec.Code != http.StatusServiceUnavailable || rec.Body.Len() != len(body) {
+			t.Fatalf("status = %d body length = %d, want 503 with %d bytes", rec.Code, rec.Body.Len(), len(body))
+		}
+	})
+}

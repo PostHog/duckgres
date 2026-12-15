@@ -5,7 +5,9 @@
 package egress
 
 import (
+	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"strings"
 	"syscall"
@@ -109,4 +111,29 @@ func ParseCIDRs(name, raw string) ([]netip.Prefix, error) {
 		out = append(out, prefix.Masked())
 	}
 	return out, nil
+}
+
+// CheckRedirect is the http.Client redirect policy for tenant-signed S3
+// requests. It keeps the default redirect limit, drops Referer (it can
+// hold the previous hop's presigned URL), and strips S3 credentials when a
+// redirect leaves the origin. Go's default copies X-Amz-Security-Token and
+// SSE-C keys to any host, and Authorization to other ports of the same host.
+// Go rebuilds every hop from the first request's headers, so each hop is
+// compared with the first request's origin, not the previous hop's.
+func CheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	req.Header.Del("Referer")
+	first := via[0].URL
+	if strings.EqualFold(req.URL.Scheme, first.Scheme) && strings.EqualFold(req.URL.Host, first.Host) {
+		return nil
+	}
+	for name := range req.Header {
+		if c := http.CanonicalHeaderKey(name); c == "Authorization" || c == "X-Amz-Security-Token" ||
+			strings.HasPrefix(c, "X-Amz-Server-Side-Encryption-Customer-") {
+			delete(req.Header, name)
+		}
+	}
+	return nil
 }
