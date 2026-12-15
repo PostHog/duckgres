@@ -553,6 +553,18 @@ normal `go test ./...` lane.
   cached-fallback forward paths, direct CONNECT port and address rules). The
   SQL guard that keeps httpfs on the proxy is asserted in-Job
   (`http_proxy_guard`, `admin_impersonation_audited`).
+- **Cache-proxy tenant scoping is unit-only, for the same reason.** mw-dev
+  runs no cache-proxy DaemonSet, so no in-Job assertion can reach it. The
+  scoping (cache keys and the object-size map derive from the access key ID
+  plus the STS session token; static-key, presigned and unparseable requests
+  are never cached) is pinned in `cmd/cache-proxy`: `tenant_isolation_test.go`
+  drives a real proxy listener against an origin that verifies SigV4
+  (`s3_fake_test.go`) and asserts that a caller without the session
+  credentials gets the origin's refusal and no cached object, LIST or size,
+  on both serve paths and across the peer API; `scope_test.go` pins the
+  classifier and the key format, `cache_format_test.go` the startup removal
+  of entries of another cache format, and `log_safety_test.go` what logs,
+  spans and error responses may contain.
 - **Postgres federation's positive path is not asserted in-Job.** The rules
   (`DUCKGRES_POSTGRES_FEDERATION`) are control-plane env keyed by org id, and
   the harness creates its orgs after the control plane starts, so no rule can

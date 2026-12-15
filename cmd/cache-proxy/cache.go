@@ -134,8 +134,8 @@ const (
 // CacheKey computes a deterministic cache key from a tenant scope, a full
 // URL, and a byte range. The URL includes scheme, host, path, and query — so
 // different buckets, regions, or query-signed URLs naturally produce
-// different keys. The scope is the SigV4 access key ID (see TenantScope), so
-// two tenants reading the same object URL never share an entry.
+// different keys. The scope is the tenant scope from classifyRequest
+// (scope.go), so two tenants reading the same object URL never share an entry.
 //
 // Hash input format: scope + "\x00" + url + "|" + range. The NUL separator
 // makes the scope boundary unambiguous: no URL or range byte sequence can
@@ -303,10 +303,17 @@ func NewDiskCache(dir string, maxPercent int, options ...DiskCacheOptions) (*Dis
 	}
 	removedTemporaryFiles, err := resetTemporaryDirectory(startupContext, filepath.Join(dir, tmpSubdir))
 	if err != nil {
-		return nil, fmt.Errorf("reset cache temp dir: %w", err)
+		return nil, fmt.Errorf("reset cache temp dir: %w", withoutPath(err))
 	}
 	if removedTemporaryFiles > 0 {
 		cacheTemporaryFilesRemovedTotal.Add(float64(removedTemporaryFiles))
+	}
+
+	// Entries written under another cache format are removed before the scan
+	// can index them (cache_format.go). Failing here fails startup: a file
+	// left on disk would be indexed below and served by the peer API.
+	if err := dc.ensureCacheFormat(startupContext); err != nil {
+		return nil, fmt.Errorf("reset cache for the current cache format: %w", err)
 	}
 
 	// Complete enumeration and the exceptional hard-cap survivor pass before
@@ -711,20 +718,23 @@ func (c *DiskCache) PutStream(key string, r io.Reader) (int64, error) {
 	if c.closing.Load() {
 		return 0, errors.New("cache is closed for writes")
 	}
+	// The staged file's name starts with the key, so every filesystem error
+	// below is returned without its path (withoutPath): callers log these
+	// errors and record them in spans.
 	tmp, err := os.CreateTemp(filepath.Join(c.dir, tmpSubdir), key+"-*")
 	if err != nil {
-		return 0, fmt.Errorf("create temp: %w", err)
+		return 0, fmt.Errorf("create temp: %w", withoutPath(err))
 	}
 	tmpPath := tmp.Name()
 	size, copyErr := io.Copy(tmp, r)
 	closeErr := tmp.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmpPath)
-		return 0, copyErr
+		return 0, withoutPath(copyErr)
 	}
 	if closeErr != nil {
 		_ = os.Remove(tmpPath)
-		return 0, closeErr
+		return 0, withoutPath(closeErr)
 	}
 
 	path := filepath.Join(c.dir, key)
@@ -766,7 +776,7 @@ func (c *DiskCache) PutStream(key string, r io.Reader) (int64, error) {
 		c.commitMu.Unlock()
 		c.mu.Unlock()
 		_ = os.Remove(tmpPath)
-		return 0, fmt.Errorf("commit cache entry: %w", err)
+		return 0, fmt.Errorf("commit cache entry: %w", withoutPath(err))
 	}
 
 	if replacing {
@@ -991,7 +1001,9 @@ func (c *DiskCache) makeRoomForReplacementLocked(replacement *list.Element, size
 // files under pressure. A successful unlink is always visible in both the
 // aggregate eviction counter and its bounded phase/reason breakdown. A file
 // already removed by an external actor is forgotten without claiming an
-// eviction; a hard unlink failure preserves its index accounting.
+// eviction; a hard unlink failure preserves its index accounting. The path
+// is a full cache key, so the log names the key ID and the returned error
+// carries no path.
 func (c *DiskCache) removeCommittedFile(path string, phase cacheEvictionPhase, reason cacheEvictionReason) (bool, error) {
 	removeFile := c.removeFile
 	if removeFile == nil {
@@ -1006,6 +1018,8 @@ func (c *DiskCache) removeCommittedFile(path string, phase cacheEvictionPhase, r
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	slog.Warn("Unable to evict committed cache file.", "path", path, "phase", phase, "reason", reason, "error", err)
+	err = withoutPath(err)
+	slog.Warn("Unable to evict committed cache file.",
+		"key_id", cacheKeyLogID(filepath.Base(path)), "phase", phase, "reason", reason, "error", err)
 	return false, err
 }

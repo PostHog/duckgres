@@ -222,7 +222,7 @@ func TestHandleProxyPassthroughGETSkipsCacheAndStripsMarker(t *testing.T) {
 	if traceHeadersReachedOrigin.Load() {
 		t.Fatal("trace propagation headers reached origin")
 	}
-	if _, _, ok := proxy.store.Open(CacheKey("", originURL+"/bucket/file.parquet", "")); ok {
+	if _, _, ok := proxy.store.Open(CacheKey(anonymousScope, originURL+"/bucket/file.parquet", "")); ok {
 		t.Fatal("passthrough request populated the cache")
 	}
 }
@@ -986,19 +986,23 @@ func TestServeBodyContentRange(t *testing.T) {
 func TestFetchOriginPreservesSignedHeaders(t *testing.T) {
 	proxy := newTestProxy(t)
 
-	var gotAuth, gotDate string
+	var gotAuth, gotDate, gotToken string
 	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		gotDate = r.Header.Get("X-Amz-Date")
+		gotToken = r.Header.Get("X-Amz-Security-Token")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
 
 	h := http.Header{
 		"Range":                []string{"bytes=0-1"},
-		"Authorization":        []string{"AWS4-HMAC-SHA256 Credential=AKIATEST/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abcdef"},
+		"Authorization":        []string{"AWS4-HMAC-SHA256 Credential=ASIATEST/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abcdef"},
 		"X-Amz-Date":           []string{"20260101T000000Z"},
 		"X-Amz-Content-Sha256": []string{"UNSIGNED-PAYLOAD"},
+		// The session token is what makes the request cacheable; it must
+		// reach the origin untouched like the rest of the signed headers.
+		"X-Amz-Security-Token": []string{"session-token"},
 		// Hop-by-hop header must NOT be forwarded.
 		"Proxy-Connection": []string{"Keep-Alive"},
 	}
@@ -1011,6 +1015,9 @@ func TestFetchOriginPreservesSignedHeaders(t *testing.T) {
 	}
 	if gotDate != "20260101T000000Z" {
 		t.Errorf("origin X-Amz-Date = %q, want 20260101T000000Z", gotDate)
+	}
+	if gotToken != "session-token" {
+		t.Errorf("origin X-Amz-Security-Token = %q, want it preserved", gotToken)
 	}
 }
 
@@ -1065,10 +1072,10 @@ func TestForwardUncachedLogsSuccess(t *testing.T) {
 // TestForwardUncachedLogsNon2xxWithBodyPreview is the symptomatic case
 // the PR addresses: when an upstream rejects a PUT/POST (e.g. an S3
 // endpoint returning 501 Not Implemented for a parquet write), the proxy
-// must surface the status AND the response body preview so the
+// must surface the status AND the origin's error code and message so the
 // client-side "HTTP code 501" error has a matching server-side
-// breadcrumb. The previewBody helper truncates at 256 bytes to keep log
-// volume bounded.
+// breadcrumb. Only <Code> and <Message> are logged (originErrorSummary):
+// the rest of an S3 error envelope can echo credential material.
 func TestForwardUncachedLogsNon2xxWithBodyPreview(t *testing.T) {
 	buf, restore := captureSlog(t)
 	defer restore()
@@ -1096,8 +1103,8 @@ func TestForwardUncachedLogsNon2xxWithBodyPreview(t *testing.T) {
 	if !strings.Contains(out, `status=501`) {
 		t.Errorf("expected status=501, got:\n%s", out)
 	}
-	if !strings.Contains(out, `<Code>NotImplemented</Code>`) {
-		t.Errorf("expected origin XML <Code> prefix in body_preview, got:\n%s", out)
+	if !strings.Contains(out, `origin_error="NotImplemented: A header you provided implies functionality that is not implemented"`) {
+		t.Errorf("expected the origin error code and message in origin_error, got:\n%s", out)
 	}
 }
 
@@ -1252,24 +1259,31 @@ func TestHandleConnectLogsDialFailure(t *testing.T) {
 	}
 }
 
-// TestForwardUncachedTruncatesLargeBodyInLog verifies previewBody is
-// applied — a multi-KiB error envelope must not flood log storage.
+// TestForwardUncachedTruncatesLargeBodyInLog verifies a multi-KiB error
+// body does not reach the log: a body that is not an S3 error envelope is
+// reported by length only, and a long <Message> is capped.
 func TestForwardUncachedTruncatesLargeBodyInLog(t *testing.T) {
 	buf, restore := captureSlog(t)
 	defer restore()
 
 	proxy := newTestProxy(t)
 	huge := strings.Repeat("X", 4096)
+	body := huge
 	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(huge))
+		_, _ = w.Write([]byte(body))
 	})
 
 	_ = doForwardProxyRequest(proxy, http.MethodPut, originURL+"/b/k", nil)
+	if out := buf.String(); !strings.Contains(out, `origin_error="unrecognized error body (4096 bytes)"`) || strings.Contains(out, "XXXX") {
+		t.Errorf("expected only the length of an unrecognized body in the log, got:\n%s", out)
+	}
 
+	body = "<Error><Code>InvalidRequest</Code><Message>" + huge + "</Message></Error>"
+	_ = doForwardProxyRequest(proxy, http.MethodPut, originURL+"/b/k", nil)
 	out := buf.String()
-	if !strings.Contains(out, `...(truncated)`) {
-		t.Errorf("expected previewBody truncation marker in log, got:\n%s", out)
+	if !strings.Contains(out, `...(truncated)`) || strings.Contains(out, huge) {
+		t.Errorf("expected a capped message with the truncation marker in the log, got:\n%s", out)
 	}
 }
 

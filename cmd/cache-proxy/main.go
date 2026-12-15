@@ -26,6 +26,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
@@ -37,6 +39,10 @@ import (
 // msg, attrs. Go's built-in TextHandler forces time/level/msg to the front
 // and appends all other attrs after msg, which hides pod/node at the end
 // of long lines. Having pod/node up front makes log triage scannable.
+//
+// logfmtValue quotes any attribute value that would otherwise read as more
+// than one field or more than one line. Some values come from outside the
+// process (origin error text, request URLs).
 type stampedHandler struct {
 	out   io.Writer
 	level slog.Level
@@ -51,16 +57,34 @@ func (h *stampedHandler) Handle(_ context.Context, r slog.Record) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "time=%s level=%s", r.Time.UTC().Format(time.RFC3339Nano), r.Level.String())
 	for _, a := range h.stamp {
-		fmt.Fprintf(&b, " %s=%s", a.Key, a.Value.String())
+		fmt.Fprintf(&b, " %s=%s", a.Key, logfmtValue(a.Value.String()))
 	}
 	fmt.Fprintf(&b, " msg=%q", r.Message)
 	r.Attrs(func(a slog.Attr) bool {
-		fmt.Fprintf(&b, " %s=%s", a.Key, a.Value.String())
+		fmt.Fprintf(&b, " %s=%s", a.Key, logfmtValue(a.Value.String()))
 		return true
 	})
 	b.WriteByte('\n')
 	_, err := io.WriteString(h.out, b.String())
 	return err
+}
+
+// logfmtValue returns s as a log attribute value. A value that contains a
+// space, '"', a non-printable rune (control characters, line separators) or
+// invalid UTF-8 is quoted with Go escapes, so a newline becomes the two
+// characters \n and a space can no longer start a new key=value field.
+//
+// Every other value is written unchanged. That deliberately includes values
+// containing '=' and the empty value, which slog's TextHandler would quote:
+// neither can add a field or a line, and "Served." logs range=bytes=0-99 on
+// every request, so those lines keep their exact shape.
+func logfmtValue(s string) string {
+	for _, r := range s {
+		if r == ' ' || r == '"' || r == utf8.RuneError || !unicode.IsPrint(r) {
+			return strconv.Quote(s)
+		}
+	}
+	return s
 }
 
 func (h *stampedHandler) WithAttrs(attrs []slog.Attr) slog.Handler {

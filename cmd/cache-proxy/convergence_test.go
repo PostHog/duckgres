@@ -18,7 +18,7 @@ import (
 // its bounded rate limiter instead.
 func newSoftConvergenceCache(t *testing.T, softTarget int, keys []string) (*DiskCache, chan struct{}) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	base := time.Now().Add(-time.Hour)
 	for i, key := range keys {
 		path := filepath.Join(dir, key)

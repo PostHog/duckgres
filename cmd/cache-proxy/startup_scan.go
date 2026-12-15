@@ -178,7 +178,7 @@ func (c *DiskCache) scanExistingContext(ctx context.Context) (ownedBytes int64, 
 			}
 			cacheStartupScanFilesInspectedTotal.Inc()
 			name := directoryEntry.Name()
-			if name == tmpSubdir {
+			if name == tmpSubdir || name == cacheFormatMarkerName {
 				continue
 			}
 			if !IsValidCacheKey(name) {
@@ -226,7 +226,7 @@ func (c *DiskCache) scanExistingContext(ctx context.Context) (ownedBytes int64, 
 			break
 		}
 		if readErr != nil {
-			return 0, fmt.Errorf("read cache directory %s: %w", c.dir, readErr)
+			return 0, fmt.Errorf("read cache directory %s: %w", c.dir, withoutPath(readErr))
 		}
 	}
 	if err := dir.Close(); err != nil {
@@ -318,7 +318,7 @@ func (c *DiskCache) pruneStartupSpool(ctx context.Context, path string) error {
 		deleted, err := c.removeCommittedFile(entryPath, cacheEvictionPhaseStartup, cacheEvictionReasonEntry)
 		if err != nil {
 			cacheStartupHardPruneFailuresTotal.Inc()
-			return fmt.Errorf("remove hard-prune candidate %s: %w", key, err)
+			return fmt.Errorf("remove hard-prune candidate %s: %w", cacheKeyLogID(key), err)
 		}
 		if !deleted {
 			cacheStartupHardPrunePreservedTotal.Inc()

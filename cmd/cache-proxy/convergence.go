@@ -123,7 +123,7 @@ func (c *DiskCache) convergeOne() (bool, bool) {
 		cacheConvergenceEvictionFailuresTotal.Inc()
 	case !sameEntry:
 		cacheConvergenceEvictionFailuresTotal.Inc()
-		slog.Error("Cache convergence victim changed during deletion.", "key", victim.key)
+		slog.Error("Cache convergence victim changed during deletion.", "key_id", cacheKeyLogID(victim.key))
 	default:
 		c.forgetEntryLocked(victimElement)
 	}

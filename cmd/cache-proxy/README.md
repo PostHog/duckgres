@@ -182,20 +182,82 @@ The proxy binds a hostPort and serves unauthenticated requests from any pod in
 the cluster. Two boundaries keep that safe in the managed-warehouse topology,
 where tenants share a bucket with per-org path prefixes:
 
-- **Cache keys are tenant-scoped.** The scope is the SigV4 access key ID from
-  the request's `Authorization` header
-  (`AWS4-HMAC-SHA256 Credential=<ACCESS_KEY_ID>/...`). STS access key IDs are
-  unique per issued credential set, so the scope separates tenants. The legacy
-  key is `sha256(scope + "\x00" + url + "|" + range)` and the block key is
-  `sha256(scope + "\x00" + url + "|blk|" + idx + "|" + blockSize)`. A warm
-  entry for one tenant — local or from a peer — is never served to a request
-  signed by another tenant; it simply misses and goes to the origin, where
-  S3 authorization applies. Requests without a parseable SigV4 header share
-  the empty-scope namespace, which is correct for public objects. The access
-  key ID is an identifier, not a secret; the secret key and the signature
-  never enter the key. Peer traffic carries only these opaque keys, so the
-  peer protocol is unchanged. Changing the key format invalidates all
-  existing on-disk entries: they become unreachable and age out by LRU.
+- **Cache keys are scoped by the caller's STS session credentials.** The
+  proxy holds no secret keys, so it cannot verify a SigV4 signature. Every
+  cacheable `GET` is therefore classified first (`scope.go`). This is an
+  interim measure: per-request authorization with S3 is planned, and "What
+  this does not do" below lists the gap until then.
+
+  | Request credentials | Cache behavior |
+  | --- | --- |
+  | SigV4 `Authorization` header plus exactly one `X-Amz-Security-Token` (STS credentials, what workers send) | Cached. The scope is `"scope/v2/sts/" + sha256(domain, access key ID, session token)`. |
+  | No `Authorization`, no session token, no query-string authentication, and no `X-Amz-*`, `Cookie` or `X-Api-Key` header | Cached under the single scope `scope/v2/anonymous`, which only ever holds what the origin served to a caller with no credentials. |
+  | SigV4 without a session token (long-lived static keys) | Never cached; forwarded to the origin every time. |
+  | Query-string authentication (presigned URLs, any `X-Amz-*`, `AWSAccessKeyId` or `Signature` parameter) | Never cached; forwarded. |
+  | Anything else: an `Authorization` header that is not SigV4 or does not parse strictly, repeated `Authorization` or session-token headers, a session token without `Authorization`, an SSE-C key header (`X-Amz-Server-Side-Encryption-Customer-Key`) | Never cached; forwarded. |
+
+  The legacy key is `sha256(scope + "\x00" + url + "|" + range)` and the block
+  key is `sha256(scope + "\x00" + url + "|blk|" + idx + "|" + blockSize)`.
+  The in-memory object-size map, which answers `416` for a range that starts
+  past the end, is keyed by scope and URL as well, and is bounded.
+
+  An entry in an STS scope is written only after the origin answered a
+  request carrying that access key ID and session token, and is read only by
+  a request carrying both again. Any other request computes a different
+  scope, misses and goes to the origin, where S3 authorization applies.
+  Requests that are not cached get the origin's answer unchanged.
+  `cache_proxy_cache_bypass_total{reason}` counts them.
+
+  The scope hash is unkeyed and identical on every pod, because peers
+  exchange entries by cache key and on-disk entries must stay reachable
+  after a restart; the session token supplies the secrecy. Neither the
+  token, the signature nor the scope is logged or stored: the `Served.` and
+  origin-refusal log lines carry `scope=<16 hex>`, a separate one-way hash of
+  the scope that is stable fleet-wide, and `client=<address>`. Logged URLs
+  have their query values replaced when the query may carry authentication,
+  and errors on the uncached forward path are logged, traced and returned
+  without the request URL. Origin error bodies are relayed to the client but
+  only their `<Code>` and `<Message>` are logged, because S3 error envelopes
+  can echo the access key ID, the signature and the session token. That text
+  comes from the origin, so it is reduced to one bounded printable line, and
+  the log handler quotes any value containing a space, `"` or a
+  non-printable character, so no value can add a field or a line.
+
+  What this does not do: the proxy does not ask the origin again on a hit.
+  A session token that has expired or been revoked still reads the entries
+  of its own scope until they are evicted, and so does anyone who holds the
+  token without the secret key. Nothing new enters that scope, because the
+  origin refuses the fill. Both limits are pinned as `TestKnownLimitation...`
+  tests in `tenant_isolation_test.go`, so that the planned per-request
+  authorization has to change them on purpose.
+- **The peer API trusts the network, and the cache key is its only
+  capability.** `/cache/has` and `/cache/get` on `PEER_ADDR` are
+  unauthenticated and answer for any valid key. Keys in an STS scope cannot
+  be computed without the session token. Keys in the anonymous scope can, so
+  the port must stay reachable from sibling proxy pods only (the chart's
+  network policy does this). `/cache/summary` publishes Bloom filter bits
+  and counters, no key, URL or scope. Full cache keys are not logged or
+  exported in spans; filesystem errors are logged without their path,
+  because a cache file is named by its key.
+- **Entries of another cache format are deleted at startup.** An entry is a
+  file named by its key; startup indexes every such file and the peer API
+  serves a file by its name. The cache directory therefore carries a marker
+  file, `.cache-format`, holding the format version its entries were written
+  under (`cacheFormatVersion` in `cache_format.go`, currently `2`). When the
+  marker is missing or names any other version, the proxy deletes every
+  cache-owned file (regular files named like a cache key, and the `.tmp`
+  staging tree) before it indexes or serves anything, and writes the marker
+  only after that has finished. A file it cannot delete fails startup; an
+  interrupted reset leaves no marker and is finished by the next start.
+  Files the cache does not own are left alone. Raise `cacheFormatVersion`
+  with any change to how a key is derived or to what an entry holds.
+  Keys of the previous format and of this one never coincide, so proxies on
+  different versions miss on each other's entries.
+
+  Do not roll back to an image from before the marker and then forward
+  again without deleting `.cache-format` (or the directory) in between: the
+  older image ignores the marker and writes entries of the previous format,
+  and the marker would still read as current afterwards.
 - **The relay surface is locked down.** Every origin connection, on the
   forward path and through `CONNECT`, must reach a public address: a dialer
   `Control` hook checks the resolved IP of each connection attempt and refuses
@@ -256,6 +318,7 @@ everything else keeps behaving exactly as it does with block mode off:
 | Absolute `Range: bytes=start-end` on a cacheable bucket `GET` | Block-aligned |
 | Suffix range (`bytes=-N`), open-ended (`bytes=N-`), multi-range, or missing `Range` | Legacy exact-range path |
 | Non-`GET` (`HEAD`, `PUT`, ...) | Passthrough (never cached), unchanged |
+| `GET` whose credentials cannot scope a cache entry (see [Security boundaries](#security-boundaries)) | Passthrough (never cached) |
 | Non-bucket `GET` (`CACHE_HOST_SUFFIXES` doesn't match) | Passthrough, unchanged |
 | `CACHE_BLOCK_SIZE_BYTES` or `CACHE_BLOCK_MAX_SPAN_BLOCKS` misconfigured (≤ 0) | Legacy exact-range path |
 | Requested block span cannot fit in the configured cache capacity | Legacy exact-range path |
@@ -286,7 +349,10 @@ transfer requests also propagate W3C context. A lookup is one
 observed peer outcome (`present`, `in_flight`, `negative`, `timeout`,
 `transport_error`, or `canceled`) and duration; the proxy intentionally does not create a
 span for every probe. `org_id` is intentionally absent — the proxy has no
-per-request tenant identity.
+per-request tenant identity. `cache.get` carries `duckgres.cache.scope_id`
+(the same value as `scope=` in the logs) and `duckgres.cache.key_id` (the
+first 16 hex digits of the cache key); the full key and the scope are never
+exported.
 
 > The cache proxy is not deployed in the `tests/mw-dev/e2e` environment
 > (`DUCKGRES_CACHE_ENABLED` is off there). Unit tests in
@@ -321,4 +387,5 @@ absorbed by the proxy instead of surfacing to DuckDB as a `502`.
 Terminal origin responses such as `400`, `403`, `404`, and `416` are not retried
 and are forwarded back to DuckDB verbatim — as is the final status once the
 retry budget is exhausted. Failed origin responses are never stored in the
-cache.
+cache. The retries apply to cached fills only: a `GET` that is forwarded
+without caching is sent once, like every other forwarded method.

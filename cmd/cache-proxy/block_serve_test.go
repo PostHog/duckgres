@@ -767,10 +767,10 @@ func TestHandleProxyRoutesToBlockMode(t *testing.T) {
 		t.Fatalf("block-mode HandleProxy: status %d len %d", w.Code, w.Body.Len())
 	}
 	// Blocks 0-2 stored under block keys; the legacy exact-range key must NOT exist.
-	if store.Has(CacheKey("", u.String(), "bytes=100-2100")) {
+	if store.Has(CacheKey(anonymousScope, u.String(), "bytes=100-2100")) {
 		t.Fatal("legacy key written in block mode")
 	}
-	if !store.Has(BlockKey("", u.String(), 0, blockSize)) {
+	if !store.Has(BlockKey(anonymousScope, u.String(), 0, blockSize)) {
 		t.Fatal("block 0 missing after block-mode request")
 	}
 }
@@ -790,10 +790,10 @@ func TestHandleProxyBlockModeOffUsesLegacyPath(t *testing.T) {
 	req.Header.Set("Range", "bytes=100-2100")
 	p.HandleProxy(httptest.NewRecorder(), req)
 
-	if !store.Has(CacheKey("", u.String(), "bytes=100-2100")) {
+	if !store.Has(CacheKey(anonymousScope, u.String(), "bytes=100-2100")) {
 		t.Fatal("legacy key missing with block mode off")
 	}
-	if store.Has(BlockKey("", u.String(), 0, blockSize)) {
+	if store.Has(BlockKey(anonymousScope, u.String(), 0, blockSize)) {
 		t.Fatal("block key written with block mode off")
 	}
 }
@@ -1021,11 +1021,11 @@ func TestHandleProxyOversizedBlockSpanFallsBackToLegacy(t *testing.T) {
 	if w.Code != http.StatusPartialContent || w.Body.Len() != 3*int(blockSize) {
 		t.Fatalf("response status=%d len=%d, want legacy 206 and %d bytes", w.Code, w.Body.Len(), 3*blockSize)
 	}
-	if !store.Has(CacheKey("", target, "bytes=0-3071")) {
+	if !store.Has(CacheKey(anonymousScope, target, "bytes=0-3071")) {
 		t.Fatal("legacy exact-range entry was not written")
 	}
 	for idx := int64(0); idx < 3; idx++ {
-		if store.Has(BlockKey("", target, idx, blockSize)) {
+		if store.Has(BlockKey(anonymousScope, target, idx, blockSize)) {
 			t.Fatalf("block %d was written before oversized-span fallback", idx)
 		}
 	}

@@ -248,7 +248,7 @@ func TestDiskCacheEntryLimitEvictsOldest(t *testing.T) {
 }
 
 func TestDiskCacheHardEntryLimitAppliesDuringStartupScan(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	entries := []struct {
 		key  string
 		when time.Time
@@ -276,7 +276,7 @@ func TestDiskCacheHardEntryLimitAppliesDuringStartupScan(t *testing.T) {
 }
 
 func TestDiskCacheStartupCountsCommittedBytesAsReclaimable(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	keys := []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}
 	for _, key := range keys {
 		if err := os.WriteFile(filepath.Join(dir, key), make([]byte, 400), 0600); err != nil {
@@ -305,7 +305,7 @@ func TestDiskCacheStartupCountsCommittedBytesAsReclaimable(t *testing.T) {
 }
 
 func TestDiskCacheScanSeparatesTemporaryInvalidAndCommittedFiles(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	key := strings.Repeat("c", 64)
 	if err := os.WriteFile(filepath.Join(dir, key), []byte("committed"), 0600); err != nil {
 		t.Fatal(err)
@@ -348,7 +348,7 @@ func TestDiskCacheScanSeparatesTemporaryInvalidAndCommittedFiles(t *testing.T) {
 
 func TestNewDiskCacheFailsWhenStartupScanCannotOpenDirectory(t *testing.T) {
 	scanErr := errors.New("forced startup scan open failure")
-	c, err := NewDiskCache(t.TempDir(), 80, DiskCacheOptions{
+	c, err := NewDiskCache(currentFormatCacheDir(t), 80, DiskCacheOptions{
 		openScanDirectory: func(string) (cacheDirectory, error) {
 			return nil, scanErr
 		},
@@ -362,7 +362,7 @@ func TestNewDiskCacheFailsWhenStartupScanCannotOpenDirectory(t *testing.T) {
 }
 
 func TestNewDiskCacheFailsWhenStartupScanStopsBeforeDirectoryIsExhausted(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	key := strings.Repeat("d", 64)
 	path := filepath.Join(dir, key)
 	if err := os.WriteFile(path, []byte("committed"), 0600); err != nil {
@@ -400,7 +400,7 @@ func TestNewDiskCacheFailsWhenHardPruneCannotRemoveVictim(t *testing.T) {
 		{name: "existing survivor is older", firstAge: 2 * time.Hour, secondAge: time.Hour, wantVictim: strings.Repeat("a", 64)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := currentFormatCacheDir(t)
 			first := strings.Repeat("a", 64)
 			second := strings.Repeat("b", 64)
 			now := time.Now()
@@ -459,7 +459,7 @@ func TestNewDiskCacheFailsWhenHardPruneCannotRemoveVictim(t *testing.T) {
 }
 
 func TestNewDiskCacheTreatsStartupPruneENOENTAsSuccessfulCleanup(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	oldest := strings.Repeat("a", 64)
 	newest := strings.Repeat("b", 64)
 	now := time.Now()
@@ -514,7 +514,7 @@ func TestNewDiskCacheTreatsStartupPruneENOENTAsSuccessfulCleanup(t *testing.T) {
 }
 
 func TestNewDiskCacheDefersInitialByteConvergence(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	for _, key := range []string{strings.Repeat("c", 64), strings.Repeat("d", 64)} {
 		if err := os.WriteFile(filepath.Join(dir, key), make([]byte, 60), 0600); err != nil {
 			t.Fatal(err)
@@ -550,7 +550,7 @@ func TestNewDiskCacheDefersInitialByteConvergence(t *testing.T) {
 
 func TestCachePressureEvictionsHaveBoundedPhaseAndReason(t *testing.T) {
 	t.Run("startup entry pressure", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := currentFormatCacheDir(t)
 		for _, key := range []string{strings.Repeat("1", 64), strings.Repeat("2", 64), strings.Repeat("3", 64)} {
 			if err := os.WriteFile(filepath.Join(dir, key), []byte("x"), 0600); err != nil {
 				t.Fatal(err)
@@ -1253,7 +1253,7 @@ func BenchmarkTouchLargeCache(b *testing.B) {
 // were arbitrary, the first evictions after every proxy restart would remove
 // arbitrary entries instead of the oldest.
 func TestScanExistingSeedsRecencyOrder(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	old, mid, recent := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
 	now := time.Now()
 	// Write in an order unrelated to the mtimes we stamp.

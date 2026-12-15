@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"sync"
 	"time"
@@ -922,6 +923,7 @@ func (pm *PeerManager) FetchFromPeer(ctx context.Context, holder, cacheKey strin
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, getURL, nil)
 	if err != nil {
+		err = withoutRequestURL(err)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return 0, false
@@ -934,6 +936,7 @@ func (pm *PeerManager) FetchFromPeer(ctx context.Context, holder, cacheKey strin
 			_ = resp.Body.Close()
 		}
 		if err != nil {
+			err = withoutRequestURL(err)
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 		} else {
@@ -952,6 +955,19 @@ func (pm *PeerManager) FetchFromPeer(ctx context.Context, holder, cacheKey strin
 	span.SetAttributes(attribute.Int64("duckgres.bytes", n))
 	peerHitsTotal.Inc()
 	return n, true
+}
+
+// withoutRequestURL unwraps the *url.Error that net/http returns, which
+// spells out the request URL. A peer URL carries the full cache key, and the
+// key is the only thing the peer API asks for; an origin URL on the uncached
+// forward path may carry credentials in its query string. Neither may reach
+// a span, a log or a response body.
+func withoutRequestURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return urlErr.Err
+	}
+	return err
 }
 
 func getLocalIPs() []string {

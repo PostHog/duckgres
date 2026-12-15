@@ -101,7 +101,7 @@ func openRecencyEntry(t *testing.T, c *DiskCache, key string) {
 }
 
 func TestDurableRecencyRestartPrefersTouchedOlderEntry(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	oldKey := strings.Repeat("a", 64)
 	newKey := strings.Repeat("b", 64)
 	base := time.Date(2026, time.August, 21, 12, 0, 0, 0, time.UTC)
@@ -151,7 +151,7 @@ func TestDurableRecencyRestartPrefersTouchedOlderEntry(t *testing.T) {
 }
 
 func TestDurableRecencyTouchUpdatesLRUAndDropsWhenQueueIsBounded(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	keys := []string{strings.Repeat("1", 64), strings.Repeat("2", 64), strings.Repeat("3", 64)}
 	for _, key := range keys {
 		seedRecencyFile(t, dir, key, []byte(key[:1]), time.Date(2026, time.August, 21, 12, 0, 0, 0, time.UTC))
@@ -222,7 +222,7 @@ func TestDurableRecencyTouchUpdatesLRUAndDropsWhenQueueIsBounded(t *testing.T) {
 }
 
 func TestDurableRecencyCoalescesRepeatedTouchesInOneCoarseBucket(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	key := strings.Repeat("c", 64)
 	seedRecencyFile(t, dir, key, []byte("body"), time.Date(2026, time.August, 21, 10, 0, 0, 0, time.UTC))
 
@@ -258,7 +258,7 @@ func TestDurableRecencyCoalescesRepeatedTouchesInOneCoarseBucket(t *testing.T) {
 }
 
 func TestDurableRecencyDroppedKeyRetriesAtMostOncePerBucket(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	keys := []string{strings.Repeat("7", 64), strings.Repeat("8", 64), strings.Repeat("9", 64)}
 	for _, key := range keys {
 		seedRecencyFile(t, dir, key, []byte("x"), time.Date(2026, time.August, 21, 10, 0, 0, 0, time.UTC))
@@ -293,7 +293,7 @@ func TestDurableRecencyDroppedKeyRetriesAtMostOncePerBucket(t *testing.T) {
 }
 
 func TestDurableRecencyPersistenceFailureDoesNotAffectServingOrIndex(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	key := strings.Repeat("d", 64)
 	body := []byte("still-readable")
 	seedRecencyFile(t, dir, key, body, time.Date(2026, time.August, 21, 10, 0, 0, 0, time.UTC))
@@ -328,7 +328,7 @@ func TestDurableRecencyPersistenceFailureDoesNotAffectServingOrIndex(t *testing.
 }
 
 func TestDurableRecencyStaleQueuedTouchCannotRegressReplacementMtime(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	key := strings.Repeat("e", 64)
 	seedRecencyFile(t, dir, key, []byte("old-body"), time.Date(2026, time.August, 21, 10, 0, 0, 0, time.UTC))
 
@@ -386,7 +386,7 @@ func TestDurableRecencyStaleQueuedTouchCannotRegressReplacementMtime(t *testing.
 }
 
 func TestDurableRecencyCloseRejectsReplacementBehindQueuedTouch(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	key := strings.Repeat("f", 64)
 	seedRecencyFile(t, dir, key, []byte("old-body"), time.Date(2026, time.August, 21, 10, 0, 0, 0, time.UTC))
 
@@ -451,7 +451,7 @@ func TestDurableRecencyCloseRejectsReplacementBehindQueuedTouch(t *testing.T) {
 
 func TestDurableRecencyCloseDrainsAndHonorsCanceledDeadline(t *testing.T) {
 	t.Run("drains accepted work and ignores later touches", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := currentFormatCacheDir(t)
 		key := strings.Repeat("f", 64)
 		seedRecencyFile(t, dir, key, []byte("body"), time.Date(2026, time.August, 21, 10, 0, 0, 0, time.UTC))
 		started := make(chan struct{}, 1)
@@ -493,7 +493,7 @@ func TestDurableRecencyCloseDrainsAndHonorsCanceledDeadline(t *testing.T) {
 	})
 
 	t.Run("honors a canceled close context", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := currentFormatCacheDir(t)
 		key := strings.Repeat("0", 64)
 		seedRecencyFile(t, dir, key, []byte("body"), time.Date(2026, time.August, 21, 10, 0, 0, 0, time.UTC))
 		started := make(chan struct{}, 1)
@@ -531,7 +531,7 @@ func TestDurableRecencyCloseDrainsAndHonorsCanceledDeadline(t *testing.T) {
 	})
 
 	t.Run("closes recency admission even when convergence wait is canceled", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := currentFormatCacheDir(t)
 		key := strings.Repeat("1", 64)
 		seedRecencyFile(t, dir, key, []byte("body"), time.Date(2026, time.August, 21, 10, 0, 0, 0, time.UTC))
 		permits := make(chan struct{})

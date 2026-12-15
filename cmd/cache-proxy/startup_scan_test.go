@@ -89,7 +89,7 @@ func testStartupCapacityProvider(string) (diskSpace, error) {
 }
 
 func TestStartupScanLoadsAllEntriesWithinHardLimitAboveSoftTarget(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	now := time.Now()
 	keys := []string{strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)}
 	for i, key := range keys {
@@ -132,13 +132,19 @@ func TestStartupScanLoadsAllEntriesWithinHardLimitAboveSoftTarget(t *testing.T) 
 }
 
 func TestStartupScanPreservesUninspectableValidEntryAndContinues(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	key := strings.Repeat("d", 64)
 	body := []byte("preserve-me")
 	writeStartupScanEntry(t, dir, key, body, time.Now())
-	entries, err := os.ReadDir(dir)
+	listed, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	var entries []os.DirEntry
+	for _, entry := range listed {
+		if entry.Name() != cacheFormatMarkerName {
+			entries = append(entries, entry)
+		}
 	}
 	if len(entries) != 1 {
 		t.Fatalf("fixture entries = %d, want 1", len(entries))
@@ -178,7 +184,7 @@ func TestStartupScanPreservesUninspectableValidEntryAndContinues(t *testing.T) {
 }
 
 func TestStartupHardLimitKeepsDeterministicNewestEntriesAndMetersPruning(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	old := strings.Repeat("a", 64)
 	tiedLow := strings.Repeat("b", 64)
 	tiedMid := strings.Repeat("c", 64)
@@ -230,7 +236,7 @@ func TestStartupHardLimitKeepsDeterministicNewestEntriesAndMetersPruning(t *test
 }
 
 func TestStartupLateScanErrorDoesNotDeleteCommittedEntries(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	keys := []string{strings.Repeat("1", 64), strings.Repeat("2", 64), strings.Repeat("3", 64)}
 	for i, key := range keys {
 		writeStartupScanEntry(t, dir, key, []byte("x"), time.Now().Add(time.Duration(i)*time.Second))
@@ -266,7 +272,7 @@ func TestStartupLateScanErrorDoesNotDeleteCommittedEntries(t *testing.T) {
 }
 
 func TestStartupCancellationDoesNotDeleteCommittedEntries(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	keys := []string{strings.Repeat("4", 64), strings.Repeat("5", 64), strings.Repeat("6", 64)}
 	for i, key := range keys {
 		writeStartupScanEntry(t, dir, key, []byte("x"), time.Now().Add(time.Duration(i)*time.Second))
@@ -304,7 +310,7 @@ func TestStartupCancellationDoesNotDeleteCommittedEntries(t *testing.T) {
 }
 
 func TestStartupCancellationAfterEnumerationStopsIndexBuild(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	keys := []string{strings.Repeat("7", 64), strings.Repeat("8", 64)}
 	for i, key := range keys {
 		writeStartupScanEntry(t, dir, key, []byte("x"), time.Now().Add(time.Duration(i)*time.Second))
@@ -466,7 +472,7 @@ func TestStartupLargeSparseDirectoryKeepsBoundedNewestSet(t *testing.T) {
 		hardLimit    = 2_048
 		logicalSize  = int64(1 << 20)
 	)
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	base := time.Now().Add(-24 * time.Hour)
 	for i := range totalEntries {
 		key := fmt.Sprintf("%064x", i)
@@ -512,7 +518,7 @@ func TestStartupLargeSparseDirectoryKeepsBoundedNewestSet(t *testing.T) {
 }
 
 func TestStartupRehashesExistingEntriesIntoDerivedDynamicBloom(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	key := strings.Repeat("d", 64)
 	if err := os.WriteFile(filepath.Join(dir, key), []byte("cached"), 0o600); err != nil {
 		t.Fatal(err)
@@ -563,7 +569,7 @@ func TestStartupRehashesExistingEntriesIntoDerivedDynamicBloom(t *testing.T) {
 }
 
 func TestDynamicSummaryRehashHonorsStartupCancellation(t *testing.T) {
-	dir := t.TempDir()
+	dir := currentFormatCacheDir(t)
 	key := strings.Repeat("e", 64)
 	if err := os.WriteFile(filepath.Join(dir, key), []byte("cached"), 0o600); err != nil {
 		t.Fatal(err)
