@@ -405,6 +405,13 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		p.forward(w, r)
 		return
 	}
+	// With several Range header lines the cache key (first line) and the
+	// origin (which may honor another) could disagree on the bytes, so such a
+	// request is never cached.
+	if len(r.Header.Values("Range")) > 1 {
+		p.forward(w, r)
+		return
+	}
 
 	// Only cache URLs that look like DuckLake bucket traffic. Anything else
 	// (non-bucket HTTP) is a passthrough.
@@ -682,7 +689,10 @@ func (p *CacheProxy) fetchOriginOnce(cacheKey string, r *http.Request) (int64, s
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= 400 {
+	// Only a 200 or 206 carries object bytes. Anything else (a 304 for a
+	// conditional request, a redirect, an error) is returned to its requester
+	// verbatim and never stored as the URL's cached body.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		// Capture the body up to a generous cap. S3 error envelopes are
 		// typically <1 KiB; the cap is just a guard against a misbehaving
 		// origin streaming forever. The 60s context above also protects us.

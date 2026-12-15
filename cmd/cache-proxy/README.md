@@ -256,8 +256,11 @@ everything else keeps behaving exactly as it does with block mode off:
 | Absolute `Range: bytes=start-end` on a cacheable bucket `GET` | Block-aligned |
 | Suffix range (`bytes=-N`), open-ended (`bytes=N-`), multi-range, or missing `Range` | Legacy exact-range path |
 | Non-`GET` (`HEAD`, `PUT`, ...) | Passthrough (never cached), unchanged |
+| `GET` with more than one `Range` header line | Passthrough (never cached) |
 | Non-bucket `GET` (`CACHE_HOST_SUFFIXES` doesn't match) | Passthrough, unchanged |
 | `CACHE_BLOCK_SIZE_BYTES` or `CACHE_BLOCK_MAX_SPAN_BLOCKS` misconfigured (≤ 0) | Legacy exact-range path |
+
+On either path, only a `200` or `206` origin response is stored. Any other status, such as a `304` for a conditional request, is returned to its requester and never cached.
 | Requested block span cannot fit in the configured cache capacity | Legacy exact-range path |
 
 Origin `206 Partial Content` responses are accepted only when their

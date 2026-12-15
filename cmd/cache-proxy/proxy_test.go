@@ -1681,3 +1681,69 @@ func TestForwardLegacyModeAllowsAllHosts(t *testing.T) {
 		t.Fatalf("origin calls = %d, want 1", got)
 	}
 }
+
+// TestHandleProxyCachesOnlyObjectResponses: only a 200 or 206 carries object
+// bytes. A 304 for a conditional request must be returned to its requester
+// and never stored as the URL's cached body.
+func TestHandleProxyCachesOnlyObjectResponses(t *testing.T) {
+	for _, status := range []int{http.StatusNotModified} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			proxy := newTestProxy(t)
+			var calls atomic.Int32
+			_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					w.WriteHeader(status)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("0123456789"))
+			})
+			target := originURL + "/bucket/public/data.parquet"
+			first := http.Header{"Range": []string{"bytes=0-9"}}
+			if status == http.StatusNotModified {
+				first.Set("If-None-Match", `"etag"`)
+			}
+			if rec := doForwardProxyRequest(proxy, http.MethodGet, target, first); rec.Code != status {
+				t.Fatalf("first request: status = %d, want the origin's %d", rec.Code, status)
+			}
+			rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-9"}})
+			if rec.Code != http.StatusPartialContent || rec.Body.String() != "0123456789" {
+				t.Fatalf("plain request: status = %d body = %q, want 206 with the object bytes", rec.Code, rec.Body.String())
+			}
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("origin calls = %d, want 2 (the %d must not be cached)", got, status)
+			}
+		})
+	}
+}
+
+// TestHandleProxyMultipleRangeHeadersBypassCache: with several Range header
+// lines, the cache key and the origin can disagree on which range applies, so
+// such a request is forwarded uncached and cannot fill an entry for a
+// single-range request.
+func TestHandleProxyMultipleRangeHeadersBypassCache(t *testing.T) {
+	body := []byte("0123456789abcdefghij")
+	var calls atomic.Int32
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		ranges := r.Header.Values("Range")
+		r.Header.Set("Range", ranges[len(ranges)-1]) // honor the last one
+		serveSyntheticRanged(w, r, body)
+	})
+	for _, blockMode := range []bool{false, true} {
+		calls.Store(0)
+		proxy := newTestProxy(t)
+		proxy.blockMode = blockMode
+		proxy.blockSize = 8
+		proxy.maxSpanBlocks = 8
+		target := originURL + fmt.Sprintf("/bucket/public/data-%v.parquet", blockMode)
+		doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-9", "bytes=10-19"}})
+		rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-9"}})
+		if rec.Body.String() != "0123456789" {
+			t.Fatalf("block mode %v: body = %q, want 0123456789", blockMode, rec.Body.String())
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("block mode %v: origin calls = %d, want 2", blockMode, got)
+		}
+	}
+}
