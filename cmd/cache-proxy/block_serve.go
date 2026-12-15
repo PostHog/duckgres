@@ -319,6 +319,19 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 			if idx > lastIdx {
 				break
 			}
+			// A short cached block is the object's tail. Clamp to it now, so
+			// a range past EOF does not fetch blocks that cannot exist when
+			// the remembered object size was evicted or lost on restart.
+			if size, ok := p.store.SizeOf(key); ok && size > 0 && size < p.blockSize {
+				objectSize := idx*p.blockSize + size
+				p.rememberObjectSize(scope, urlStr, objectSize)
+				if start >= objectSize {
+					writeRangeNotSatisfiable(w, objectSize)
+					return true
+				}
+				end = min(end, objectSize-1)
+				lastIdx = end / p.blockSize
+			}
 			nLocal++
 			continue
 		}

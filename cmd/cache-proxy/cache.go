@@ -756,6 +756,18 @@ func (c *DiskCache) Has(key string) bool {
 	return ok
 }
 
+// SizeOf returns the committed size of a tracked entry from the in-memory
+// index, without touching it or the filesystem.
+func (c *DiskCache) SizeOf(key string) (int64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.index[key]
+	if !ok {
+		return 0, false
+	}
+	return elem.Value.(*cacheEntry).size, true
+}
+
 // Touch marks a key as most recently used without serving it. HandlePeerHas
 // uses it: a peer /cache/has probe counts as an access, so an entry that is
 // popular with peers is not evicted as "least recently used" while it is in

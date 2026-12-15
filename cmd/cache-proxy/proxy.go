@@ -1040,8 +1040,17 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 	// writes can be large.
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		w.WriteHeader(resp.StatusCode)
-		n, _ := io.Copy(w, resp.Body)
+		n, err := io.Copy(w, resp.Body)
 		span.SetAttributes(attribute.Int64("duckgres.bytes", n))
+		if err != nil {
+			// Headers are committed, so the response can no longer be
+			// retried or replaced. Abort it: returning normally would end a
+			// chunked response cleanly and hand the client a truncated body.
+			span.SetStatus(codes.Error, err.Error())
+			slog.Warn("Forward-proxy body copy failed; aborting response.",
+				"method", r.Method, "url", r.URL.String(), "bytes", n, "error", err)
+			panic(http.ErrAbortHandler)
+		}
 		dur := time.Since(forwardStart)
 		requestDurationSeconds.WithLabelValues("forward", "origin").Observe(dur.Seconds())
 		slog.Info("Forward-proxy served.",

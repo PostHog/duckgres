@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -605,5 +607,84 @@ func TestHandleProxyUnboundCredentialsLargeTerminalError(t *testing.T) {
 	}
 	if rec.Body.Len() != len(body) {
 		t.Fatalf("body length = %d, want %d", rec.Body.Len(), len(body))
+	}
+}
+
+// TestHandleProxyUnboundCredentialsAbortsTruncatedBody: once a bypassed GET
+// has started streaming, an origin that drops the connection mid-body must
+// break the client's response, not end it cleanly with bytes missing.
+func TestHandleProxyUnboundCredentialsAbortsTruncatedBody(t *testing.T) {
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+		_ = buf.Flush()
+		_ = conn.Close()
+	})
+	proxySrv := httptest.NewServer(http.HandlerFunc(newTestProxy(t).HandleProxy))
+	t.Cleanup(proxySrv.Close)
+	proxyURL, _ := neturl.Parse(proxySrv.URL)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+
+	req, _ := http.NewRequest(http.MethodGet, originURL+"/bucket/org-a/data.parquet", nil)
+	req.Header.Set("Range", "bytes=0-99")
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKIASTATIC/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc")
+	resp, err := client.Do(req)
+	if err != nil {
+		return // the response broke before headers, which also signals the failure
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if body, err := io.ReadAll(resp.Body); err == nil {
+		t.Fatalf("client read %q with no error; a truncated origin body must abort the response", body)
+	}
+}
+
+// TestBlockModeWarmTailAfterSizeEviction: a range that starts in the cached
+// tail block and extends past EOF is fully cached. Losing the remembered
+// object size must not send it to the origin.
+func TestBlockModeWarmTailAfterSizeEviction(t *testing.T) {
+	const blockSize = 1024
+	body := make([]byte, 4200)
+	for i := range body {
+		body[i] = byte(i % 251)
+	}
+	var calls atomic.Int32
+	var originDown atomic.Bool
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if originDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		serveSyntheticRanged(w, r, body)
+	})
+	proxy := newTestProxy(t)
+	proxy.blockMode = true
+	proxy.blockSize = blockSize
+	proxy.maxSpanBlocks = 8
+	target := originURL + "/bucket/public/data.parquet"
+
+	if rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-4199"}}); rec.Code != http.StatusPartialContent {
+		t.Fatalf("fill: status = %d, want 206", rec.Code)
+	}
+	proxy.objectSizes.Purge()
+	originDown.Store(true)
+	before := calls.Load()
+
+	rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=4100-6000"}})
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("warm tail read: status = %d, want 206 from cache", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Range"); got != "bytes 4100-4199/4200" {
+		t.Errorf("Content-Range = %q, want bytes 4100-4199/4200", got)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), body[4100:]) {
+		t.Errorf("body mismatch: got %d bytes", rec.Body.Len())
+	}
+	if got := calls.Load() - before; got != 0 {
+		t.Errorf("origin calls = %d, want 0", got)
 	}
 }
