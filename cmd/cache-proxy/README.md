@@ -197,7 +197,8 @@ where tenants share a bucket with per-org path prefixes:
   that cannot present a tenant's session token misses that tenant's entries,
   local or from a peer, and goes to the origin, where S3 authorization
   applies. Requests without an `Authorization` header share the empty-scope
-  namespace, which only objects the origin serves anonymously can populate.
+  namespace. Entries there come from anonymous reads or from presigned URLs,
+  whose signature is part of the URL and therefore of the key.
   Any other signed request (long-term keys without a session token, SigV2, a
   malformed or repeated header) is forwarded verbatim and never cached, so the
   origin authorizes it every time; a warehouse configured with long-term

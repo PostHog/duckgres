@@ -17,11 +17,12 @@ import (
 // next to a garbage signature would otherwise be served that tenant's warm
 // entries without S3 ever checking it. The STS session token does qualify:
 // it is part of the credential secret, unique per issued credential set, and
-// sent with every request signed by temporary credentials, which is how the
-// managed warehouse brokers S3 access to workers.
+// sent with every request signed by temporary credentials, such as those the
+// control plane brokers through STS AssumeRole.
 //
 //   - No Authorization header: the shared public namespace (""), cacheable.
-//     Only an object the origin serves anonymously can populate it.
+//     An entry there comes from an anonymous read, or from a presigned URL
+//     whose signature is part of the URL and therefore of the cache key.
 //   - SigV4 with a single non-empty X-Amz-Security-Token: a digest of the
 //     access key ID and the session token, cacheable. A request missing the
 //     token misses and goes to the origin, where S3 authorization applies.
