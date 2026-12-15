@@ -405,11 +405,12 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		p.forward(w, r)
 		return
 	}
-	// The cache key is URL + first Range line. A request whose response
-	// may not be exactly those bytes is never cached: several Range lines
-	// (the origin may honor another), or a conditional header (the origin
+	// The cache key is URL + Range. A request whose response cannot be
+	// checked against that key is never cached: several Range lines (the
+	// origin may honor another), a Range other than one absolute span
+	// (suffix, open-ended, multi-range), or a conditional header (the origin
 	// may answer 304, or a full 200 for a failed If-Range).
-	if len(r.Header.Values("Range")) > 1 || hasConditionalHeader(r) {
+	if !cacheableRange(r) || hasConditionalHeader(r) {
 		p.forward(w, r)
 		return
 	}
@@ -709,7 +710,21 @@ func (p *CacheProxy) fetchOriginOnce(cacheKey string, r *http.Request) (int64, s
 	if want := expectedCacheStatus(r); resp.StatusCode != want {
 		return 0, "", fmt.Errorf("origin answered %d where %d was expected: refusing to cache a response that does not match its key", resp.StatusCode, want)
 	}
-	size, err := p.store.PutStream(cacheKey, resp.Body)
+	body := io.Reader(resp.Body)
+	if start, end, ok := parseAbsoluteRange(r.Header.Get("Range")); ok {
+		// Like fetchOriginSpan: the 206 must cover exactly the requested
+		// span (clamped at EOF), and exactly that many bytes are stored.
+		gotStart, gotEnd, objectSize, ok := parsePartialContentRange(resp.Header.Get("Content-Range"))
+		if !ok || gotStart != start || gotEnd != min(end, objectSize-1) {
+			return 0, "", fmt.Errorf("origin returned Content-Range %q for requested bytes %d-%d: refusing to cache", resp.Header.Get("Content-Range"), start, end)
+		}
+		want := gotEnd - gotStart + 1
+		if resp.ContentLength >= 0 && resp.ContentLength != want {
+			return 0, "", fmt.Errorf("origin Content-Length %d does not match Content-Range length %d", resp.ContentLength, want)
+		}
+		body = &exactLengthReader{r: resp.Body, remaining: want}
+	}
+	size, err := p.store.PutStream(cacheKey, body)
 	if err != nil {
 		return 0, "", err
 	}
@@ -1148,12 +1163,27 @@ func expectedCacheStatus(r *http.Request) int {
 	return http.StatusOK
 }
 
-// hasConditionalHeader reports whether r carries an HTTP precondition.
+// hasConditionalHeader reports whether r carries an HTTP precondition field,
+// whatever its lines contain: an empty first line can precede a real one.
 func hasConditionalHeader(r *http.Request) bool {
 	for _, h := range []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range"} {
-		if r.Header.Get(h) != "" {
+		if len(r.Header.Values(h)) > 0 {
 			return true
 		}
 	}
 	return false
+}
+
+// cacheableRange reports whether r's Range, if any, is a single absolute
+// span whose response the cache can validate.
+func cacheableRange(r *http.Request) bool {
+	ranges := r.Header.Values("Range")
+	if len(ranges) == 0 {
+		return true
+	}
+	if len(ranges) > 1 {
+		return false
+	}
+	_, _, ok := parseAbsoluteRange(ranges[0])
+	return ok
 }

@@ -254,9 +254,9 @@ everything else keeps behaving exactly as it does with block mode off:
 | Request shape | Path |
 | --- | --- |
 | Absolute `Range: bytes=start-end` on a cacheable bucket `GET` | Block-aligned |
-| Suffix range (`bytes=-N`), open-ended (`bytes=N-`), multi-range, or missing `Range` | Legacy exact-range path |
+| Missing `Range` | Legacy exact-range path |
 | Non-`GET` (`HEAD`, `PUT`, ...) | Passthrough (never cached), unchanged |
-| `GET` with more than one `Range` header line, or a conditional header (`If-None-Match`, `If-Range`, ...) | Passthrough (never cached) |
+| `GET` with more than one `Range` header line, a `Range` other than one absolute span, or a conditional header (`If-None-Match`, `If-Range`, ...) | Passthrough (never cached) |
 | Non-bucket `GET` (`CACHE_HOST_SUFFIXES` doesn't match) | Passthrough, unchanged |
 | `CACHE_BLOCK_SIZE_BYTES` or `CACHE_BLOCK_MAX_SPAN_BLOCKS` misconfigured (≤ 0) | Legacy exact-range path |
 | Requested block span cannot fit in the configured cache capacity | Legacy exact-range path |
@@ -269,9 +269,10 @@ beyond EOF. Before a `206` response is committed, every required cache block is
 opened so LRU eviction cannot truncate an in-progress assembled response.
 
 On the exact-range path, a body is stored only when its status matches the
-request: `206` for a ranged `GET`, `200` otherwise. A mismatched success, such
-as a `200` carrying the whole object for a ranged request, fails with `502`
-and is never cached, matching the block path. Error statuses (`4xx`, `5xx`)
+request: `206` for a ranged `GET`, `200` otherwise. A ranged `206` must also
+carry a `Content-Range` for exactly the requested span (clamped at the object
+size), and exactly that many bytes are stored. A mismatched success fails
+with `502` and is never cached, matching the block path. Error statuses (`4xx`, `5xx`)
 are returned to the requester verbatim.
 
 ## Tracing
