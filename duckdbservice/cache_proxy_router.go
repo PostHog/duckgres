@@ -118,7 +118,9 @@ func newCacheProxyRouterWithTransport(cacheAddr string, directUseTLS bool, cfg c
 		cacheClient:  &http.Client{Transport: newCacheProxyTransport(cacheURL, cfg, nil)},
 		// Never inherit HTTP_PROXY here: bypass must not accidentally route back
 		// through another proxy when the node-local cache daemon is unhealthy.
-		directClient: &http.Client{Transport: newCacheProxyTransport(nil, cfg, directPolicy)},
+		// The direct path signs nothing itself, so it must not carry the
+		// caller's S3 credentials to whatever host a redirect names.
+		directClient: &http.Client{Transport: newCacheProxyTransport(nil, cfg, directPolicy), CheckRedirect: egress.CheckRedirect},
 		directPolicy: directPolicy,
 		mode:         cacheProxyModeBypassed,
 	}
@@ -309,7 +311,13 @@ func copyProxyResponse(w http.ResponseWriter, resp *http.Response) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		// Headers are committed, so the response can no longer be replaced.
+		// Abort it: returning normally would end a chunked response cleanly
+		// and hand DuckDB a truncated body as if it were complete.
+		slog.Warn("Cache proxy router body copy failed; aborting response.", "host", resp.Request.URL.Host, "path", resp.Request.URL.Path, "error", err)
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func isHopByHopHeader(key string) bool {

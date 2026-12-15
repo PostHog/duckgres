@@ -318,7 +318,7 @@ func (c *DiskCache) pruneStartupSpool(ctx context.Context, path string) error {
 		deleted, err := c.removeCommittedFile(entryPath, cacheEvictionPhaseStartup, cacheEvictionReasonEntry)
 		if err != nil {
 			cacheStartupHardPruneFailuresTotal.Inc()
-			return fmt.Errorf("remove hard-prune candidate %s: %w", key, err)
+			return fmt.Errorf("remove hard-prune candidate %s: %w", keyRef(key), err)
 		}
 		if !deleted {
 			cacheStartupHardPrunePreservedTotal.Inc()

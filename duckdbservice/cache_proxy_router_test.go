@@ -296,3 +296,95 @@ func TestCacheProxySupervisorBypassesRuntimeLossAndRecovers(t *testing.T) {
 		t.Fatal("cache-proxy supervisor did not stop")
 	}
 }
+
+// When the node cache aborts a response after streaming part of it, as it
+// does when its origin disconnects mid-body, the router must abort DuckDB's
+// response too. Finishing it normally would end a chunked 206 cleanly with
+// bytes missing.
+func TestCacheProxyRouterAbortsTruncatedCacheResponse(t *testing.T) {
+	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	defer cache.Close()
+	cacheURL, err := url.Parse(cache.URL)
+	if err != nil {
+		t.Fatalf("parse cache URL: %v", err)
+	}
+
+	router := newCacheProxyRouter(cacheURL.Host, false)
+	router.setMode(cacheProxyModeCached)
+	proxy := httptest.NewServer(router)
+	defer proxy.Close()
+	proxyURL, _ := url.Parse(proxy.URL)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	resp, err := client.Get("http://s3.example.invalid/warehouse/file.parquet")
+	if err != nil {
+		return // the response broke before headers, which also signals the failure
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if body, err := io.ReadAll(resp.Body); err == nil {
+		t.Fatalf("client read %q with no error; a truncated cache response must abort", body)
+	}
+}
+
+// TestCacheProxyRouterDirectRedirectDropsCredentials: while the router bypasses
+// the node cache it talks to S3 itself, so a redirect to another origin must
+// not carry the caller's S3 credentials, SSE-C key, or presigned URL.
+func TestCacheProxyRouterDirectRedirectDropsCredentials(t *testing.T) {
+	credentialHeaders := []string{
+		"Authorization",
+		"X-Amz-Security-Token",
+		"X-Amz-Server-Side-Encryption-Customer-Key",
+	}
+	gotCh := make(chan http.Header, 1)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCh <- r.Header.Clone()
+	}))
+	defer other.Close()
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/moved", http.StatusTemporaryRedirect)
+	}))
+	defer first.Close()
+
+	router := newCacheProxyRouter(closedLocalAddress(t), false)
+	if router.Mode() != cacheProxyModeBypassed {
+		t.Fatalf("router mode = %q, want bypassed", router.Mode())
+	}
+	proxy := httptest.NewServer(router)
+	defer proxy.Close()
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	req, _ := http.NewRequest(http.MethodGet, first.URL+"/bucket/f.parquet?X-Amz-Signature=abc", nil)
+	for _, h := range credentialHeaders {
+		req.Header.Set(h, "secret")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 from the redirect target", resp.StatusCode)
+	}
+	var got http.Header
+	select {
+	case got = <-gotCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("redirect target was not reached")
+	}
+	for _, h := range append(credentialHeaders, "Referer") {
+		if got.Get(h) != "" {
+			t.Errorf("bypassed router forwarded %s across origins", h)
+		}
+	}
+}

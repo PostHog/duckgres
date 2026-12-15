@@ -286,3 +286,179 @@ func TestPeerTransferCancellationStopsPeerWork(t *testing.T) {
 		t.Fatal("canceled peer transfer succeeded")
 	}
 }
+
+// TestTracesOmitCacheKeys: a cache key is the only credential a peer read
+// needs, so no exported span may carry one, in an attribute, the status, or
+// a recorded error that embeds the peer request URL.
+func TestTracesOmitCacheKeys(t *testing.T) {
+	sr := withSpanRecorder(t)
+	proxy := newTestProxy(t)
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		serveSyntheticRanged(w, r, []byte("object-bytes"))
+	})
+	target := originURL + "/bucket/public/data.parquet"
+	if rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-11"}}); rec.Code != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206", rec.Code)
+	}
+	missKey := CacheKey("", target, "bytes=0-11")
+
+	// A peer that refuses the connection makes the transport error embed the
+	// /cache/get URL, and with it the key.
+	closed := httptest.NewServer(http.NotFoundHandler())
+	holder := strings.TrimPrefix(closed.URL, "http://")
+	closed.Close()
+	peerKey := strings.Repeat("ab", 32)
+	if _, ok := peerManagerWith([]string{holder}).FetchFromPeer(context.Background(), holder, peerKey, false, func(r io.Reader) (int64, error) {
+		return io.Copy(io.Discard, r)
+	}); ok {
+		t.Fatal("FetchFromPeer to a closed peer must fail")
+	}
+
+	spans := sr.Ended()
+	if len(spans) == 0 {
+		t.Fatal("no spans recorded")
+	}
+	for _, span := range spans {
+		texts := []string{span.Status().Description}
+		for _, attr := range span.Attributes() {
+			texts = append(texts, attr.Value.String())
+		}
+		for _, event := range span.Events() {
+			for _, attr := range event.Attributes {
+				texts = append(texts, attr.Value.String())
+			}
+		}
+		for _, text := range texts {
+			for _, key := range []string{missKey, peerKey} {
+				if strings.Contains(text, key) {
+					t.Errorf("span %s exports cache key %s in %q", span.Name(), key, text)
+				}
+			}
+		}
+	}
+}
+
+// TestOriginErrorTelemetryOmitsCredentials: an S3 signature error echoes the
+// canonical request, which carries the session token that binds a cache
+// scope. The body still reaches the client, but logs and spans never carry
+// it.
+func TestOriginErrorTelemetryOmitsCredentials(t *testing.T) {
+	const token = "SESSION-TOKEN-ECHOED-BY-S3"
+	errorBody := "<Error><Code>SignatureDoesNotMatch</Code><CanonicalRequest>GET /bucket/f\nx-amz-security-token:" + token + "</CanonicalRequest></Error>"
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(errorBody))
+	})
+	cases := map[string]http.Header{
+		"cached": {
+			"Range":                []string{"bytes=0-9"},
+			"Authorization":        []string{"AWS4-HMAC-SHA256 Credential=ASIAX/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-security-token, Signature=abc"},
+			"X-Amz-Security-Token": []string{token},
+		},
+		"bypassed": {
+			"Range":         []string{"bytes=0-9"},
+			"Authorization": []string{"AWS4-HMAC-SHA256 Credential=AKIAX/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc"},
+		},
+	}
+	for name, h := range cases {
+		for _, blockMode := range []bool{false, true} {
+			sr := withSpanRecorder(t)
+			logs, restore := captureSlog(t)
+			proxy := newTestProxy(t)
+			proxy.blockMode = blockMode
+			proxy.blockSize = 1024
+			proxy.maxSpanBlocks = 8
+			rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/f.parquet", h)
+			restore()
+			if rec.Code != http.StatusForbidden || rec.Body.String() != errorBody {
+				t.Fatalf("%s/block=%v: status = %d body = %q, want the origin's 403 verbatim", name, blockMode, rec.Code, rec.Body.String())
+			}
+			if out := logs.String(); strings.Contains(out, token) {
+				t.Errorf("%s/block=%v: logs contain the session token:\n%s", name, blockMode, out)
+			}
+			for _, span := range sr.Ended() {
+				texts := []string{span.Status().Description}
+				for _, attr := range span.Attributes() {
+					texts = append(texts, attr.Value.String())
+				}
+				for _, event := range span.Events() {
+					for _, attr := range event.Attributes {
+						texts = append(texts, attr.Value.String())
+					}
+				}
+				for _, text := range texts {
+					if strings.Contains(text, token) {
+						t.Errorf("%s/block=%v: span %s exports the session token in %q", name, blockMode, span.Name(), text)
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestTelemetryOmitsPresignedQuery: a presigned URL's query string is a
+// credential. Logs and spans may name the host and path, but never the query,
+// on success or when the origin cannot be reached.
+func TestTelemetryOmitsPresignedQuery(t *testing.T) {
+	const sig = "PRESIGNED-SIGNATURE-VALUE"
+	query := "?X-Amz-Credential=ASIAX&X-Amz-Signature=" + sig
+	_, liveURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		serveSyntheticRanged(w, r, []byte(strings.Repeat("x", 4096)))
+	})
+	closed := httptest.NewServer(http.NotFoundHandler())
+	deadURL := closed.URL
+	closed.Close()
+	// An origin that redirects to a presigned URL the client then fails to
+	// reach puts that hop's URL, not the inbound one, in the error.
+	_, redirectURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, deadURL+"/bucket/other.parquet?X-Amz-Signature="+sig, http.StatusTemporaryRedirect)
+	})
+
+	headers := map[string]http.Header{
+		"cached":   {"Range": []string{"bytes=0-99"}},
+		"bypassed": {"Range": []string{"bytes=0-99"}, "Authorization": []string{"AWS4-HMAC-SHA256 Credential=AKIAX/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc"}},
+	}
+	// A Location the client cannot parse lands in the nested error verbatim.
+	_, badRedirectURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "http://[::1/x?X-Amz-Signature="+sig)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	})
+	// A query byte that %q escapes must not defeat the redaction.
+	_, quoteRedirectURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", deadURL+"/bucket/q.parquet?a=\"b&X-Amz-Signature="+sig)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	})
+	for name, h := range headers {
+		for _, blockMode := range []bool{false, true} {
+			for _, origin := range []string{liveURL, deadURL, redirectURL, badRedirectURL, quoteRedirectURL} {
+				sr := withSpanRecorder(t)
+				logs, restore := captureSlog(t)
+				proxy := newTestProxy(t)
+				proxy.blockMode = blockMode
+				proxy.blockSize = 1024
+				proxy.maxSpanBlocks = 8
+				doForwardProxyRequest(proxy, http.MethodGet, origin+"/bucket/f.parquet"+query, h)
+				restore()
+				if out := logs.String(); strings.Contains(out, sig) {
+					t.Errorf("%s/block=%v/%s: logs contain the presigned signature:\n%s", name, blockMode, origin, out)
+				}
+				for _, span := range sr.Ended() {
+					texts := []string{span.Status().Description}
+					for _, attr := range span.Attributes() {
+						texts = append(texts, attr.Value.String())
+					}
+					for _, event := range span.Events() {
+						for _, attr := range event.Attributes {
+							texts = append(texts, attr.Value.String())
+						}
+					}
+					for _, text := range texts {
+						if strings.Contains(text, sig) {
+							t.Errorf("%s/block=%v/%s: span %s exports the signature in %q", name, blockMode, origin, span.Name(), text)
+						}
+					}
+				}
+			}
+		}
+	}
+}

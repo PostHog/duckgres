@@ -31,7 +31,7 @@ func newOriginClient(pol *egress.Policy, timeout time.Duration) *http.Client {
 	t.Proxy = nil
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: pol.Control}
 	t.DialContext = dialer.DialContext
-	return &http.Client{Timeout: timeout, Transport: t}
+	return &http.Client{Timeout: timeout, Transport: t, CheckRedirect: egress.CheckRedirect}
 }
 
 // newConnectDialer returns the dial function for CONNECT tunnel targets.
@@ -63,7 +63,7 @@ func writeOriginAddressRefusal(w http.ResponseWriter, r *http.Request, path stri
 	}
 	originAddressRefusalsTotal.WithLabelValues(path).Inc()
 	slog.Warn("Forward-proxy origin address refused.",
-		"path", path, "method", r.Method, "url", r.URL.String(), "target", r.Host,
+		"path", path, "method", r.Method, "url", logURL(r.URL), "target", r.Host,
 		"address", oae.Address, "reason", oae.Reason, "client", r.RemoteAddr)
 	http.Error(w, "origin address not allowed", http.StatusForbidden)
 	return true
