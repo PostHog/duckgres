@@ -1,44 +1,95 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
 
 func TestTenantScope(t *testing.T) {
+	const stsAuth = "AWS4-HMAC-SHA256 Credential=ASIAEXAMPLE123/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=abc"
 	cases := []struct {
-		name string
-		auth string
-		want string
+		name          string
+		auth          []string
+		token         []string
+		wantCacheable bool
+		wantPublic    bool // scope must be the shared empty (public) namespace
 	}{
-		{
-			name: "sigv4 header",
-			auth: "AWS4-HMAC-SHA256 Credential=ASIAEXAMPLE123/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=abc",
-			want: "ASIAEXAMPLE123",
-		},
-		{
-			name: "static credentials",
-			auth: "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20260101/eu-west-1/s3/aws4_request, SignedHeaders=host, Signature=def",
-			want: "AKIAEXAMPLE",
-		},
-		{name: "no header", auth: "", want: ""},
-		{name: "not sigv4", auth: "Bearer token", want: ""},
-		{name: "algorithm without credential", auth: "AWS4-HMAC-SHA256 SignedHeaders=host, Signature=abc", want: ""},
-		{name: "credential without scope path", auth: "AWS4-HMAC-SHA256 Credential=ASIAEXAMPLE123", want: ""},
-		{name: "empty access key id", auth: "AWS4-HMAC-SHA256 Credential=/20260101/us-east-1/s3/aws4_request", want: ""},
+		{name: "sts credentials", auth: []string{stsAuth}, token: []string{"TOKEN-A"}, wantCacheable: true},
+		{name: "unsigned", wantCacheable: true, wantPublic: true},
+		// Long-term keys carry no secret the proxy can see, so the access key
+		// ID alone would be a forgeable scope.
+		{name: "static credentials", auth: []string{"AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20260101/eu-west-1/s3/aws4_request, SignedHeaders=host, Signature=def"}},
+		{name: "empty session token", auth: []string{stsAuth}, token: []string{""}},
+		{name: "duplicate session token", auth: []string{stsAuth}, token: []string{"TOKEN-A", "TOKEN-B"}},
+		{name: "duplicate authorization", auth: []string{stsAuth, stsAuth}, token: []string{"TOKEN-A"}},
+		// Authorization headers that are not SigV4 must not land in the
+		// public namespace, where any unsigned request would match them.
+		{name: "sigv2", auth: []string{"AWS AKIAEXAMPLE:c2lnbmF0dXJl"}, token: []string{"TOKEN-A"}},
+		{name: "bearer", auth: []string{"Bearer token"}, token: []string{"TOKEN-A"}},
+		{name: "algorithm without credential", auth: []string{"AWS4-HMAC-SHA256 SignedHeaders=host, Signature=abc"}, token: []string{"TOKEN-A"}},
+		{name: "credential without scope path", auth: []string{"AWS4-HMAC-SHA256 Credential=ASIAEXAMPLE123"}, token: []string{"TOKEN-A"}},
+		{name: "empty access key id", auth: []string{"AWS4-HMAC-SHA256 Credential=/20260101/us-east-1/s3/aws4_request"}, token: []string{"TOKEN-A"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			r := httptest.NewRequest(http.MethodGet, "http://s3/bucket/f", nil)
-			if c.auth != "" {
-				r.Header.Set("Authorization", c.auth)
+			for _, v := range c.auth {
+				r.Header.Add("Authorization", v)
 			}
-			if got := TenantScope(r); got != c.want {
-				t.Errorf("TenantScope(%q) = %q, want %q", c.auth, got, c.want)
+			for _, v := range c.token {
+				r.Header.Add("X-Amz-Security-Token", v)
+			}
+			scope, cacheable := TenantScope(r)
+			if cacheable != c.wantCacheable {
+				t.Fatalf("cacheable = %v, want %v", cacheable, c.wantCacheable)
+			}
+			if !cacheable {
+				return
+			}
+			if (scope == "") != c.wantPublic {
+				t.Fatalf("scope = %q, want public namespace: %v", scope, c.wantPublic)
+			}
+			if strings.Contains(scope, "TOKEN-A") || strings.Contains(scope, "ASIAEXAMPLE123") {
+				t.Fatalf("scope %q must not contain the raw session token or access key ID", scope)
 			}
 		})
+	}
+}
+
+// TestTenantScopeBindsSessionToken: the scope must depend on the session
+// token, a secret, and not only on the access key ID, which is an
+// identifier. A request that copies another tenant's access key ID but
+// cannot present its session token must land in a different scope.
+func TestTenantScopeBindsSessionToken(t *testing.T) {
+	scopeOf := func(akid, token string) string {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "http://s3/bucket/f", nil)
+		r.Header.Set("Authorization", stsHeader(akid))
+		r.Header.Set("X-Amz-Security-Token", token)
+		scope, ok := TenantScope(r)
+		if !ok {
+			t.Fatalf("STS request (%s) must be cacheable", akid)
+		}
+		return scope
+	}
+	victim := scopeOf("ASIAVICTIM", "victim-token")
+	if victim != scopeOf("ASIAVICTIM", "victim-token") {
+		t.Fatal("scope must be deterministic for one credential set")
+	}
+	if victim == scopeOf("ASIAVICTIM", "attacker-token") {
+		t.Fatal("same access key ID with a different session token must not share the victim's scope")
+	}
+	if victim == scopeOf("ASIAOTHER", "victim-token") {
+		t.Fatal("different access key IDs must produce different scopes")
+	}
+	// The field boundary must be unambiguous: moving bytes between the access
+	// key ID and the token must not reproduce the scope.
+	if scopeOf("ASIAAB", "C") == scopeOf("ASIAA", "BC") {
+		t.Fatal("access key ID / token boundary must be unambiguous")
 	}
 }
 
@@ -73,14 +124,46 @@ func TestCacheKeyTenantScope(t *testing.T) {
 	}
 }
 
-func sigv4Header(accessKeyID string) string {
-	return "AWS4-HMAC-SHA256 Credential=" + accessKeyID + "/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=abc"
+func stsHeader(accessKeyID string) string {
+	return "AWS4-HMAC-SHA256 Credential=" + accessKeyID + "/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=abc"
+}
+
+// stsRequestHeaders returns the headers DuckDB sends for an S3 GET signed with
+// STS credentials. An empty token omits X-Amz-Security-Token.
+func stsRequestHeaders(accessKeyID, token, rangeHeader string) http.Header {
+	h := http.Header{"Range": []string{rangeHeader}}
+	if accessKeyID != "" {
+		h.Set("Authorization", stsHeader(accessKeyID))
+	}
+	if token != "" {
+		h.Set("X-Amz-Security-Token", token)
+	}
+	return h
+}
+
+// newAuthorizingOrigin returns an origin that, like S3, serves the object only
+// to the credential set it trusts (accessKeyID + sessionToken) and answers
+// 403 to everything else, including a request that reuses the access key ID
+// with a forged signature but cannot present the session token.
+func newAuthorizingOrigin(t *testing.T, accessKeyID, sessionToken string, body []byte) (*atomic.Int32, string) {
+	t.Helper()
+	var calls atomic.Int32
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Authorization") != stsHeader(accessKeyID) || r.Header.Get("X-Amz-Security-Token") != sessionToken {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("<Error><Code>AccessDenied</Code></Error>"))
+			return
+		}
+		serveSyntheticRanged(w, r, body)
+	})
+	return &calls, originURL
 }
 
 // TestHandleProxyTenantIsolation: a warm cache entry for tenant A must never
-// be served to tenant B. Same URL, same Range, different SigV4 access key
-// IDs: B's request must MISS and hit the origin, not receive A's bytes from
-// cache.
+// be served to tenant B. Same URL, same Range, different STS credentials:
+// B's request must MISS and hit the origin, not receive A's bytes from cache.
 func TestHandleProxyTenantIsolation(t *testing.T) {
 	proxy := newTestProxy(t)
 
@@ -94,13 +177,11 @@ func TestHandleProxyTenantIsolation(t *testing.T) {
 
 	target := originURL + "/bucket/org-a/data.parquet"
 	rangeHeader := "bytes=0-24"
+	tenantA := stsRequestHeaders("ASIATENANTAAAAA", "token-a", rangeHeader)
+	tenantB := stsRequestHeaders("ASIATENANTBBBBB", "token-b", rangeHeader)
 
 	// Tenant A warms the cache.
-	rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{
-		"Range":         []string{rangeHeader},
-		"Authorization": []string{sigv4Header("ASIATENANTAAAAA")},
-	})
-	if rec.Code != http.StatusPartialContent {
+	if rec := doForwardProxyRequest(proxy, http.MethodGet, target, tenantA); rec.Code != http.StatusPartialContent {
 		t.Fatalf("tenant A: status = %d, want 206", rec.Code)
 	}
 	if got := originCalls.Load(); got != 1 {
@@ -108,11 +189,7 @@ func TestHandleProxyTenantIsolation(t *testing.T) {
 	}
 
 	// Tenant A again: cache hit, no origin call.
-	rec = doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{
-		"Range":         []string{rangeHeader},
-		"Authorization": []string{sigv4Header("ASIATENANTAAAAA")},
-	})
-	if rec.Code != http.StatusPartialContent {
+	if rec := doForwardProxyRequest(proxy, http.MethodGet, target, tenantA); rec.Code != http.StatusPartialContent {
 		t.Fatalf("tenant A repeat: status = %d, want 206", rec.Code)
 	}
 	if got := originCalls.Load(); got != 1 {
@@ -121,11 +198,7 @@ func TestHandleProxyTenantIsolation(t *testing.T) {
 
 	// Tenant B requests the same URL+range. It must MISS and go to origin —
 	// under no circumstances may it be served tenant A's cached entry.
-	rec = doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{
-		"Range":         []string{rangeHeader},
-		"Authorization": []string{sigv4Header("ASIATENANTBBBBB")},
-	})
-	if rec.Code != http.StatusPartialContent {
+	if rec := doForwardProxyRequest(proxy, http.MethodGet, target, tenantB); rec.Code != http.StatusPartialContent {
 		t.Fatalf("tenant B: status = %d, want 206", rec.Code)
 	}
 	if got := originCalls.Load(); got != 2 {
@@ -134,13 +207,9 @@ func TestHandleProxyTenantIsolation(t *testing.T) {
 
 	// Both tenants now hold independent entries: a repeat from each hits its
 	// own namespace and the origin sees no further calls.
-	for _, akid := range []string{"ASIATENANTAAAAA", "ASIATENANTBBBBB"} {
-		rec = doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{
-			"Range":         []string{rangeHeader},
-			"Authorization": []string{sigv4Header(akid)},
-		})
-		if rec.Code != http.StatusPartialContent {
-			t.Fatalf("%s repeat: status = %d, want 206", akid, rec.Code)
+	for name, h := range map[string]http.Header{"A": tenantA, "B": tenantB} {
+		if rec := doForwardProxyRequest(proxy, http.MethodGet, target, h); rec.Code != http.StatusPartialContent {
+			t.Fatalf("tenant %s repeat: status = %d, want 206", name, rec.Code)
 		}
 	}
 	if got := originCalls.Load(); got != 2 {
@@ -148,7 +217,114 @@ func TestHandleProxyTenantIsolation(t *testing.T) {
 	}
 }
 
-// TestHandleProxyUnsignedRequestsShareCache: requests without a SigV4
+// TestHandleProxyForgedAccessKeyIDMisses is the regression test for serving a
+// warm entry to a request that only copies the victim's access key ID. The
+// attacker signs with garbage and either omits the session token or sends one
+// of its own. Each attempt must reach the origin, which denies it, and the
+// attacker must receive the origin's 403, never the victim's cached bytes.
+func TestHandleProxyForgedAccessKeyIDMisses(t *testing.T) {
+	for _, blockMode := range []bool{false, true} {
+		name := "legacy"
+		if blockMode {
+			name = "block"
+		}
+		t.Run(name, func(t *testing.T) {
+			const blockSize = 1024
+			secret := []byte(strings.Repeat("victim-secret-", 300))
+			calls, originURL := newAuthorizingOrigin(t, "ASIAVICTIM", "victim-token", secret)
+			proxy := newTestProxy(t)
+			proxy.blockMode = blockMode
+			proxy.blockSize = blockSize
+			proxy.maxSpanBlocks = 8
+
+			target := originURL + "/bucket/org-victim/data.parquet"
+			const rangeHeader = "bytes=0-2047"
+
+			rec := doForwardProxyRequest(proxy, http.MethodGet, target, stsRequestHeaders("ASIAVICTIM", "victim-token", rangeHeader))
+			if rec.Code != http.StatusPartialContent {
+				t.Fatalf("victim: status = %d, want 206 (body: %s)", rec.Code, rec.Body.String())
+			}
+			rec = doForwardProxyRequest(proxy, http.MethodGet, target, stsRequestHeaders("ASIAVICTIM", "victim-token", rangeHeader))
+			if rec.Code != http.StatusPartialContent {
+				t.Fatalf("victim repeat: status = %d, want 206", rec.Code)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("origin calls after victim warm-up = %d, want 1 (repeat must be a cache hit)", got)
+			}
+
+			forged := map[string]http.Header{
+				"no session token":       stsRequestHeaders("ASIAVICTIM", "", rangeHeader),
+				"attacker session token": stsRequestHeaders("ASIAVICTIM", "attacker-token", rangeHeader),
+			}
+			want := calls.Load()
+			for attempt, h := range forged {
+				rec := doForwardProxyRequest(proxy, http.MethodGet, target, h)
+				want++
+				body, _ := io.ReadAll(rec.Body)
+				if rec.Code != http.StatusForbidden {
+					t.Errorf("%s: status = %d, want origin's 403", attempt, rec.Code)
+				}
+				if strings.Contains(string(body), "victim-secret") {
+					t.Errorf("%s: received the victim's cached bytes", attempt)
+				}
+				if got := calls.Load(); got != want {
+					t.Errorf("%s: origin calls = %d, want %d (forged request must reach the origin)", attempt, got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestHandleProxyUnboundCredentialsBypassCache: a signed request the proxy
+// cannot bind to a secret (long-term keys without a session token, SigV2, or
+// any other Authorization scheme) is forwarded to the origin on every request
+// and never cached, so it can neither be served from nor populate an entry
+// that another request could match.
+func TestHandleProxyUnboundCredentialsBypassCache(t *testing.T) {
+	cases := map[string]string{
+		"static sigv4": "AWS4-HMAC-SHA256 Credential=AKIASTATIC/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc",
+		"sigv2":        "AWS AKIASTATIC:c2lnbmF0dXJl",
+	}
+	for name, auth := range cases {
+		t.Run(name, func(t *testing.T) {
+			proxy := newTestProxy(t)
+			var calls atomic.Int32
+			_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Header.Get("Authorization") != auth {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write([]byte("private-bytes"))
+			})
+			target := originURL + "/bucket/org-a/data.parquet"
+			signed := http.Header{"Range": []string{"bytes=0-12"}, "Authorization": []string{auth}}
+
+			for i := 1; i <= 2; i++ {
+				rec := doForwardProxyRequest(proxy, http.MethodGet, target, signed)
+				if rec.Code != http.StatusPartialContent || rec.Body.String() != "private-bytes" {
+					t.Fatalf("signed request %d: status = %d body = %q, want origin's 206 private-bytes", i, rec.Code, rec.Body.String())
+				}
+				if got := calls.Load(); got != int32(i) {
+					t.Fatalf("origin calls after signed request %d = %d, want %d (must not be cached)", i, got, i)
+				}
+			}
+
+			// An unsigned request for the same URL must not find the signed
+			// response in the public namespace.
+			rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-12"}})
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("unsigned request: status = %d, want origin's 403", rec.Code)
+			}
+			if got := calls.Load(); got != 3 {
+				t.Fatalf("origin calls after unsigned request = %d, want 3", got)
+			}
+		})
+	}
+}
+
+// TestHandleProxyUnsignedRequestsShareCache: requests without an
 // Authorization header share one cache namespace (correct for public
 // objects).
 func TestHandleProxyUnsignedRequestsShareCache(t *testing.T) {
@@ -195,22 +371,18 @@ func TestBlockModeTenantIsolation(t *testing.T) {
 	p.blockMode = true
 	target := origin.URL + "/bucket/org-a/f.parquet"
 
-	get := func(akid string) *httptest.ResponseRecorder {
-		headers := http.Header{"Range": []string{"bytes=0-2047"}}
-		if akid != "" {
-			headers.Set("Authorization", sigv4Header(akid))
-		}
-		return doForwardProxyRequest(p, http.MethodGet, target, headers)
+	get := func(akid, token string) *httptest.ResponseRecorder {
+		return doForwardProxyRequest(p, http.MethodGet, target, stsRequestHeaders(akid, token, "bytes=0-2047"))
 	}
 
-	if rec := get("ASIATENANTAAAAA"); rec.Code != http.StatusPartialContent {
+	if rec := get("ASIATENANTAAAAA", "token-a"); rec.Code != http.StatusPartialContent {
 		t.Fatalf("tenant A: status = %d, want 206 (body: %s)", rec.Code, rec.Body.String())
 	}
 	if got := originCalls.Load(); got != 1 {
 		t.Fatalf("origin calls after tenant A = %d, want 1", got)
 	}
 	// Tenant A repeat: warm hit, no origin call.
-	if rec := get("ASIATENANTAAAAA"); rec.Code != http.StatusPartialContent {
+	if rec := get("ASIATENANTAAAAA", "token-a"); rec.Code != http.StatusPartialContent {
 		t.Fatalf("tenant A repeat: status = %d, want 206", rec.Code)
 	}
 	if got := originCalls.Load(); got != 1 {
@@ -218,13 +390,13 @@ func TestBlockModeTenantIsolation(t *testing.T) {
 	}
 	// Tenant B: same URL, same range, same blocks — but a different scope, so
 	// it must fetch from the origin rather than adopt A's cached blocks.
-	if rec := get("ASIATENANTBBBBB"); rec.Code != http.StatusPartialContent {
+	if rec := get("ASIATENANTBBBBB", "token-b"); rec.Code != http.StatusPartialContent {
 		t.Fatalf("tenant B: status = %d, want 206", rec.Code)
 	}
 	if got := originCalls.Load(); got != 2 {
 		t.Fatalf("origin calls after tenant B = %d, want 2 (B must miss A's blocks)", got)
 	}
-	if rec := get("ASIATENANTBBBBB"); rec.Code != http.StatusPartialContent {
+	if rec := get("ASIATENANTBBBBB", "token-b"); rec.Code != http.StatusPartialContent {
 		t.Fatalf("tenant B repeat: status = %d, want 206", rec.Code)
 	}
 	if got := originCalls.Load(); got != 2 {

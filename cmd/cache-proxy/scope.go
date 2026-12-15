@@ -1,24 +1,64 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"strings"
 )
 
-// TenantScope extracts the stable, non-secret tenant dimension of a request:
-// the access key ID from the SigV4 Authorization header
-// ("AWS4-HMAC-SHA256 Credential=<ACCESS_KEY_ID>/<date>/<region>/s3/aws4_request, ...").
-// STS access key IDs are unique per issued credential set, so the ID
-// separates tenants that share a bucket with per-org path prefixes. Cache
-// keys mix in this scope, so a warm entry for one tenant is never served to
-// a request signed by another tenant's credentials.
+// TenantScope derives the cache namespace of a request and reports whether
+// the request may use the cache at all.
 //
-// A request without a parseable SigV4 header gets the empty scope. Unsigned
-// requests therefore share one cache namespace, which is correct for public
-// objects. The scope is an identifier, not a secret: the secret access key
-// and the signature never enter the cache key.
-func TenantScope(r *http.Request) string {
-	auth := r.Header.Get("Authorization")
+// The proxy cannot verify a SigV4 signature: it never holds the secret key.
+// The scope must therefore be bound to something the requester can only
+// present if it holds the credentials. The access key ID alone does not
+// qualify: it is an identifier, and a request that copies another tenant's ID
+// next to a garbage signature would otherwise be served that tenant's warm
+// entries without S3 ever checking it. The STS session token does qualify:
+// it is part of the credential secret, unique per issued credential set, and
+// sent with every request signed by temporary credentials, which is how the
+// managed warehouse brokers S3 access to workers.
+//
+//   - No Authorization header: the shared public namespace (""), cacheable.
+//     Only an object the origin serves anonymously can populate it.
+//   - SigV4 with a single non-empty X-Amz-Security-Token: a digest of the
+//     access key ID and the session token, cacheable. A request missing the
+//     token misses and goes to the origin, where S3 authorization applies.
+//   - Any other Authorization (long-term keys without a session token, SigV2,
+//     malformed or repeated headers): not cacheable. The request is forwarded
+//     verbatim, so it is authorized by the origin every time and never
+//     populates an entry another request could match.
+//
+// The scope is a digest, so neither the session token nor the access key ID
+// appears in cache keys or anywhere else the scope flows.
+func TenantScope(r *http.Request) (scope string, cacheable bool) {
+	auths := r.Header.Values("Authorization")
+	if len(auths) == 0 {
+		return "", true
+	}
+	tokens := r.Header.Values("X-Amz-Security-Token")
+	if len(auths) != 1 || len(tokens) != 1 || tokens[0] == "" {
+		return "", false
+	}
+	accessKeyID := sigV4AccessKeyID(auths[0])
+	if accessKeyID == "" {
+		return "", false
+	}
+	// HTTP header values cannot contain NUL, so the separator keeps the
+	// access key ID / token boundary unambiguous.
+	h := sha256.New()
+	_, _ = h.Write([]byte("sigv4-sts\x00"))
+	_, _ = h.Write([]byte(accessKeyID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(tokens[0]))
+	return hex.EncodeToString(h.Sum(nil)), true
+}
+
+// sigV4AccessKeyID returns the access key ID from a SigV4 Authorization header
+// ("AWS4-HMAC-SHA256 Credential=<ACCESS_KEY_ID>/<date>/<region>/s3/aws4_request, ...")
+// or "" when the header is not SigV4 or carries no access key ID.
+func sigV4AccessKeyID(auth string) string {
 	if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 ") {
 		return ""
 	}
@@ -28,7 +68,7 @@ func TenantScope(r *http.Request) string {
 		return ""
 	}
 	id, _, found := strings.Cut(auth[i+len(marker):], "/")
-	if !found || id == "" {
+	if !found {
 		return ""
 	}
 	return id

@@ -41,9 +41,10 @@ func requestSpanAttrs(r *http.Request) []attribute.KeyValue {
 
 // CacheProxy is a forward HTTP proxy that caches responses on local NVMe.
 // DuckDB httpfs sends each S3 request as a signed plain-HTTP request to the
-// proxy; the proxy caches by tenant scope (SigV4 access key ID) + URL + Range
-// and forwards misses verbatim. The SigV4 signature stays valid because
-// Host/URL are unchanged, so the proxy needs no AWS credentials of its own.
+// proxy; the proxy caches by tenant scope (bound to the STS session token, see
+// TenantScope) + URL + Range and forwards misses verbatim. The SigV4
+// signature stays valid because Host/URL are unchanged, so the proxy needs no
+// AWS credentials of its own.
 type CacheProxy struct {
 	store   *DiskCache
 	peers   *PeerManager
@@ -413,11 +414,16 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The tenant scope is part of every cache key, so an entry written for
+	// one tenant's credentials is never served to a request that cannot
+	// present them. A signed request the proxy cannot bind to a secret is
+	// left entirely to the origin's authorization.
+	scope, cacheable := TenantScope(r)
+	if !cacheable {
+		p.forward(w, r)
+		return
+	}
 	rangeHeader := r.Header.Get("Range")
-	// The tenant scope (SigV4 access key ID) is part of every cache key, so
-	// an entry written for one tenant's credentials is never served to a
-	// request signed by another tenant.
-	scope := TenantScope(r)
 
 	if p.blockMode && p.serveBlockAligned(w, r, rangeHeader, scope) {
 		return
