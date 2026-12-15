@@ -170,7 +170,14 @@ func TestOriginClientRedirectDropsCredentialsAcrossOrigins(t *testing.T) {
 		"X-Amz-Server-Side-Encryption-Customer-Key-Md5",
 	}
 	var got http.Header
+	// The other origin redirects once more within itself: Go rebuilds every
+	// hop from the first request's headers, so the second hop must be
+	// stripped too.
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/moved" {
+			http.Redirect(w, r, "/final", http.StatusTemporaryRedirect)
+			return
+		}
 		got = r.Header.Clone()
 	}))
 	defer other.Close()

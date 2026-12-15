@@ -38,13 +38,15 @@ func newOriginClient(pol *egress.Policy, timeout time.Duration) *http.Client {
 // hold the previous hop's presigned URL), and strips S3 credentials when a
 // redirect leaves the origin. Go's default copies X-Amz-Security-Token and
 // SSE-C keys to any host, and Authorization to other ports of the same host.
+// Go rebuilds every hop from the first request's headers, so each hop is
+// compared with the first request's origin, not the previous hop's.
 func checkOriginRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
 	}
 	req.Header.Del("Referer")
-	prev := via[len(via)-1].URL
-	if strings.EqualFold(req.URL.Scheme, prev.Scheme) && strings.EqualFold(req.URL.Host, prev.Host) {
+	first := via[0].URL
+	if strings.EqualFold(req.URL.Scheme, first.Scheme) && strings.EqualFold(req.URL.Host, first.Host) {
 		return nil
 	}
 	for name := range req.Header {
