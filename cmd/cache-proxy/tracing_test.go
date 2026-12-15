@@ -294,8 +294,7 @@ func TestTracesOmitCacheKeys(t *testing.T) {
 	sr := withSpanRecorder(t)
 	proxy := newTestProxy(t)
 	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("object-bytes"))
+		serveSyntheticRanged(w, r, []byte("object-bytes"))
 	})
 	target := originURL + "/bucket/public/data.parquet"
 	if rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-11"}}); rec.Code != http.StatusPartialContent {

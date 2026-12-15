@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
@@ -186,8 +187,7 @@ func TestHandleProxyTenantIsolation(t *testing.T) {
 	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		originCalls.Add(1)
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("tenant-shared-object-bytes"))
+		serveSyntheticRanged(w, r, []byte("tenant-shared-object-bytes"))
 	})
 
 	target := originURL + "/bucket/org-a/data.parquet"
@@ -353,8 +353,7 @@ func TestHandleProxyUnsignedRequestsShareCache(t *testing.T) {
 	var originCalls atomic.Int32
 	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		originCalls.Add(1)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("public-object-bytes"))
+		serveSyntheticRanged(w, r, []byte("public-object-bytes"))
 	})
 
 	target := originURL + "/bucket/public/data.parquet"
@@ -978,12 +977,16 @@ func TestHandleProxyForwardsUncachedWhileLegacyPurgeRuns(t *testing.T) {
 	for _, blockMode := range []bool{false, true} {
 		body := []byte("0123456789abcdefghij")
 		var calls atomic.Int32
+		lastRange := make(chan string, 4)
 		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
+			lastRange <- r.Header.Get("Range")
 			serveSyntheticRanged(w, r, body)
 		})
 		proxy := newTestProxy(t)
 		proxy.blockMode = blockMode
+		proxy.blockSize = 8
+		proxy.maxSpanBlocks = 8
 		proxy.legacyPurgeRunning.Store(true)
 		h := http.Header{"Range": []string{"bytes=10-19"}}
 		get := func() {
@@ -998,8 +1001,19 @@ func TestHandleProxyForwardsUncachedWhileLegacyPurgeRuns(t *testing.T) {
 		if got := calls.Load(); got != 2 {
 			t.Fatalf("block mode %v: origin calls during purge = %d, want 2 (uncached)", blockMode, got)
 		}
+		<-lastRange
+		<-lastRange
 		proxy.legacyPurgeRunning.Store(false)
 		get()
+		// Block mode fetches the aligned span of blocks 1-2 once the purge
+		// is done; exact-range mode fetches the requested span.
+		wantRange := "bytes=10-19"
+		if blockMode {
+			wantRange = "bytes=8-23"
+		}
+		if got := <-lastRange; got != wantRange {
+			t.Fatalf("block mode %v: first fetch after purge asked for %q, want %q", blockMode, got, wantRange)
+		}
 		get()
 		if got := calls.Load(); got != 3 {
 			t.Fatalf("block mode %v: origin calls after purge = %d, want 3 (cached again)", blockMode, got)
@@ -1038,5 +1052,73 @@ func TestHandleProxyUnboundCredentialsRetryReusesConnection(t *testing.T) {
 	}
 	if got := conns.Load(); got != 1 {
 		t.Fatalf("origin connections = %d, want 1 (retry reuses the connection)", got)
+	}
+}
+
+// TestPurgeLegacyCacheRemovesRetiredGenerations: entries from a retired
+// generation may have been filled from responses that did not match their
+// key, so the purge deletes those directories too and keeps the current one.
+func TestPurgeLegacyCacheRemovesRetiredGenerations(t *testing.T) {
+	root := t.TempDir()
+	key := strings.Repeat("a", 64)
+	for _, dir := range append(append([]string{}, retiredCacheGenerations...), cacheGeneration) {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, dir, key), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removed, err := purgeLegacyCache(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The count drives the completion log, so retired entries are counted.
+	if removed != len(retiredCacheGenerations) {
+		t.Fatalf("removed = %d, want %d (one entry per retired generation)", removed, len(retiredCacheGenerations))
+	}
+	if len(retiredCacheGenerations) == 0 || retiredCacheGenerations[0] != "g2" {
+		t.Fatalf("retired generations = %v, want g2 retired", retiredCacheGenerations)
+	}
+	for _, dir := range retiredCacheGenerations {
+		if _, err := os.Stat(filepath.Join(root, dir)); !os.IsNotExist(err) {
+			t.Errorf("retired generation %s still exists (err=%v)", dir, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, cacheGeneration, key)); err != nil {
+		t.Errorf("current generation entry must survive: %v", err)
+	}
+}
+
+// TestHandleProxyRetryDrainIsTimeBounded: draining a retried error body is
+// best effort, so an origin that stalls mid-body cannot hold up the retry
+// until the origin timeout.
+func TestHandleProxyRetryDrainIsTimeBounded(t *testing.T) {
+	var calls atomic.Int32
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("<Err"))
+			_ = http.NewResponseController(w).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+			}
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	})
+	proxy := newTestProxy(t)
+	h := http.Header{
+		"Authorization": []string{"AWS4-HMAC-SHA256 Credential=AKIASTATIC/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc"},
+	}
+	start := time.Now()
+	rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/org-a/data.parquet", h)
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+		t.Fatalf("status = %d body = %q, want 200 ok after a retry", rec.Code, rec.Body.String())
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("retry took %v; a stalled error body must not delay it", elapsed)
 	}
 }

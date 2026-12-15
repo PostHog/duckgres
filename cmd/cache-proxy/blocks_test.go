@@ -78,3 +78,25 @@ func TestBlockKey(t *testing.T) {
 		t.Fatal("block keys must not collide with legacy keys")
 	}
 }
+
+// TestRangeParsersRejectSignedNumbers: range and Content-Range offsets and
+// lengths are decimal digits only, which strconv.ParseInt alone does not
+// enforce.
+func TestRangeParsersRejectSignedNumbers(t *testing.T) {
+	for _, h := range []string{"bytes +10-19/20", "bytes 10-+19/20", "bytes 10-19/+20"} {
+		if _, _, _, ok := parsePartialContentRange(h); ok {
+			t.Errorf("parsePartialContentRange(%q) accepted a signed number", h)
+		}
+	}
+	if _, ok := parseUnsatisfiedContentRange("bytes */+20"); ok {
+		t.Error("parseUnsatisfiedContentRange accepted a signed length")
+	}
+	for _, h := range []string{"bytes=+10-19", "bytes=10-+19"} {
+		if _, _, ok := parseAbsoluteRange(h); ok {
+			t.Errorf("parseAbsoluteRange(%q) accepted a signed number", h)
+		}
+	}
+	if s, e, c, ok := parsePartialContentRange("bytes 10-19/20"); !ok || s != 10 || e != 19 || c != 20 {
+		t.Errorf("parsePartialContentRange(valid) = %d %d %d %v", s, e, c, ok)
+	}
+}

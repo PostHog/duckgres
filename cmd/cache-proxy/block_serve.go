@@ -25,7 +25,7 @@ var (
 	})
 	blockFallbackTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "cache_proxy_block_fallback_total",
-		Help: "Requests that fell back to the legacy exact-range path, by reason",
+		Help: "Block-mode requests not served from block-aligned entries, by reason. range_shape requests are forwarded uncached; the others fall back to the legacy exact-range path",
 	}, []string{"reason"}) // no_range, range_shape, entry_vanished, config, capacity
 	blockReadsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "cache_proxy_block_reads_total",
@@ -130,7 +130,7 @@ func (p *CacheProxy) fetchOriginSpan(r *http.Request, blockSize, firstIdx, lastI
 
 	if resp.StatusCode >= 400 {
 		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-			if objectSize, ok := parseUnsatisfiedContentRange(resp.Header.Get("Content-Range")); ok {
+			if objectSize, ok := parseUnsatisfiedContentRange(singleContentRange(resp.Header)); ok {
 				p.rememberObjectSize(scope, r.URL.String(), objectSize)
 			}
 		}
@@ -149,9 +149,9 @@ func (p *CacheProxy) fetchOriginSpan(r *http.Request, blockSize, firstIdx, lastI
 	if resp.StatusCode != http.StatusPartialContent {
 		return fmt.Errorf("origin ignored Range (status %d): refusing to cache misaligned blocks", resp.StatusCode)
 	}
-	gotStart, gotEnd, objectSize, ok := parsePartialContentRange(resp.Header.Get("Content-Range"))
+	gotStart, gotEnd, objectSize, ok := parsePartialContentRange(singleContentRange(resp.Header))
 	if !ok {
-		return fmt.Errorf("origin returned invalid Content-Range %q", resp.Header.Get("Content-Range"))
+		return fmt.Errorf("origin returned invalid Content-Range %q", singleContentRange(resp.Header))
 	}
 	wantResponseEnd := min(wantEnd, objectSize-1)
 	if gotStart != wantStart || gotEnd != wantResponseEnd {

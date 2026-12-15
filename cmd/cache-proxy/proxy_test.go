@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 type timeoutNetError struct{}
@@ -156,8 +158,7 @@ func TestHandleProxyGETMissThenHit(t *testing.T) {
 		atomic.AddInt32(&originCalls, 1)
 		traceHeadersReachedOrigin.Store(r.Header.Get("traceparent") != "" || r.Header.Get("tracestate") != "")
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("hello-parquet-bytes"))
+		serveSyntheticRanged(w, r, []byte("hello-parquet-bytes"))
 	})
 
 	// First request: cache miss → origin fetch → cached.
@@ -300,8 +301,7 @@ func TestHandleProxyRetriesOrigin503ThenCachesSuccess(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok-after-retry"))
+		serveSyntheticRanged(w, r, []byte("ok-after-retry"))
 	})
 
 	rec := doForwardProxyRequest(proxy, "GET", originURL+"/bucket/flaky-503.parquet", http.Header{"Range": []string{"bytes=0-13"}})
@@ -371,8 +371,7 @@ func TestHandleProxyOriginFetchMetrics(t *testing.T) {
 			_, _ = w.Write([]byte("retry later"))
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok-after-metric-retry"))
+		serveSyntheticRanged(w, r, []byte("ok-after-metric-retry"))
 	})
 
 	rec := doForwardProxyRequest(proxy, "GET", originURL+"/bucket/metrics.parquet", http.Header{"Range": []string{"bytes=0-20"}})
@@ -494,8 +493,7 @@ func TestHandleProxyOriginFetchInFlightMetricDuringRequest(t *testing.T) {
 	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		close(originStarted)
 		<-releaseOrigin
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
+		serveSyntheticRanged(w, r, []byte("ok"))
 	})
 
 	results := make(chan *httptest.ResponseRecorder, 1)
@@ -638,8 +636,7 @@ func TestHandleProxyMetricsOnlyDoesNotRejectConcurrentOriginMisses(t *testing.T)
 		}
 		atomic.AddInt32(&originCalls, 1)
 		<-releaseOrigin
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
+		serveSyntheticRanged(w, r, []byte(strings.Repeat("ok", 512)))
 	})
 
 	results := make(chan *httptest.ResponseRecorder, requests)
@@ -793,8 +790,7 @@ func TestHandleProxyDoesNotCacheErrorResponses(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok-now"))
+		serveSyntheticRanged(w, r, []byte("ok-now"))
 	})
 
 	rec := doForwardProxyRequest(proxy, "GET", originURL+"/bucket/flaky.parquet", http.Header{"Range": []string{"bytes=0-5"}})
@@ -968,8 +964,7 @@ func TestSingleFlightDedups(t *testing.T) {
 func TestServeBodyContentRange(t *testing.T) {
 	proxy := newTestProxy(t)
 	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("0123456789"))
+		serveSyntheticRanged(w, r, []byte("0123456789"))
 	})
 	rec := doForwardProxyRequest(proxy, "GET", originURL+"/bucket/r", http.Header{"Range": []string{"bytes=0-9"}})
 	if rec.Code != http.StatusPartialContent {
@@ -990,8 +985,7 @@ func TestFetchOriginPreservesSignedHeaders(t *testing.T) {
 	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		gotDate = r.Header.Get("X-Amz-Date")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
+		serveSyntheticRanged(w, r, []byte("ok"))
 	})
 
 	h := http.Header{
@@ -1020,8 +1014,7 @@ func TestServeBodyContentLength(t *testing.T) {
 	proxy := newTestProxy(t)
 	payload := []byte("abcdef")
 	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(payload)
+		serveSyntheticRanged(w, r, payload)
 	})
 	rec := doForwardProxyRequest(proxy, "GET", originURL+"/b/k", http.Header{"Range": []string{"bytes=0-5"}})
 	if rec.Header().Get("Content-Length") != fmt.Sprintf("%d", len(payload)) {
@@ -1685,6 +1678,405 @@ func TestForwardLegacyModeAllowsAllHosts(t *testing.T) {
 	}
 }
 
+// TestHandleProxyConditionalRequestsBypassCache: a conditional request may
+// get a 304 instead of the object, so it is forwarded uncached in both
+// modes: the 304 reaches its requester and never becomes the cached body.
+func TestHandleProxyConditionalRequestsBypassCache(t *testing.T) {
+	for _, blockMode := range []bool{false, true} {
+		var calls atomic.Int32
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.Header.Get("If-None-Match") != "" {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			serveSyntheticRanged(w, r, []byte("0123456789"))
+		})
+		proxy := newTestProxy(t)
+		proxy.blockMode = blockMode
+		proxy.blockSize = 8
+		proxy.maxSpanBlocks = 8
+		target := originURL + "/bucket/public/data.parquet"
+		conditional := http.Header{"Range": []string{"bytes=0-9"}, "If-None-Match": []string{`"etag"`}}
+		if rec := doForwardProxyRequest(proxy, http.MethodGet, target, conditional); rec.Code != http.StatusNotModified {
+			t.Fatalf("block=%v: conditional request: status = %d, want the origin's 304", blockMode, rec.Code)
+		}
+		rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-9"}})
+		if rec.Code != http.StatusPartialContent || rec.Body.String() != "0123456789" {
+			t.Fatalf("block=%v: plain request: status = %d body = %q, want 206 with the object bytes", blockMode, rec.Code, rec.Body.String())
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("block=%v: origin calls = %d, want 2", blockMode, got)
+		}
+	}
+}
+
+// TestHandleProxyRejectsMismatchedSuccess: a 200 carrying the whole object
+// for a ranged request does not match the cache key, so it must not be
+// stored and served to later readers as that range.
+func TestHandleProxyRejectsMismatchedSuccess(t *testing.T) {
+	var calls atomic.Int32
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("0123456789abcdefghij"))
+			return
+		}
+		serveSyntheticRanged(w, r, []byte("0123456789abcdefghij"))
+	})
+	proxy := newTestProxy(t)
+	target := originURL + "/bucket/public/data.parquet"
+	h := http.Header{"Range": []string{"bytes=10-19"}}
+	if rec := doForwardProxyRequest(proxy, http.MethodGet, target, h); rec.Code != http.StatusBadGateway {
+		t.Fatalf("mismatched success: status = %d, want 502", rec.Code)
+	}
+	rec := doForwardProxyRequest(proxy, http.MethodGet, target, h)
+	if rec.Code != http.StatusPartialContent || rec.Body.String() != "abcdefghij" {
+		t.Fatalf("next request: status = %d body = %q, want 206 abcdefghij from the origin", rec.Code, rec.Body.String())
+	}
+}
+
+// TestHandleProxyMultipleRangeHeadersBypassCache: with several Range header
+// lines, the cache key and the origin can disagree on which range applies, so
+// such a request is forwarded uncached and cannot fill an entry for a
+// single-range request.
+func TestHandleProxyMultipleRangeHeadersBypassCache(t *testing.T) {
+	body := []byte("0123456789abcdefghij")
+	var calls atomic.Int32
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		ranges := r.Header.Values("Range")
+		r.Header.Set("Range", ranges[len(ranges)-1]) // honor the last one
+		serveSyntheticRanged(w, r, body)
+	})
+	for _, blockMode := range []bool{false, true} {
+		calls.Store(0)
+		proxy := newTestProxy(t)
+		proxy.blockMode = blockMode
+		proxy.blockSize = 8
+		proxy.maxSpanBlocks = 8
+		target := originURL + fmt.Sprintf("/bucket/public/data-%v.parquet", blockMode)
+		first := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-9", "bytes=10-19"}})
+		if first.Body.String() != "abcdefghij" || first.Header().Get("Content-Range") != "bytes 10-19/20" {
+			t.Fatalf("block mode %v: two-Range request: body = %q Content-Range = %q, want the origin's answer for bytes=10-19", blockMode, first.Body.String(), first.Header().Get("Content-Range"))
+		}
+		rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-9"}})
+		if rec.Body.String() != "0123456789" {
+			t.Fatalf("block mode %v: body = %q, want 0123456789", blockMode, rec.Body.String())
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("block mode %v: origin calls = %d, want 2", blockMode, got)
+		}
+	}
+}
+
+// TestHandleProxyRejectsMisalignedPartialContent: a 206 for the wrong bytes
+// must not be stored under the requested range.
+func TestHandleProxyRejectsMisalignedPartialContent(t *testing.T) {
+	body := []byte("0123456789abcdefghij")
+	var calls atomic.Int32
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Range", "bytes 0-9/20")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(body[:10])
+			return
+		}
+		serveSyntheticRanged(w, r, body)
+	})
+	proxy := newTestProxy(t)
+	target := originURL + "/bucket/public/data.parquet"
+	h := http.Header{"Range": []string{"bytes=10-19"}}
+	if rec := doForwardProxyRequest(proxy, http.MethodGet, target, h); rec.Code != http.StatusBadGateway {
+		t.Fatalf("misaligned 206: status = %d, want 502", rec.Code)
+	}
+	rec := doForwardProxyRequest(proxy, http.MethodGet, target, h)
+	if rec.Code != http.StatusPartialContent || rec.Body.String() != "abcdefghij" {
+		t.Fatalf("next request: status = %d body = %q, want 206 abcdefghij", rec.Code, rec.Body.String())
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("origin calls = %d, want 2", got)
+	}
+}
+
+// TestHandleProxyNonAbsoluteRangesBypassCache: suffix, open-ended, and
+// multi-range requests cannot be checked against the origin's Content-Range
+// the same way, so they are forwarded uncached and unchanged in both cache
+// modes. Block mode still counts them as range_shape fallbacks.
+func TestHandleProxyNonAbsoluteRangesBypassCache(t *testing.T) {
+	for _, blockMode := range []bool{false, true} {
+		for _, rng := range []string{"bytes=-5", "bytes=15-", "bytes=0-1,5-6"} {
+			var calls atomic.Int32
+			var mu sync.Mutex
+			var gotRanges []string
+			_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				mu.Lock()
+				gotRanges = append(gotRanges, strings.Join(r.Header.Values("Range"), "|"))
+				mu.Unlock()
+				w.Header().Set("Content-Range", "bytes 15-19/20")
+				w.Header().Set("X-Origin-Marker", "origin")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write([]byte("fghij"))
+			})
+			proxy := newTestProxy(t)
+			proxy.blockMode = blockMode
+			shapeBefore := testutil.ToFloat64(blockFallbackTotal.WithLabelValues("range_shape"))
+			for i := 0; i < 2; i++ {
+				rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/public/data.parquet", http.Header{"Range": []string{rng}})
+				if rec.Code != http.StatusPartialContent || rec.Body.String() != "fghij" ||
+					rec.Header().Get("Content-Range") != "bytes 15-19/20" || rec.Header().Get("X-Origin-Marker") != "origin" {
+					t.Fatalf("block mode %v, %s: got %d %q headers %v, want the origin's 206 unchanged", blockMode, rng, rec.Code, rec.Body.String(), rec.Header())
+				}
+			}
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("block mode %v, %s: origin calls = %d, want 2 (never cached)", blockMode, rng, got)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, got := range gotRanges {
+				if got != rng {
+					t.Fatalf("block mode %v: origin received Range %q, want %q", blockMode, got, rng)
+				}
+			}
+			wantShape := 0.0
+			if blockMode {
+				wantShape = 2
+			}
+			if got := testutil.ToFloat64(blockFallbackTotal.WithLabelValues("range_shape")) - shapeBefore; got != wantShape {
+				t.Fatalf("block mode %v, %s: range_shape fallbacks = %v, want %v", blockMode, rng, got, wantShape)
+			}
+		}
+	}
+}
+
+// TestHandleProxyCachesPartialContentWithUnknownLength: a 206 may give the
+// object length as "*". It is still cacheable when its span is exactly the
+// requested one.
+func TestHandleProxyCachesPartialContentWithUnknownLength(t *testing.T) {
+	var calls atomic.Int32
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Range", "bytes 10-19/*")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("abcdefghij"))
+	})
+	proxy := newTestProxy(t)
+	h := http.Header{"Range": []string{"bytes=10-19"}}
+	for i := 0; i < 2; i++ {
+		rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/public/data.parquet", h)
+		if rec.Code != http.StatusPartialContent || rec.Body.String() != "abcdefghij" {
+			t.Fatalf("request %d: status = %d body = %q, want 206 abcdefghij", i, rec.Code, rec.Body.String())
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("origin calls = %d, want 1 (second request served from cache)", got)
+	}
+}
+
+// TestHandleProxyRejectsShortenedSpanWithUnknownLength: with an unknown
+// length the proxy cannot tell a clamp at EOF from a short answer, so only
+// the exact requested span is accepted.
+func TestHandleProxyRejectsShortenedSpanWithUnknownLength(t *testing.T) {
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 10-14/*")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("abcde"))
+	})
+	proxy := newTestProxy(t)
+	rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/public/data.parquet", http.Header{"Range": []string{"bytes=10-19"}})
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+}
+
+// TestHandleProxyEmptyFirstConditionalLineBypassesCache: a conditional field
+// counts however its first line reads, so a warm entry is not served where
+// the origin would answer 304.
+func TestHandleProxyEmptyFirstConditionalLineBypassesCache(t *testing.T) {
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		for _, v := range r.Header.Values("If-None-Match") {
+			if v == `"etag"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+		serveSyntheticRanged(w, r, []byte("0123456789"))
+	})
+	proxy := newTestProxy(t)
+	target := originURL + "/bucket/public/data.parquet"
+	if rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-9"}}); rec.Code != http.StatusPartialContent {
+		t.Fatalf("warm-up: status = %d, want 206", rec.Code)
+	}
+	rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-9"}, "If-None-Match": []string{"", `"etag"`}})
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("conditional: status = %d, want the origin's 304", rec.Code)
+	}
+}
+
+// TestHandleProxyClampedRangeHeaders: a range past EOF is clamped by the
+// origin, and the proxy must describe the bytes it actually sends, on the
+// miss and on the hit, never the requested end or the body size as total.
+func TestHandleProxyClampedRangeHeaders(t *testing.T) {
+	body := []byte("0123456789abcdefghij")
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		serveSyntheticRanged(w, r, body)
+	})
+	proxy := newTestProxy(t)
+	target := originURL + "/bucket/public/data.parquet"
+	for _, pass := range []string{"miss", "hit"} {
+		rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=10-25"}})
+		if rec.Code != http.StatusPartialContent || rec.Body.String() != "abcdefghij" {
+			t.Fatalf("%s: status = %d body = %q, want 206 abcdefghij", pass, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Content-Range"); got != "bytes 10-19/*" {
+			t.Fatalf("%s: Content-Range = %q, want bytes 10-19/*", pass, got)
+		}
+	}
+}
+
+// TestHandleProxyRejectsMalformedPartialBody: a chunked 206 that is cut off
+// after the advertised bytes, or that carries extra bytes, is not cached.
+func TestHandleProxyRejectsMalformedPartialBody(t *testing.T) {
+	for name, payload := range map[string]string{
+		"missing terminator": "a\r\n0123456789\r\n",
+		"overlong":           "f\r\n0123456789XXXXX\r\n0\r\n\r\n",
+	} {
+		var calls atomic.Int32
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) > 1 {
+				serveSyntheticRanged(w, r, []byte("0123456789abcdefghij"))
+				return
+			}
+			conn, buf, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_, _ = buf.WriteString("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/20\r\nTransfer-Encoding: chunked\r\n\r\n" + payload)
+			_ = buf.Flush()
+			_ = conn.Close()
+		})
+		proxy := newTestProxy(t)
+		proxy.originRetryMaxAttempts = 1
+		target := originURL + "/bucket/public/data.parquet"
+		h := http.Header{"Range": []string{"bytes=0-9"}}
+		if rec := doForwardProxyRequest(proxy, http.MethodGet, target, h); rec.Code != http.StatusBadGateway {
+			t.Fatalf("%s: status = %d, want 502", name, rec.Code)
+		}
+		rec := doForwardProxyRequest(proxy, http.MethodGet, target, h)
+		if rec.Code != http.StatusPartialContent || rec.Body.String() != "0123456789" || calls.Load() != 2 {
+			t.Fatalf("%s: next request: status = %d body = %q calls = %d, want a fresh 206 from the origin", name, rec.Code, rec.Body.String(), calls.Load())
+		}
+	}
+}
+
+// headerEditingWriter lets an origin handler adjust the response headers
+// serveSyntheticRanged sets, just before they are sent.
+type headerEditingWriter struct {
+	http.ResponseWriter
+	edit func(http.Header)
+}
+
+func (w headerEditingWriter) WriteHeader(code int) {
+	w.edit(w.Header())
+	w.ResponseWriter.WriteHeader(code)
+}
+
+// TestHandleProxyRejectsDuplicateContentRange: a 206 with two Content-Range
+// values does not say which bytes its body holds, so it is never cached,
+// even when the first value matches the request.
+func TestHandleProxyRejectsDuplicateContentRange(t *testing.T) {
+	for _, blockMode := range []bool{false, true} {
+		body := []byte("0123456789abcdefghij")
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			serveSyntheticRanged(headerEditingWriter{w, func(h http.Header) {
+				h.Add("Content-Range", "bytes 0-0/20")
+			}}, r, body)
+		})
+		proxy := newTestProxy(t)
+		proxy.blockMode = blockMode
+		rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/public/data.parquet", http.Header{"Range": []string{"bytes=10-19"}})
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("block mode %v: status = %d body = %q, want 502", blockMode, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// TestHandleProxyAcceptsMixedCaseRangeUnit: range unit names are
+// case-insensitive, so "Bytes" is a valid Content-Range.
+func TestHandleProxyAcceptsMixedCaseRangeUnit(t *testing.T) {
+	for _, blockMode := range []bool{false, true} {
+		body := []byte("0123456789abcdefghij")
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			serveSyntheticRanged(headerEditingWriter{w, func(h http.Header) {
+				if v := h.Get("Content-Range"); v != "" {
+					h.Set("Content-Range", "Bytes"+strings.TrimPrefix(v, "bytes"))
+				}
+			}}, r, body)
+		})
+		proxy := newTestProxy(t)
+		proxy.blockMode = blockMode
+		rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/public/data.parquet", http.Header{"Range": []string{"bytes=10-19"}})
+		if rec.Code != http.StatusPartialContent || rec.Body.String() != "abcdefghij" {
+			t.Fatalf("block mode %v: status = %d body = %q, want 206 abcdefghij", blockMode, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// TestHandleProxyCachesMixedCaseRangeUnit: range unit names are
+// case-insensitive, so "Bytes=10-19" is an absolute range and is cached.
+func TestHandleProxyCachesMixedCaseRangeUnit(t *testing.T) {
+	for _, blockMode := range []bool{false, true} {
+		body := []byte("0123456789abcdefghij")
+		var calls atomic.Int32
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			serveSyntheticRanged(w, r, body)
+		})
+		proxy := newTestProxy(t)
+		proxy.blockMode = blockMode
+		for i := 0; i < 2; i++ {
+			rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/public/data.parquet", http.Header{"Range": []string{"Bytes=10-19"}})
+			if rec.Code != http.StatusPartialContent || rec.Body.String() != "abcdefghij" ||
+				!strings.HasPrefix(rec.Header().Get("Content-Range"), "bytes 10-19/") {
+				t.Fatalf("block mode %v, request %d: got %d %q Content-Range %q, want 206 abcdefghij bytes 10-19/",
+					blockMode, i, rec.Code, rec.Body.String(), rec.Header().Get("Content-Range"))
+			}
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("block mode %v: origin calls = %d, want 1 (second request cached)", blockMode, got)
+		}
+	}
+}
+
+// TestHandleProxyMaxInt64RangeEndIsForwarded: a range ending at the largest
+// int64 leaves no room for span arithmetic, so it is forwarded uncached and
+// the origin's answer reaches the client.
+func TestHandleProxyMaxInt64RangeEndIsForwarded(t *testing.T) {
+	const rng = "bytes=9223372036854775806-9223372036854775807"
+	for _, blockMode := range []bool{false, true} {
+		var calls atomic.Int32
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Range", "bytes 9223372036854775806-9223372036854775807/*")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("xy"))
+		})
+		proxy := newTestProxy(t)
+		proxy.blockMode = blockMode
+		for i := 0; i < 2; i++ {
+			rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/public/data.parquet", http.Header{"Range": []string{rng}})
+			if rec.Code != http.StatusPartialContent || rec.Body.String() != "xy" {
+				t.Fatalf("block mode %v: got %d %q, want the origin's 206 xy", blockMode, rec.Code, rec.Body.String())
+			}
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("block mode %v: origin calls = %d, want 2 (never cached)", blockMode, got)
+		}
+	}
+}
+
 // TestForwardUncachedTruncatedErrorBodyDropsOriginHeaders: when the origin's
 // error body breaks before any byte is sent, the proxy answers with its own
 // plain-text 502. The origin's headers must not leak onto it: a stale
@@ -1705,5 +2097,85 @@ func TestForwardUncachedTruncatedErrorBodyDropsOriginHeaders(t *testing.T) {
 	}
 	if v := rec.Header().Get("Content-Encoding"); v != "" {
 		t.Errorf("502 carries origin Content-Encoding %q", v)
+	}
+}
+
+// TestHandleProxyNonAbsoluteRangeBypassRetriesAndAborts: a range the cache
+// cannot key is forwarded uncached through the same path as other bypassed
+// reads. A transient 503 is retried, and a body that breaks mid-stream breaks
+// the client's response instead of ending it cleanly.
+func TestHandleProxyNonAbsoluteRangeBypassRetriesAndAborts(t *testing.T) {
+	for _, rng := range []string{"bytes=-5", "bytes=15-"} {
+		var calls atomic.Int32
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("<Error><Code>SlowDown</Code></Error>"))
+				return
+			}
+			w.Header().Set("Content-Range", "bytes 15-19/20")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("fghij"))
+		})
+		rec := doForwardProxyRequest(newTestProxy(t), http.MethodGet, originURL+"/bucket/public/data.parquet", http.Header{"Range": []string{rng}})
+		if rec.Code != http.StatusPartialContent || rec.Body.String() != "fghij" || calls.Load() != 2 {
+			t.Fatalf("%s: got %d %q after %d origin calls, want 206 fghij after a retry", rng, rec.Code, rec.Body.String(), calls.Load())
+		}
+
+		_, brokenURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			conn, buf, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_, _ = buf.WriteString("HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+			_ = buf.Flush()
+			_ = conn.Close()
+		})
+		proxySrv := httptest.NewServer(http.HandlerFunc(newTestProxy(t).HandleProxy))
+		t.Cleanup(proxySrv.Close)
+		proxyURL, _ := url.Parse(proxySrv.URL)
+		client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+		req, _ := http.NewRequest(http.MethodGet, brokenURL+"/bucket/public/data.parquet", nil)
+		req.Header.Set("Range", rng)
+		resp, err := client.Do(req)
+		if err != nil {
+			continue // broke before headers, which also signals the failure
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err == nil {
+			t.Fatalf("%s: client read %q with no error; a truncated origin body must abort the response", rng, body)
+		}
+	}
+}
+
+// TestHandleProxyRejectsPartialContentForWholeObject: a 206 for a GET without
+// Range would store part of the object under the whole-object key, so it
+// fails closed and the next request gets the complete object.
+func TestHandleProxyRejectsPartialContentForWholeObject(t *testing.T) {
+	body := []byte("0123456789abcdefghij")
+	var calls atomic.Int32
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Range", "bytes 0-9/20")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(body[:10])
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	})
+	proxy := newTestProxy(t)
+	target := originURL + "/bucket/public/data.parquet"
+	if rec := doForwardProxyRequest(proxy, http.MethodGet, target, nil); rec.Code != http.StatusBadGateway {
+		t.Fatalf("206 for a whole-object GET: status = %d, want 502", rec.Code)
+	}
+	rec := doForwardProxyRequest(proxy, http.MethodGet, target, nil)
+	if rec.Code != http.StatusOK || rec.Body.String() != string(body) {
+		t.Fatalf("next request: status = %d body = %q, want 200 with the whole object", rec.Code, rec.Body.String())
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("origin calls = %d, want 2", got)
 	}
 }

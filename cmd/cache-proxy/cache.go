@@ -73,7 +73,12 @@ func IsValidCacheKey(key string) bool {
 // therefore lives in CACHE_DIR/<generation>, which makes those files
 // unreachable from the first request, and purgeLegacyCache deletes them.
 // Bump it whenever a key format change must stop old entries being served.
-const cacheGeneration = "g2"
+const cacheGeneration = "g3"
+
+// retiredCacheGenerations are earlier generation directories under CACHE_DIR.
+// g2 could hold entries filled from origin responses that did not match their
+// key. purgeLegacyCache deletes them.
+var retiredCacheGenerations = []string{"g2"}
 
 // cacheGenerationDir returns the directory under the CACHE_DIR root that
 // holds the current generation's entries.
@@ -100,9 +105,10 @@ func openCacheGeneration(ctx context.Context, root string, open func() (*DiskCac
 // removeLegacyFile is os.Remove in production and a failure seam in tests.
 var removeLegacyFile = os.Remove
 
-// purgeLegacyCache deletes the pre-generation cache: committed entries
-// directly under root and root's temporary directory. Anything else under
-// root, including generation directories, is left alone. It returns the
+// purgeLegacyCache deletes the pre-generation cache (committed entries
+// directly under root and root's temporary directory) and the retired
+// generation directories. Anything else under root, including the current
+// generation, is left alone. It returns the
 // number of entries removed. A file that cannot be deleted does not stop the
 // purge; the failures are reported after the scan as a count and the first
 // error, so a read-only volume cannot make the report grow with the cache. The purge normally runs
@@ -119,6 +125,16 @@ func purgeLegacyCache(ctx context.Context, root string) (int, error) {
 		stagingErr = fmt.Errorf("remove legacy temp dir: %w", err)
 	}
 	removed := 0
+	for _, gen := range retiredCacheGenerations {
+		n, err := removeTemporaryTree(ctx, filepath.Join(root, gen))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return 0, ctxErr
+			}
+			stagingErr = errors.Join(stagingErr, fmt.Errorf("remove retired cache generation %s: %w", gen, err))
+		}
+		removed += n
+	}
 	// Deleting while enumerating may skip entries, so repeat until a pass
 	// removes nothing. Files that fail to delete never count as removed, so
 	// they cannot keep the loop going.

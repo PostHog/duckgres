@@ -456,11 +456,30 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		p.forward(w, r)
 		return
 	}
-
 	// Only cache URLs that look like DuckLake bucket traffic. Anything else
 	// (non-bucket HTTP) is a passthrough.
 	if !p.shouldCache(r) {
 		p.forward(w, r)
+		return
+	}
+	// The cache key is URL + Range. A request whose response cannot be
+	// checked against that key is never cached: several Range lines (the
+	// origin may honor another), a Range other than one absolute span
+	// (suffix, open-ended, multi-range), or a conditional header (the origin
+	// may answer 304, or a full 200 for a failed If-Range).
+	// shouldCache already admitted the host, so these go straight to the
+	// retrying uncached path that other bypassed reads use.
+	if !cacheableRange(r) {
+		if p.blockMode {
+			// The rollout runbook watches this series for range shapes the
+			// block cache cannot serve.
+			blockFallbackTotal.WithLabelValues("range_shape").Inc()
+		}
+		p.forwardUncached(w, r, true)
+		return
+	}
+	if hasConditionalHeader(r) {
+		p.forwardUncached(w, r, true)
 		return
 	}
 
@@ -754,7 +773,37 @@ func (p *CacheProxy) fetchOriginOnce(cacheKey string, r *http.Request) (int64, s
 		}
 	}
 
-	size, err := p.store.PutStream(cacheKey, resp.Body)
+	// The cached body is served as-is for its key, so it must be exactly the
+	// requested bytes: a 206 for a ranged request, a 200 for a whole object.
+	// Any other success (a 200 ignoring Range, a 203, a 304) fails closed
+	// rather than being stored or forwarded truncated.
+	if want := expectedCacheStatus(r); resp.StatusCode != want {
+		return 0, "", fmt.Errorf("origin answered %d where %d was expected: refusing to cache a response that does not match its key", resp.StatusCode, want)
+	}
+	body := io.Reader(resp.Body)
+	if start, end, ok := parseAbsoluteRange(r.Header.Get("Range")); ok {
+		// Like fetchOriginSpan: the 206 must cover exactly the requested
+		// span (clamped at EOF), and exactly that many bytes are stored.
+		// An unknown object length ("/*") hides whether a shorter span was
+		// clamped at EOF, so it must match the requested span exactly:
+		// standing in end+1 for the length makes the clamp a no-op.
+		contentRange := singleContentRange(resp.Header)
+		if spec, unknown := strings.CutSuffix(contentRange, "/*"); unknown {
+			contentRange = spec + "/" + strconv.FormatInt(end+1, 10)
+		}
+		gotStart, gotEnd, objectSize, ok := parsePartialContentRange(contentRange)
+		if !ok || gotStart != start || gotEnd != min(end, objectSize-1) {
+			return 0, "", fmt.Errorf("origin returned Content-Range %q for requested bytes %d-%d: refusing to cache", resp.Header.Get("Content-Range"), start, end)
+		}
+		want := gotEnd - gotStart + 1
+		if resp.ContentLength >= 0 && resp.ContentLength != want {
+			return 0, "", fmt.Errorf("origin Content-Length %d does not match Content-Range length %d", resp.ContentLength, want)
+		}
+		// After the advertised bytes the origin body must end cleanly, so a
+		// cut-off or overlong chunked response is never committed.
+		body = io.MultiReader(&exactLengthReader{r: resp.Body, remaining: want}, cleanEOF{resp.Body})
+	}
+	size, err := p.store.PutStream(cacheKey, body)
 	if err != nil {
 		return 0, "", err
 	}
@@ -872,6 +921,10 @@ const originErrorBodyCap = 1 << 20 // 1 MiB
 // connection can be reused. S3 error envelopes are well under this.
 const retryDrainLimit = 64 << 10
 
+// retryDrainTimeout bounds how long that drain may take, so a slow error
+// body cannot delay the retry.
+const retryDrainTimeout = 250 * time.Millisecond
+
 // originStatusError captures a non-2xx response from the origin so the
 // proxy can forward it back to the client verbatim. The status code, body,
 // and response headers are all preserved (minus hop-by-hop) so DuckDB sees
@@ -938,7 +991,14 @@ func (p *CacheProxy) serveStream(w http.ResponseWriter, r io.Reader, size int64,
 	}
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
 	if rangeHeader != "" {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %s/%d", strings.TrimPrefix(rangeHeader, "bytes="), size))
+		// Describe the bytes actually stored, which the origin may have
+		// clamped at EOF. The cache does not keep the object's complete
+		// length, so it is reported as unknown, as the block path does.
+		rangeSpec := strings.TrimPrefix(rangeHeader, "bytes=") + "/*"
+		if start, _, ok := parseAbsoluteRange(rangeHeader); ok {
+			rangeSpec = fmt.Sprintf("%d-%d/*", start, start+size-1)
+		}
+		w.Header().Set("Content-Range", "bytes "+rangeSpec)
 		w.WriteHeader(http.StatusPartialContent)
 	}
 	_, _ = io.Copy(w, r)
@@ -1059,7 +1119,10 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 			if isRetriableOriginFetchError(oe) && attempt < p.originRetryMaxAttempts {
 				// Drain a small error body so the connection can be reused
 				// for the retry while the origin is throttling.
+				// A stalled body is cut off by closing it after a short budget.
+				stop := time.AfterFunc(retryDrainTimeout, func() { _ = res.Body.Close() })
 				_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, retryDrainLimit))
+				stop.Stop()
 				_ = res.Body.Close()
 				return oe
 			}
@@ -1271,4 +1334,56 @@ func (p *CacheProxy) waitForLocalFill(r *http.Request, key string) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// expectedCacheStatus is the only origin status whose body matches the cache
+// key of r: 206 for a ranged GET, 200 otherwise.
+func expectedCacheStatus(r *http.Request) int {
+	if r.Header.Get("Range") != "" {
+		return http.StatusPartialContent
+	}
+	return http.StatusOK
+}
+
+// cleanEOF succeeds only if its reader is already at a clean end of stream.
+type cleanEOF struct{ r io.Reader }
+
+func (c cleanEOF) Read([]byte) (int, error) {
+	var one [1]byte
+	n, err := c.r.Read(one[:])
+	switch {
+	case n > 0:
+		return 0, errors.New("origin sent more bytes than its Content-Range")
+	case err == nil:
+		return 0, errors.New("origin body did not end after its Content-Range")
+	case errors.Is(err, io.EOF):
+		return 0, io.EOF
+	default:
+		return 0, err
+	}
+}
+
+// hasConditionalHeader reports whether r carries an HTTP precondition field,
+// whatever its lines contain: an empty first line can precede a real one.
+func hasConditionalHeader(r *http.Request) bool {
+	for _, h := range []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range"} {
+		if len(r.Header.Values(h)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// cacheableRange reports whether r's Range, if any, is a single absolute
+// span whose response the cache can validate.
+func cacheableRange(r *http.Request) bool {
+	ranges := r.Header.Values("Range")
+	if len(ranges) == 0 {
+		return true
+	}
+	if len(ranges) > 1 {
+		return false
+	}
+	_, _, ok := parseAbsoluteRange(ranges[0])
+	return ok
 }
