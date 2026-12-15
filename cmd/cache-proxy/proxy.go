@@ -722,7 +722,9 @@ func (p *CacheProxy) fetchOriginOnce(cacheKey string, r *http.Request) (int64, s
 		if resp.ContentLength >= 0 && resp.ContentLength != want {
 			return 0, "", fmt.Errorf("origin Content-Length %d does not match Content-Range length %d", resp.ContentLength, want)
 		}
-		body = &exactLengthReader{r: resp.Body, remaining: want}
+		// After the advertised bytes the origin body must end cleanly, so a
+		// cut-off or overlong chunked response is never committed.
+		body = io.MultiReader(&exactLengthReader{r: resp.Body, remaining: want}, cleanEOF{resp.Body})
 	}
 	size, err := p.store.PutStream(cacheKey, body)
 	if err != nil {
@@ -895,7 +897,14 @@ func (p *CacheProxy) serveStream(w http.ResponseWriter, r io.Reader, size int64,
 	}
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
 	if rangeHeader != "" {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %s/%d", strings.TrimPrefix(rangeHeader, "bytes="), size))
+		// Describe the bytes actually stored, which the origin may have
+		// clamped at EOF. The cache does not keep the object's complete
+		// length, so it is reported as unknown, as the block path does.
+		rangeSpec := strings.TrimPrefix(rangeHeader, "bytes=") + "/*"
+		if start, _, ok := parseAbsoluteRange(rangeHeader); ok {
+			rangeSpec = fmt.Sprintf("%d-%d/*", start, start+size-1)
+		}
+		w.Header().Set("Content-Range", "bytes "+rangeSpec)
 		w.WriteHeader(http.StatusPartialContent)
 	}
 	_, _ = io.Copy(w, r)
@@ -1161,6 +1170,24 @@ func expectedCacheStatus(r *http.Request) int {
 		return http.StatusPartialContent
 	}
 	return http.StatusOK
+}
+
+// cleanEOF succeeds only if its reader is already at a clean end of stream.
+type cleanEOF struct{ r io.Reader }
+
+func (c cleanEOF) Read([]byte) (int, error) {
+	var one [1]byte
+	n, err := c.r.Read(one[:])
+	switch {
+	case n > 0:
+		return 0, errors.New("origin sent more bytes than its Content-Range")
+	case err == nil:
+		return 0, errors.New("origin body did not end after its Content-Range")
+	case errors.Is(err, io.EOF):
+		return 0, io.EOF
+	default:
+		return 0, err
+	}
 }
 
 // hasConditionalHeader reports whether r carries an HTTP precondition field,

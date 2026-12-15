@@ -1838,3 +1838,60 @@ func TestHandleProxyEmptyFirstConditionalLineBypassesCache(t *testing.T) {
 		t.Fatalf("conditional: status = %d, want the origin's 304", rec.Code)
 	}
 }
+
+// TestHandleProxyClampedRangeHeaders: a range past EOF is clamped by the
+// origin, and the proxy must describe the bytes it actually sends, on the
+// miss and on the hit, never the requested end or the body size as total.
+func TestHandleProxyClampedRangeHeaders(t *testing.T) {
+	body := []byte("0123456789abcdefghij")
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		serveSyntheticRanged(w, r, body)
+	})
+	proxy := newTestProxy(t)
+	target := originURL + "/bucket/public/data.parquet"
+	for _, pass := range []string{"miss", "hit"} {
+		rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=10-25"}})
+		if rec.Code != http.StatusPartialContent || rec.Body.String() != "abcdefghij" {
+			t.Fatalf("%s: status = %d body = %q, want 206 abcdefghij", pass, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Content-Range"); got != "bytes 10-19/*" {
+			t.Fatalf("%s: Content-Range = %q, want bytes 10-19/*", pass, got)
+		}
+	}
+}
+
+// TestHandleProxyRejectsMalformedPartialBody: a chunked 206 that is cut off
+// after the advertised bytes, or that carries extra bytes, is not cached.
+func TestHandleProxyRejectsMalformedPartialBody(t *testing.T) {
+	for name, payload := range map[string]string{
+		"missing terminator": "a\r\n0123456789\r\n",
+		"overlong":           "f\r\n0123456789XXXXX\r\n0\r\n\r\n",
+	} {
+		var calls atomic.Int32
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) > 1 {
+				serveSyntheticRanged(w, r, []byte("0123456789abcdefghij"))
+				return
+			}
+			conn, buf, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_, _ = buf.WriteString("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/20\r\nTransfer-Encoding: chunked\r\n\r\n" + payload)
+			_ = buf.Flush()
+			_ = conn.Close()
+		})
+		proxy := newTestProxy(t)
+		proxy.originRetryMaxAttempts = 1
+		target := originURL + "/bucket/public/data.parquet"
+		h := http.Header{"Range": []string{"bytes=0-9"}}
+		if rec := doForwardProxyRequest(proxy, http.MethodGet, target, h); rec.Code != http.StatusBadGateway {
+			t.Fatalf("%s: status = %d, want 502", name, rec.Code)
+		}
+		rec := doForwardProxyRequest(proxy, http.MethodGet, target, h)
+		if rec.Code != http.StatusPartialContent || rec.Body.String() != "0123456789" || calls.Load() != 2 {
+			t.Fatalf("%s: next request: status = %d body = %q calls = %d, want a fresh 206 from the origin", name, rec.Code, rec.Body.String(), calls.Load())
+		}
+	}
+}
