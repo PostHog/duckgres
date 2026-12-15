@@ -405,10 +405,11 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		p.forward(w, r)
 		return
 	}
-	// With several Range header lines the cache key (first line) and the
-	// origin (which may honor another) could disagree on the bytes, so such a
-	// request is never cached.
-	if len(r.Header.Values("Range")) > 1 {
+	// The cache key is URL + first Range line. A request whose response
+	// may not be exactly those bytes is never cached: several Range lines
+	// (the origin may honor another), or a conditional header (the origin
+	// may answer 304, or a full 200 for a failed If-Range).
+	if len(r.Header.Values("Range")) > 1 || hasConditionalHeader(r) {
 		p.forward(w, r)
 		return
 	}
@@ -689,10 +690,7 @@ func (p *CacheProxy) fetchOriginOnce(cacheKey string, r *http.Request) (int64, s
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	// Only a 200 or 206 carries object bytes. Anything else (a 304 for a
-	// conditional request, a redirect, an error) is returned to its requester
-	// verbatim and never stored as the URL's cached body.
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+	if resp.StatusCode >= 400 {
 		// Capture the body up to a generous cap. S3 error envelopes are
 		// typically <1 KiB; the cap is just a guard against a misbehaving
 		// origin streaming forever. The 60s context above also protects us.
@@ -704,6 +702,13 @@ func (p *CacheProxy) fetchOriginOnce(cacheKey string, r *http.Request) (int64, s
 		}
 	}
 
+	// The cached body is served as-is for its key, so it must be exactly the
+	// requested bytes: a 206 for a ranged request, a 200 for a whole object.
+	// Any other success (a 200 ignoring Range, a 203, a 304) fails closed
+	// rather than being stored or forwarded truncated.
+	if want := expectedCacheStatus(r); resp.StatusCode != want {
+		return 0, "", fmt.Errorf("origin answered %d where %d was expected: refusing to cache a response that does not match its key", resp.StatusCode, want)
+	}
 	size, err := p.store.PutStream(cacheKey, resp.Body)
 	if err != nil {
 		return 0, "", err
@@ -1132,4 +1137,23 @@ func (p *CacheProxy) waitForLocalFill(r *http.Request, key string) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// expectedCacheStatus is the only origin status whose body matches the cache
+// key of r: 206 for a ranged GET, 200 otherwise.
+func expectedCacheStatus(r *http.Request) int {
+	if r.Header.Get("Range") != "" {
+		return http.StatusPartialContent
+	}
+	return http.StatusOK
+}
+
+// hasConditionalHeader reports whether r carries an HTTP precondition.
+func hasConditionalHeader(r *http.Request) bool {
+	for _, h := range []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range"} {
+		if r.Header.Get(h) != "" {
+			return true
+		}
+	}
+	return false
 }

@@ -88,7 +88,7 @@ func TestHandleProxyTenantIsolation(t *testing.T) {
 	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		originCalls.Add(1)
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write([]byte("tenant-shared-object-bytes"))
 	})
 
@@ -157,7 +157,7 @@ func TestHandleProxyUnsignedRequestsShareCache(t *testing.T) {
 	var originCalls atomic.Int32
 	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		originCalls.Add(1)
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write([]byte("public-object-bytes"))
 	})
 
