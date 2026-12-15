@@ -63,7 +63,7 @@ func writeOriginAddressRefusal(w http.ResponseWriter, r *http.Request, path stri
 	}
 	originAddressRefusalsTotal.WithLabelValues(path).Inc()
 	slog.Warn("Forward-proxy origin address refused.",
-		"path", path, "method", r.Method, "url", r.URL.String(), "target", r.Host,
+		"path", path, "method", r.Method, "url", logURL(r.URL), "target", r.Host,
 		"address", oae.Address, "reason", oae.Reason, "client", r.RemoteAddr)
 	http.Error(w, "origin address not allowed", http.StatusForbidden)
 	return true

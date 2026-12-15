@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -25,6 +26,19 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
+
+// logURL renders u for logs and traces without its query string. A
+// presigned S3 URL carries its signature there, and anyone holding the full
+// URL can read the object.
+func logURL(u *url.URL) string {
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
+}
+
+// telemetryError renders err for logs and traces with any copy of u's full
+// form, such as the one a transport error embeds, replaced by logURL(u).
+func telemetryError(err error, u *url.URL) string {
+	return strings.ReplaceAll(err.Error(), u.String(), logURL(u))
+}
 
 // requestSpanAttrs returns the attributes common to every proxied request,
 // chosen to be the cross-reference anchors for correlating a cache-proxy trace
@@ -456,7 +470,7 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 			attribute.Bool("duckgres.cache.hit", true),
 			attribute.Int64("duckgres.bytes", size),
 		)
-		slog.Info("Served.", "source", "hit", "url", r.URL.String(), "range", rangeHeader, "bytes", size)
+		slog.Info("Served.", "source", "hit", "url", logURL(r.URL), "range", rangeHeader, "bytes", size)
 		p.serveStream(w, reader, size, rangeHeader, "")
 		_ = reader.Close()
 		return
@@ -466,7 +480,7 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 
 	res, err := p.fetchDedup(cacheKey, r, rangeHeader)
 	if err != nil {
-		span.SetStatus(codes.Error, err.Error())
+		span.SetStatus(codes.Error, telemetryError(err, r.URL))
 		// An origin that responded with a non-2xx (e.g. S3 returning a 400 with
 		// <Code>ExpiredToken</Code> in an XML envelope) is forwarded back to
 		// DuckDB verbatim — same status code, same body, same headers minus
@@ -477,7 +491,7 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &oe) {
 			span.SetAttributes(attribute.Int("http.response.status_code", oe.status))
 			slog.Warn("Origin returned non-2xx; forwarding verbatim.",
-				"url", r.URL.String(), "range", rangeHeader, "status", oe.status, "s3_code", s3ErrorCode(oe.body))
+				"url", logURL(r.URL), "range", rangeHeader, "status", oe.status, "s3_code", s3ErrorCode(oe.body))
 			oe.writeTo(w)
 			return
 		}
@@ -487,7 +501,7 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		// True transport-level failure (DNS, connection refused, TLS, timeout):
 		// no upstream status exists, so 502 Bad Gateway is the right answer
 		// here — and it's also the one DuckDB's httpfs treats as transient.
-		slog.Error("Failed to fetch.", "url", r.URL.String(), "range", rangeHeader, "error", err)
+		slog.Error("Failed to fetch.", "url", logURL(r.URL), "range", rangeHeader, "error", telemetryError(err, r.URL))
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -499,7 +513,7 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		// The entry was evicted in the narrow window between commit and serve.
 		// 502 so httpfs retries rather than receiving a truncated body.
-		slog.Warn("Cached entry vanished before serve.", "url", r.URL.String(), "range", rangeHeader)
+		slog.Warn("Cached entry vanished before serve.", "url", logURL(r.URL), "range", rangeHeader)
 		http.Error(w, "cache entry vanished", http.StatusBadGateway)
 		return
 	}
@@ -508,7 +522,7 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		attribute.String("duckgres.cache.source", res.source),
 		attribute.Int64("duckgres.bytes", size),
 	)
-	slog.Info("Served.", "source", res.source, "url", r.URL.String(), "range", rangeHeader, "bytes", size)
+	slog.Info("Served.", "source", res.source, "url", logURL(r.URL), "range", rangeHeader, "bytes", size)
 	p.serveStream(w, reader, size, rangeHeader, res.contentType)
 }
 
@@ -619,32 +633,32 @@ func (p *CacheProxy) retryOriginFetch(r *http.Request, originSpan trace.Span, at
 			originSpan.SetAttributes(attribute.Int("http.response.status_code", oe.status))
 		}
 		if err := r.Context().Err(); err != nil {
-			originSpan.SetStatus(codes.Error, err.Error())
+			originSpan.SetStatus(codes.Error, telemetryError(err, r.URL))
 			return err
 		}
 		if i == attempts || !isRetriableOriginFetchError(err) {
-			originSpan.SetStatus(codes.Error, err.Error())
+			originSpan.SetStatus(codes.Error, telemetryError(err, r.URL))
 			return err
 		}
 
 		delay := jitteredOriginRetryDelay(backoff, p.originRetryMaxBackoff)
 		slog.Warn("Origin fetch failed with retriable error, retrying.",
-			"url", r.URL.String(),
+			"url", logURL(r.URL),
 			"range", r.Header.Get("Range"),
 			"attempt", i,
 			"max_attempts", attempts,
 			"backoff", delay,
-			"error", err)
+			"error", telemetryError(err, r.URL))
 		if !sleepContext(r.Context(), delay) {
 			err := r.Context().Err()
 			if err == nil {
 				err = context.Canceled
 			}
-			originSpan.SetStatus(codes.Error, err.Error())
+			originSpan.SetStatus(codes.Error, telemetryError(err, r.URL))
 			return err
 		}
 		if err := r.Context().Err(); err != nil {
-			originSpan.SetStatus(codes.Error, err.Error())
+			originSpan.SetStatus(codes.Error, telemetryError(err, r.URL))
 			return err
 		}
 		originFetchRetriesTotal.WithLabelValues(originRetryReason(err)).Inc()
@@ -910,7 +924,7 @@ func (p *CacheProxy) serveStream(w http.ResponseWriter, r io.Reader, size int64,
 func (p *CacheProxy) forward(w http.ResponseWriter, r *http.Request) {
 	if len(p.cacheHostSuffixes) > 0 && !p.shouldCache(r) {
 		slog.Warn("Forward-proxy target host not in CACHE_HOST_SUFFIXES; refusing.",
-			"method", r.Method, "url", r.URL.String(), "client", r.RemoteAddr)
+			"method", r.Method, "url", logURL(r.URL), "client", r.RemoteAddr)
 		http.Error(w, "forward target host not allowed", http.StatusForbidden)
 		return
 	}
@@ -980,9 +994,9 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 	}
 	req, err := newRequest()
 	if err != nil {
-		span.SetStatus(codes.Error, err.Error())
+		span.SetStatus(codes.Error, telemetryError(err, r.URL))
 		slog.Warn("Forward-proxy request build failed.",
-			"method", r.Method, "url", r.URL.String(), "error", err)
+			"method", r.Method, "url", logURL(r.URL), "error", telemetryError(err, r.URL))
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1013,20 +1027,20 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 		resp, err = p.client.Do(req)
 	}
 	if err != nil {
-		span.SetStatus(codes.Error, err.Error())
+		span.SetStatus(codes.Error, telemetryError(err, r.URL))
 		if writeOriginAddressRefusal(w, r, "forward", err) {
 			return
 		}
 		var oe *originStatusError
 		if errors.As(err, &oe) {
 			slog.Warn("Forward-proxy origin returned non-2xx.",
-				"method", r.Method, "url", r.URL.String(),
+				"method", r.Method, "url", logURL(r.URL),
 				"status", oe.status, "s3_code", s3ErrorCode(oe.body))
 			oe.writeTo(w)
 			return
 		}
 		slog.Warn("Forward-proxy origin transport failed.",
-			"method", r.Method, "url", r.URL.String(), "error", err)
+			"method", r.Method, "url", logURL(r.URL), "error", telemetryError(err, r.URL))
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -1055,15 +1069,15 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 			// Headers are committed, so the response can no longer be
 			// retried or replaced. Abort it: returning normally would end a
 			// chunked response cleanly and hand the client a truncated body.
-			span.SetStatus(codes.Error, err.Error())
+			span.SetStatus(codes.Error, telemetryError(err, r.URL))
 			slog.Warn("Forward-proxy body copy failed; aborting response.",
-				"method", r.Method, "url", r.URL.String(), "bytes", n, "error", err)
+				"method", r.Method, "url", logURL(r.URL), "bytes", n, "error", telemetryError(err, r.URL))
 			panic(http.ErrAbortHandler)
 		}
 		dur := time.Since(forwardStart)
 		requestDurationSeconds.WithLabelValues("forward", "origin").Observe(dur.Seconds())
 		slog.Info("Forward-proxy served.",
-			"method", r.Method, "url", r.URL.String(),
+			"method", r.Method, "url", logURL(r.URL),
 			"status", resp.StatusCode, "bytes", n, "dur_ms", dur.Milliseconds())
 		return
 	}
@@ -1073,7 +1087,7 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 	// rest, so a huge error body cannot exhaust the shared proxy's memory.
 	head, _ := io.ReadAll(io.LimitReader(resp.Body, originErrorBodyCap))
 	slog.Warn("Forward-proxy origin returned non-2xx.",
-		"method", r.Method, "url", r.URL.String(),
+		"method", r.Method, "url", logURL(r.URL),
 		"status", resp.StatusCode, "s3_code", s3ErrorCode(head))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(head)

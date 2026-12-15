@@ -396,3 +396,55 @@ func TestOriginErrorTelemetryOmitsCredentials(t *testing.T) {
 		}
 	}
 }
+
+// TestTelemetryOmitsPresignedQuery: a presigned URL's query string is a
+// credential. Logs and spans may name the host and path, but never the query,
+// on success or when the origin cannot be reached.
+func TestTelemetryOmitsPresignedQuery(t *testing.T) {
+	const sig = "PRESIGNED-SIGNATURE-VALUE"
+	query := "?X-Amz-Credential=ASIAX&X-Amz-Signature=" + sig
+	_, liveURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		serveSyntheticRanged(w, r, []byte(strings.Repeat("x", 4096)))
+	})
+	closed := httptest.NewServer(http.NotFoundHandler())
+	deadURL := closed.URL
+	closed.Close()
+
+	headers := map[string]http.Header{
+		"cached":   {"Range": []string{"bytes=0-99"}},
+		"bypassed": {"Range": []string{"bytes=0-99"}, "Authorization": []string{"AWS4-HMAC-SHA256 Credential=AKIAX/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc"}},
+	}
+	for name, h := range headers {
+		for _, blockMode := range []bool{false, true} {
+			for _, origin := range []string{liveURL, deadURL} {
+				sr := withSpanRecorder(t)
+				logs, restore := captureSlog(t)
+				proxy := newTestProxy(t)
+				proxy.blockMode = blockMode
+				proxy.blockSize = 1024
+				proxy.maxSpanBlocks = 8
+				doForwardProxyRequest(proxy, http.MethodGet, origin+"/bucket/f.parquet"+query, h)
+				restore()
+				if out := logs.String(); strings.Contains(out, sig) {
+					t.Errorf("%s/block=%v/%s: logs contain the presigned signature:\n%s", name, blockMode, origin, out)
+				}
+				for _, span := range sr.Ended() {
+					texts := []string{span.Status().Description}
+					for _, attr := range span.Attributes() {
+						texts = append(texts, attr.Value.String())
+					}
+					for _, event := range span.Events() {
+						for _, attr := range event.Attributes {
+							texts = append(texts, attr.Value.String())
+						}
+					}
+					for _, text := range texts {
+						if strings.Contains(text, sig) {
+							t.Errorf("%s/block=%v/%s: span %s exports the signature in %q", name, blockMode, origin, span.Name(), text)
+						}
+					}
+				}
+			}
+		}
+	}
+}
