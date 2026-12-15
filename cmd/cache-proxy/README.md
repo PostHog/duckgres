@@ -8,7 +8,7 @@ available, and forwards cache misses to origin object storage.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| `CACHE_DIR` | `/cache` | Local disk cache directory. |
+| `CACHE_DIR` | `/cache` | Local disk cache root. Entries live in a generation subdirectory (`<CACHE_DIR>/g2`); see [Security boundaries](#security-boundaries). |
 | `CACHE_MAX_PERCENT` | `80` | Target for committed cache bytes. The proxy retains a 5%-of-total-disk reserve and accounts for its own committed files as reclaimable, so a restart of an 80%-full cache does not mistake the cache itself for external disk use. Capacity is refreshed every minute; reductions apply immediately and recovery requires two consecutive healthy samples. |
 | `CACHE_MAX_ENTRIES` | `1000000` | Soft admission and convergence target for tracked LRU entries. Startup loads inspectable committed entries up to the independent 10,000,000-entry hard safety guardrail; values above that guardrail are clamped. |
 | `LISTEN_ADDR` | `:8080` | Forward proxy listener. |
@@ -182,20 +182,54 @@ The proxy binds a hostPort and serves unauthenticated requests from any pod in
 the cluster. Two boundaries keep that safe in the managed-warehouse topology,
 where tenants share a bucket with per-org path prefixes:
 
-- **Cache keys are tenant-scoped.** The scope is the SigV4 access key ID from
-  the request's `Authorization` header
-  (`AWS4-HMAC-SHA256 Credential=<ACCESS_KEY_ID>/...`). STS access key IDs are
-  unique per issued credential set, so the scope separates tenants. The legacy
-  key is `sha256(scope + "\x00" + url + "|" + range)` and the block key is
-  `sha256(scope + "\x00" + url + "|blk|" + idx + "|" + blockSize)`. A warm
-  entry for one tenant — local or from a peer — is never served to a request
-  signed by another tenant; it simply misses and goes to the origin, where
-  S3 authorization applies. Requests without a parseable SigV4 header share
-  the empty-scope namespace, which is correct for public objects. The access
-  key ID is an identifier, not a secret; the secret key and the signature
-  never enter the key. Peer traffic carries only these opaque keys, so the
-  peer protocol is unchanged. Changing the key format invalidates all
-  existing on-disk entries: they become unreachable and age out by LRU.
+- **Cache keys are bound to a credential secret.** The proxy cannot verify a
+  SigV4 signature because it never holds the secret key, so the scope must be
+  something only the credential holder can present. The access key ID alone is
+  an identifier: copying it into a forged `Authorization` header would match
+  another tenant's warm entries. For a SigV4 request with exactly one
+  non-empty `X-Amz-Security-Token`, the scope is
+  `sha256("sigv4-sts\x00" + accessKeyID + "\x00" + sessionToken)`; the STS
+  session token is part of the credential secret and unique per issued
+  credential set. Warehouses whose S3 access is brokered through STS
+  AssumeRole always send it. With `generation` the current cache generation
+  (`g2`), the legacy key is
+  `sha256(generation + "\x00" + scope + "\x00exact\x00" + url + "\x00" + range)` and the
+  block key is
+  `sha256(generation + "\x00" + scope + "\x00block\x00" + url + "\x00" + idx + "\x00" + blockSize)`.
+  A request that cannot present a tenant's session token misses that tenant's entries,
+  local or from a peer, and goes to the origin, where S3 authorization
+  applies. Requests without an `Authorization` header share the empty-scope
+  namespace. Entries there come from anonymous reads or from presigned URLs,
+  whose signature is part of the URL and therefore of the key.
+  Any other signed request (long-term keys without a session token, SigV2, a
+  malformed or repeated header), and any request carrying an SSE-C
+  customer key, is forwarded verbatim and never cached, so the
+  origin authorizes it every time, with the same retries as a cacheable miss;
+  a warehouse configured with long-term keys therefore gets no node caching
+  (`cache_proxy_credential_bypass_total` counts these requests). Block mode
+  keys its in-memory object lengths by the same scope, so a request outside a
+  scope cannot learn an object's size from a local `416`. Neither the token nor the access key ID
+  appears in a key. Peer traffic carries only these opaque keys, so the peer
+  protocol is unchanged.
+- **Each key format is a cache generation.** Keys hash in a generation tag,
+  and entries live in `<CACHE_DIR>/<generation>`. Entries from before
+  credential binding sit directly in `CACHE_DIR` under keys anyone can
+  compute from an access key ID, so the proxy never opens them, the peer API
+  cannot serve them, and a background purge deletes them after startup.
+  The cache's free-space budget does not see them until the purge finishes,
+  so cacheable reads are forwarded uncached until then, which on an upgraded
+  node can take minutes. The generation tag also stops a peer still on the old image
+  from answering a new pod's lookup during a rollout. Rolling back to an image
+  without generations leaves `<CACHE_DIR>/g2` as unmanaged disk use; delete
+  it by hand.
+- **The session token is a bearer credential for cached entries.** The proxy
+  checks that a request presents a credential set's session token, not that
+  its signature is valid or that the session has not expired. Anyone who
+  learns a session token and its access key ID can read that session's
+  cached entries until they are evicted, including from an S3 presigned URL
+  signed by that session, which carries both in its query string. Duckgres
+  does not presign URLs with worker credentials; keep it that way, and treat
+  the session token as being as sensitive as the secret key.
 - **The relay surface is locked down.** Every origin connection, on the
   forward path and through `CONNECT`, must reach a public address: a dialer
   `Control` hook checks the resolved IP of each connection attempt and refuses
@@ -217,7 +251,7 @@ where tenants share a bucket with per-org path prefixes:
 
 ## Block-aligned mode
 
-The legacy cache key is `sha256(scope + "\x00" + url + "|" + range)` — an
+The legacy cache key is `sha256(generation + "\x00" + scope + "\x00exact\x00" + url + "\x00" + range)` — an
 exact match on the client's
 `Range` header. DuckDB's Parquet reader rarely issues the same byte range
 twice, even across repeat runs of the same query: footer probes, row-group
@@ -229,7 +263,7 @@ miss rate on a workload that should have been fully warm.
 
 Block-aligned mode fixes this by keying the cache on fixed-size blocks of the
 underlying object instead of the client's exact range. The key is
-`sha256(scope + "\x00" + url + "|blk|" + idx + "|" + blockSize)`, where `idx`
+`sha256(generation + "\x00" + scope + "\x00block\x00" + url + "\x00" + idx + "\x00" + blockSize)`, where `idx`
 is the block index (`start /
 blockSize`) and `blockSize` is part of the key so a config change can't serve
 a wrong-sized entry — old-size entries just become unreachable and age out

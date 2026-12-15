@@ -1323,3 +1323,38 @@ func TestScanExistingLoadsAboveSoftByteAndEntryTargets(t *testing.T) {
 		}
 	}
 }
+
+// TestCacheErrorsAndLogsOmitKeys: a cache key is the only credential a peer
+// read needs, so disk-cache errors and log lines must not carry a full key,
+// even though the failing files are named after it. The underlying error
+// must stay reachable for errors.Is.
+func TestCacheErrorsAndLogsOmitKeys(t *testing.T) {
+	buf, restore := captureSlog(t)
+	defer restore()
+	key := strings.Repeat("cd", 32)
+	sentinel := errors.New("disk on fire")
+	c := newTestCache(t)
+
+	c.renameFile = func(oldPath, newPath string) error {
+		return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: sentinel}
+	}
+	_, err := c.PutStream(key, strings.NewReader("x"))
+	if err == nil || strings.Contains(err.Error(), key) || !errors.Is(err, sentinel) {
+		t.Fatalf("failed commit error = %v, want the cause without the key", err)
+	}
+
+	c.renameFile = os.Rename
+	if _, err := c.PutStream(key, strings.NewReader("x")); err != nil {
+		t.Fatal(err)
+	}
+	c.removeFile = func(path string) error {
+		return &os.PathError{Op: "remove", Path: path, Err: sentinel}
+	}
+	_, err = c.removeCommittedFile(filepath.Join(c.dir, key), cacheEvictionPhaseBackground, cacheEvictionReasonByte)
+	if err == nil || strings.Contains(err.Error(), key) || !errors.Is(err, sentinel) {
+		t.Fatalf("failed eviction error = %v, want the cause without the key", err)
+	}
+	if logs := buf.String(); !strings.Contains(logs, "Unable to evict") || strings.Contains(logs, key) {
+		t.Fatalf("eviction failure log must not contain the full key:\n%s", logs)
+	}
+}

@@ -922,8 +922,7 @@ func (pm *PeerManager) FetchFromPeer(ctx context.Context, holder, cacheKey strin
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, getURL, nil)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		span.SetStatus(codes.Error, redactKey(err.Error(), cacheKey))
 		return 0, false
 	}
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
@@ -934,8 +933,7 @@ func (pm *PeerManager) FetchFromPeer(ctx context.Context, holder, cacheKey strin
 			_ = resp.Body.Close()
 		}
 		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
+			span.SetStatus(codes.Error, redactKey(err.Error(), cacheKey))
 		} else {
 			span.SetStatus(codes.Error, fmt.Sprintf("peer status %d", resp.StatusCode))
 		}
@@ -945,8 +943,7 @@ func (pm *PeerManager) FetchFromPeer(ctx context.Context, holder, cacheKey strin
 
 	n, err := sink(resp.Body)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		span.SetStatus(codes.Error, redactKey(err.Error(), cacheKey))
 		return 0, false
 	}
 	span.SetAttributes(attribute.Int64("duckgres.bytes", n))

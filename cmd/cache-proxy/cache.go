@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -27,9 +28,147 @@ import (
 // when composing the on-disk path.
 var validCacheKey = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+// A cache key is the only credential a peer read needs, so a full key must
+// never reach traces or logs. keyRef shortens a key to a prefix that
+// correlates log lines but cannot address an entry, and redactKey removes a
+// key from text such as an error that embeds a peer URL or a file path.
+func keyRef(key string) string {
+	return key[:min(len(key), 12)]
+}
+
+func redactKey(text, key string) string {
+	if key == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, key, keyRef(key)+"…")
+}
+
+// keyRedactedError is an error whose text has a cache key removed. It keeps
+// the original as its cause, so errors.Is and errors.As still work.
+type keyRedactedError struct {
+	msg string
+	err error
+}
+
+func (e *keyRedactedError) Error() string { return e.msg }
+func (e *keyRedactedError) Unwrap() error { return e.err }
+
+// redactKeyError removes key from err's text. File and peer-request errors
+// embed a key in their path or URL.
+func redactKeyError(err error, key string) error {
+	if err == nil {
+		return nil
+	}
+	return &keyRedactedError{msg: redactKey(err.Error(), key), err: err}
+}
+
 // IsValidCacheKey returns true if key is a 64-char lowercase hex string.
 func IsValidCacheKey(key string) bool {
 	return validCacheKey.MatchString(key)
+}
+
+// cacheGeneration names the on-disk and key format of the cache. Entries from
+// the previous generation were keyed by the bare SigV4 access key ID, so
+// anyone who knows an access key ID and URL can compute their keys. The cache
+// therefore lives in CACHE_DIR/<generation>, which makes those files
+// unreachable from the first request, and purgeLegacyCache deletes them.
+// Bump it whenever a key format change must stop old entries being served.
+const cacheGeneration = "g2"
+
+// cacheGenerationDir returns the directory under the CACHE_DIR root that
+// holds the current generation's entries.
+func cacheGenerationDir(root string) string {
+	return filepath.Join(root, cacheGeneration)
+}
+
+// openCacheGeneration opens the current generation's cache under root. When
+// that fails for lack of space or inodes, which a full legacy cache can cause,
+// it purges the legacy cache and tries once more, so a full disk does not
+// fail every restart.
+func openCacheGeneration(ctx context.Context, root string, open func() (*DiskCache, error)) (*DiskCache, error) {
+	store, err := open()
+	if err == nil || (!errors.Is(err, syscall.ENOSPC) && !errors.Is(err, syscall.EDQUOT)) {
+		return store, err
+	}
+	slog.Warn("Cache generation could not be created for lack of space; purging the legacy cache and retrying.", "error", err)
+	if removed, purgeErr := purgeLegacyCache(ctx, root); purgeErr != nil {
+		slog.Warn("Legacy cache purge before retry was incomplete.", "removed", removed, "error", purgeErr)
+	}
+	return open()
+}
+
+// removeLegacyFile is os.Remove in production and a failure seam in tests.
+var removeLegacyFile = os.Remove
+
+// purgeLegacyCache deletes the pre-generation cache: committed entries
+// directly under root and root's temporary directory. Anything else under
+// root, including generation directories, is left alone. It returns the
+// number of entries removed. A file that cannot be deleted does not stop the
+// purge; the failures are reported after the scan as a count and the first
+// error, so a read-only volume cannot make the report grow with the cache. The purge normally runs
+// after the current generation is serving, so it never delays startup; the
+// legacy files are unreachable either way.
+func purgeLegacyCache(ctx context.Context, root string) (int, error) {
+	// A staging directory that cannot be fully removed must not stop the
+	// committed-file purge below, which is what frees most of the space.
+	var stagingErr error
+	if _, err := removeTemporaryTree(ctx, filepath.Join(root, tmpSubdir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
+		stagingErr = fmt.Errorf("remove legacy temp dir: %w", err)
+	}
+	removed := 0
+	// Deleting while enumerating may skip entries, so repeat until a pass
+	// removes nothing. Files that fail to delete never count as removed, so
+	// they cannot keep the loop going.
+	for {
+		n, failed, firstFailure, err := purgeLegacyCachePass(ctx, root)
+		removed += n
+		if err != nil {
+			return removed, errors.Join(stagingErr, err)
+		}
+		if n == 0 {
+			// The last pass saw every undeletable file exactly once.
+			if failed > 0 {
+				return removed, errors.Join(stagingErr, fmt.Errorf("%d legacy cache entries could not be removed; first: %w", failed, firstFailure))
+			}
+			return removed, stagingErr
+		}
+	}
+}
+
+func purgeLegacyCachePass(ctx context.Context, root string) (removed, failed int, firstFailure, err error) {
+	dir, err := os.Open(root)
+	if err != nil {
+		return 0, 0, nil, fmt.Errorf("open cache root %s: %w", root, err)
+	}
+	defer func() { _ = dir.Close() }()
+	for {
+		if err := ctx.Err(); err != nil {
+			return removed, failed, firstFailure, err
+		}
+		entries, readErr := dir.ReadDir(1024)
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !IsValidCacheKey(entry.Name()) {
+				continue
+			}
+			if err := removeLegacyFile(filepath.Join(root, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				if failed == 0 {
+					firstFailure = fmt.Errorf("remove legacy cache entry %s: %w", keyRef(entry.Name()), redactKeyError(err, entry.Name()))
+				}
+				failed++
+				continue
+			}
+			removed++
+		}
+		if errors.Is(readErr, io.EOF) {
+			return removed, failed, firstFailure, nil
+		}
+		if readErr != nil {
+			return removed, failed, firstFailure, fmt.Errorf("read cache root %s: %w", root, readErr)
+		}
+	}
 }
 
 // tmpSubdir holds in-progress streamed writes. It lives under the cache dir so
@@ -134,15 +273,19 @@ const (
 // CacheKey computes a deterministic cache key from a tenant scope, a full
 // URL, and a byte range. The URL includes scheme, host, path, and query — so
 // different buckets, regions, or query-signed URLs naturally produce
-// different keys. The scope is the SigV4 access key ID (see TenantScope), so
-// two tenants reading the same object URL never share an entry.
+// different keys. The scope binds the requester's STS credentials (see
+// TenantScope), so two tenants reading the same object URL never share an
+// entry.
 //
-// Hash input format: scope + "\x00" + url + "|" + range. The NUL separator
-// makes the scope boundary unambiguous: no URL or range byte sequence can
-// shift bytes into or out of the scope field.
+// Hash input format: generation + "\x00" + scope + "\x00exact\x00" + url +
+// "\x00" + range. A URL string escapes NUL and header values cannot contain
+// it, so every field boundary is unambiguous, and the "exact" tag keeps a
+// key from ever equaling a BlockKey whatever Range a client sends. The
+// generation keeps a peer still running an older format from answering for
+// a key it derived differently.
 func CacheKey(scope, url, rangeHeader string) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s\x00%s|%s", scope, url, rangeHeader)
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00exact\x00%s\x00%s", cacheGeneration, scope, url, rangeHeader)
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
@@ -689,6 +832,18 @@ func (c *DiskCache) Has(key string) bool {
 	return ok
 }
 
+// SizeOf returns the committed size of a tracked entry from the in-memory
+// index, without touching it or the filesystem.
+func (c *DiskCache) SizeOf(key string) (int64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.index[key]
+	if !ok {
+		return 0, false
+	}
+	return elem.Value.(*cacheEntry).size, true
+}
+
 // Touch marks a key as most recently used without serving it. HandlePeerHas
 // uses it: a peer /cache/has probe counts as an access, so an entry that is
 // popular with peers is not evicted as "least recently used" while it is in
@@ -704,7 +859,15 @@ func (c *DiskCache) Touch(key string) {
 // truncated or failed copy never becomes a servable entry. Returns the number
 // of bytes stored. This is the streaming counterpart to Put and is what keeps
 // the proxy's memory flat under a flood of concurrent large range reads.
+//
+// Its errors never contain the key, although the temp and committed file
+// names do: callers log them.
 func (c *DiskCache) PutStream(key string, r io.Reader) (int64, error) {
+	size, err := c.putStream(key, r)
+	return size, redactKeyError(err, key)
+}
+
+func (c *DiskCache) putStream(key string, r io.Reader) (int64, error) {
 	if !IsValidCacheKey(key) {
 		return 0, fmt.Errorf("invalid cache key")
 	}
@@ -1006,6 +1169,8 @@ func (c *DiskCache) removeCommittedFile(path string, phase cacheEvictionPhase, r
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	slog.Warn("Unable to evict committed cache file.", "path", path, "phase", phase, "reason", reason, "error", err)
+	key := filepath.Base(path)
+	err = redactKeyError(err, key)
+	slog.Warn("Unable to evict committed cache file.", "key", keyRef(key), "phase", phase, "reason", reason, "error", err)
 	return false, err
 }

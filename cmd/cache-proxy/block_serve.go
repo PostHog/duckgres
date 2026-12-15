@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -64,19 +65,23 @@ func (r *exactLengthReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (p *CacheProxy) rememberObjectSize(url string, size int64) {
+// Object sizes are keyed by tenant scope like the blocks they describe: an
+// object's length is private metadata, and a request outside the scope that
+// learned it must ask the origin, which authorizes it. The key is a digest so
+// the entry bound of objectSizes also bounds its memory, whatever the URL
+// length.
+func objectSizeKey(scope, url string) [sha256.Size]byte {
+	return sha256.Sum256([]byte(scope + "\x00" + url))
+}
+
+func (p *CacheProxy) rememberObjectSize(scope, url string, size int64) {
 	if size >= 0 {
-		p.objectSizes.Store(url, size)
+		p.objectSizes.Add(objectSizeKey(scope, url), size)
 	}
 }
 
-func (p *CacheProxy) knownObjectSize(url string) (int64, bool) {
-	v, ok := p.objectSizes.Load(url)
-	if !ok {
-		return 0, false
-	}
-	size, ok := v.(int64)
-	return size, ok
+func (p *CacheProxy) knownObjectSize(scope, url string) (int64, bool) {
+	return p.objectSizes.Get(objectSizeKey(scope, url))
 }
 
 func writeRangeNotSatisfiable(w http.ResponseWriter, objectSize int64) {
@@ -126,7 +131,7 @@ func (p *CacheProxy) fetchOriginSpan(r *http.Request, blockSize, firstIdx, lastI
 	if resp.StatusCode >= 400 {
 		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
 			if objectSize, ok := parseUnsatisfiedContentRange(resp.Header.Get("Content-Range")); ok {
-				p.rememberObjectSize(r.URL.String(), objectSize)
+				p.rememberObjectSize(scope, r.URL.String(), objectSize)
 			}
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, originErrorBodyCap))
@@ -177,7 +182,7 @@ func (p *CacheProxy) fetchOriginSpan(r *http.Request, blockSize, firstIdx, lastI
 	if remaining != 0 {
 		return fmt.Errorf("origin body ended with %d bytes still expected", remaining)
 	}
-	p.rememberObjectSize(r.URL.String(), objectSize)
+	p.rememberObjectSize(scope, r.URL.String(), objectSize)
 	return nil
 }
 
@@ -216,7 +221,7 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 		return false
 	}
 	urlStr := r.URL.String()
-	if objectSize, known := p.knownObjectSize(urlStr); known {
+	if objectSize, known := p.knownObjectSize(scope, urlStr); known {
 		if start >= objectSize {
 			writeRangeNotSatisfiable(w, objectSize)
 			return true
@@ -272,7 +277,7 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 				var oe *originStatusError
 				if errors.As(err, &oe) {
 					if oe.status == http.StatusRequestedRangeNotSatisfiable {
-						if objectSize, known := p.knownObjectSize(urlStr); known && start < objectSize {
+						if objectSize, known := p.knownObjectSize(scope, urlStr); known && start < objectSize {
 							end = min(end, objectSize-1)
 							lastIdx = end / p.blockSize
 							missRunStart = -1
@@ -285,11 +290,11 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 				if writeOriginAddressRefusal(w, r, "forward", err) {
 					return false
 				}
-				slog.Error("Block span fetch failed.", "url", urlStr, "blocks", fmt.Sprintf("%d-%d", lo, hi), "error", err)
+				slog.Error("Block span fetch failed.", "url", logURL(r.URL), "blocks", fmt.Sprintf("%d-%d", lo, hi), "error", telemetryError(err, r.URL))
 				http.Error(w, err.Error(), http.StatusBadGateway)
 				return false
 			}
-			if objectSize, known := p.knownObjectSize(urlStr); known {
+			if objectSize, known := p.knownObjectSize(scope, urlStr); known {
 				if start >= objectSize {
 					writeRangeNotSatisfiable(w, objectSize)
 					return false
@@ -305,14 +310,37 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 		missRunStart = -1
 		return true
 	}
+	// clampToCachedTail treats a short block now on local disk, whether it
+	// was already cached or just arrived from a peer, as the object's tail
+	// and clamps the range to it. A range past EOF then fetches no blocks that
+	// cannot exist, even when the remembered object size was evicted or lost
+	// on restart. It returns false after answering 416.
+	clampToCachedTail := func(size, idx int64) bool {
+		if size <= 0 || size >= p.blockSize {
+			return true
+		}
+		objectSize := idx*p.blockSize + size
+		p.rememberObjectSize(scope, urlStr, objectSize)
+		if start >= objectSize {
+			writeRangeNotSatisfiable(w, objectSize)
+			return false
+		}
+		end = min(end, objectSize-1)
+		lastIdx = end / p.blockSize
+		return true
+	}
 	for idx := firstIdx; idx <= lastIdx; idx++ {
 		key := BlockKey(scope, urlStr, idx, p.blockSize)
-		if p.blockPresent(key) {
+		// One index lookup answers both presence and the tail check.
+		if size, cached := p.store.SizeOf(key); cached {
 			if !flushRun(idx - 1) {
 				return true // error already written
 			}
 			if idx > lastIdx {
 				break
+			}
+			if !clampToCachedTail(size, idx) {
+				return true
 			}
 			nLocal++
 			continue
@@ -352,6 +380,9 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 				if idx > lastIdx {
 					break
 				}
+				if size, cached := p.store.SizeOf(key); cached && !clampToCachedTail(size, idx) {
+					return true
+				}
 				nPeer++
 				continue
 			}
@@ -388,7 +419,7 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 		s3Dur += time.Since(fetchStart)
 		if err != nil {
 			slog.Warn("Presence re-fetch failed; failing closed below if blocks are still missing.",
-				"url", urlStr, "blocks", fmt.Sprintf("%d-%d", lo, runEnd), "error", err)
+				"url", logURL(r.URL), "blocks", fmt.Sprintf("%d-%d", lo, runEnd), "error", telemetryError(err, r.URL))
 			return
 		}
 		nOrigin += runEnd - lo + 1
@@ -406,7 +437,7 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 	for idx := firstIdx; idx <= lastIdx; idx++ {
 		if !p.blockPresent(BlockKey(scope, urlStr, idx, p.blockSize)) {
 			slog.Error("Block still missing after presence re-fetch; failing closed.",
-				"url", urlStr, "block", idx)
+				"url", logURL(r.URL), "block", idx)
 			http.Error(w, "block cache entry missing after re-fetch", http.StatusBadGateway)
 			return true
 		}
@@ -435,14 +466,14 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 		if !ok {
 			closeOpened()
 			blockFallbackTotal.WithLabelValues("entry_vanished").Inc()
-			slog.Warn("Block vanished before assembly; falling back.", "url", urlStr, "block", idx)
+			slog.Warn("Block vanished before assembly; falling back.", "url", logURL(r.URL), "block", idx)
 			return false
 		}
 		if size <= 0 || size > p.blockSize {
 			_ = reader.Close()
 			closeOpened()
 			slog.Error("Cached block has invalid size; falling back.",
-				"url", urlStr, "block", idx, "size", size, "block_size", p.blockSize)
+				"url", logURL(r.URL), "block", idx, "size", size, "block_size", p.blockSize)
 			return false
 		}
 		if size < p.blockSize {
@@ -450,7 +481,7 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 			// boundary also recovers exact range semantics after a process
 			// restart, when the in-memory object-size map starts empty.
 			objectSize := idx*p.blockSize + size
-			p.rememberObjectSize(urlStr, objectSize)
+			p.rememberObjectSize(scope, urlStr, objectSize)
 			if start >= objectSize {
 				_ = reader.Close()
 				closeOpened()
@@ -472,7 +503,7 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 		if opened[i].want <= 0 {
 			closeOpened()
 			slog.Error("Cached block cannot satisfy requested range; falling back.",
-				"url", urlStr, "block", opened[i].idx, "start", start,
+				"url", logURL(r.URL), "block", opened[i].idx, "start", start,
 				"block_start", blockStart, "size", opened[i].size)
 			return false
 		}
@@ -481,7 +512,7 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 	if planned != total {
 		closeOpened()
 		slog.Error("Opened blocks do not cover requested range; falling back.",
-			"url", urlStr, "planned", planned, "total", total)
+			"url", logURL(r.URL), "planned", planned, "total", total)
 		return false
 	}
 	defer closeOpened()
@@ -500,7 +531,7 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 	}
 
 	representationSize := "*"
-	if objectSize, known := p.knownObjectSize(urlStr); known {
+	if objectSize, known := p.knownObjectSize(scope, urlStr); known {
 		representationSize = strconv.FormatInt(objectSize, 10)
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
@@ -533,7 +564,7 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 	cacheBytesServed.WithLabelValues(source).Add(float64(served))
 	totalDur := time.Since(requestStart)
 	requestDurationSeconds.WithLabelValues("block", source).Observe(totalDur.Seconds())
-	slog.Info("Served.", "source", "blocks", "url", urlStr, "range", rangeHeader,
+	slog.Info("Served.", "source", "blocks", "url", logURL(r.URL), "range", rangeHeader,
 		"bytes", served, "blocks_local", nLocal, "blocks_peer", nPeer, "blocks_s3", nOrigin,
 		"dur_ms", totalDur.Milliseconds(), "peer_ms", peerDur.Milliseconds(),
 		"s3_ms", s3Dur.Milliseconds(), "write_ms", writeDur.Milliseconds())
