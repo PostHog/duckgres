@@ -161,7 +161,7 @@ func (w *recencyWriter) persistKey(key string) {
 			// already absent and is not a persistence failure.
 		default:
 			cacheRecencyTouchFailuresTotal.Inc()
-			slog.Warn("Unable to persist cache recency.", "key", keyRef(key), "error", redactKey(err.Error(), key))
+			slog.Warn("Unable to persist cache recency.", "key", keyRef(key), "error", redactKeyError(err, key))
 		}
 
 		w.mu.Lock()

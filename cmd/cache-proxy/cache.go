@@ -43,6 +43,25 @@ func redactKey(text, key string) string {
 	return strings.ReplaceAll(text, key, keyRef(key)+"…")
 }
 
+// keyRedactedError is an error whose text has a cache key removed. It keeps
+// the original as its cause, so errors.Is and errors.As still work.
+type keyRedactedError struct {
+	msg string
+	err error
+}
+
+func (e *keyRedactedError) Error() string { return e.msg }
+func (e *keyRedactedError) Unwrap() error { return e.err }
+
+// redactKeyError removes key from err's text. File and peer-request errors
+// embed a key in their path or URL.
+func redactKeyError(err error, key string) error {
+	if err == nil {
+		return nil
+	}
+	return &keyRedactedError{msg: redactKey(err.Error(), key), err: err}
+}
+
 // IsValidCacheKey returns true if key is a 64-char lowercase hex string.
 func IsValidCacheKey(key string) bool {
 	return validCacheKey.MatchString(key)
@@ -799,7 +818,15 @@ func (c *DiskCache) Touch(key string) {
 // truncated or failed copy never becomes a servable entry. Returns the number
 // of bytes stored. This is the streaming counterpart to Put and is what keeps
 // the proxy's memory flat under a flood of concurrent large range reads.
+//
+// Its errors never contain the key, although the temp and committed file
+// names do: callers log them.
 func (c *DiskCache) PutStream(key string, r io.Reader) (int64, error) {
+	size, err := c.putStream(key, r)
+	return size, redactKeyError(err, key)
+}
+
+func (c *DiskCache) putStream(key string, r io.Reader) (int64, error) {
 	if !IsValidCacheKey(key) {
 		return 0, fmt.Errorf("invalid cache key")
 	}
@@ -1101,6 +1128,8 @@ func (c *DiskCache) removeCommittedFile(path string, phase cacheEvictionPhase, r
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	slog.Warn("Unable to evict committed cache file.", "path", path, "phase", phase, "reason", reason, "error", err)
+	key := filepath.Base(path)
+	err = redactKeyError(err, key)
+	slog.Warn("Unable to evict committed cache file.", "key", keyRef(key), "phase", phase, "reason", reason, "error", err)
 	return false, err
 }
