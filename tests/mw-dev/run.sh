@@ -33,8 +33,8 @@ DUCKGRES_K8S_WORKER_PROFILE_MAX_CPU="${DUCKGRES_K8S_WORKER_PROFILE_MAX_CPU:-8}"
 DUCKGRES_K8S_WORKER_PROFILE_MAX_MEMORY="${DUCKGRES_K8S_WORKER_PROFILE_MAX_MEMORY:-16Gi}"
 E2E_SUITE="${E2E_SUITE:-neutral}"
 case "$E2E_SUITE" in
-  neutral|duckdb|trino|reshard) ;;
-  *) echo "E2E_SUITE must be neutral, duckdb, trino, or reshard (got $E2E_SUITE)" >&2; exit 2 ;;
+  neutral|duckdb|trino|reshard|lockdown) ;;
+  *) echo "E2E_SUITE must be neutral, duckdb, trino, reshard, or lockdown (got $E2E_SUITE)" >&2; exit 2 ;;
 esac
 TRINO_SERVICE_CREDENTIALS_ENABLED="${TRINO_SERVICE_CREDENTIALS_ENABLED:-false}"
 case "$TRINO_SERVICE_CREDENTIALS_ENABLED" in

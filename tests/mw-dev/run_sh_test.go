@@ -1432,7 +1432,7 @@ func TestE2EHarnessJobReceivesSuiteSelection(t *testing.T) {
 		`E2E_SUITE="${E2E_SUITE:-neutral}"`,
 		`{ name: E2E_SUITE, value: "$E2E_SUITE" }`,
 		`case "$E2E_SUITE" in`,
-		`neutral|duckdb|trino|reshard)`,
+		`neutral|duckdb|trino|reshard|lockdown)`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("run.sh missing e2e suite contract %q", want)
@@ -1440,7 +1440,7 @@ func TestE2EHarnessJobReceivesSuiteSelection(t *testing.T) {
 	}
 }
 
-func TestE2EWorkflowRunsOnlyTrinoHoglakeDeploymentLane(t *testing.T) {
+func TestE2EWorkflowRunsTrinoAndLockdownDeploymentLanes(t *testing.T) {
 	raw, err := os.ReadFile("../../.github/workflows/e2e-mw-dev.yml")
 	if err != nil {
 		t.Fatalf("read e2e workflow: %v", err)
@@ -1455,6 +1455,8 @@ func TestE2EWorkflowRunsOnlyTrinoHoglakeDeploymentLane(t *testing.T) {
 		"matrix:",
 		"suite: trino",
 		`lane_prefix: "3"`,
+		"suite: lockdown",
+		`lane_prefix: "4"`,
 		"github.event.pull_request.number || github.run_id",
 		"github.event_name == 'workflow_dispatch' && github.run_id",
 		"NAMESPACE: duckgres-ci-pr-${{ format('{0}{1}', matrix.lane_prefix",
@@ -1468,6 +1470,8 @@ func TestE2EWorkflowRunsOnlyTrinoHoglakeDeploymentLane(t *testing.T) {
 	for _, duplicated := range []string{
 		"suite: trino",
 		`lane_prefix: "3"`,
+		"suite: lockdown",
+		`lane_prefix: "4"`,
 	} {
 		if got := strings.Count(workflow, duplicated); got != 2 {
 			t.Fatalf("e2e and teardown matrices must share %q exactly twice; got %d", duplicated, got)
@@ -1497,6 +1501,8 @@ func TestE2ESuitesKeepNeutralAndEngineSpecificCoverageDisjoint(t *testing.T) {
 		`neutral) lane_neutral ;;`,
 		`duckdb) lane_duckdb ;;`,
 		`reshard) lane_reshard ;;`,
+		`lane_lockdown()`,
+		`lockdown) lane_lockdown ;;`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("e2e harness missing focused-suite contract %q", want)
