@@ -81,52 +81,79 @@ func cacheGenerationDir(root string) string {
 	return filepath.Join(root, cacheGeneration)
 }
 
+// openCacheGeneration opens the current generation's cache under root. When
+// that fails for lack of space or inodes, which a full legacy cache can cause,
+// it purges the legacy cache and tries once more, so a full disk does not
+// fail every restart.
+func openCacheGeneration(ctx context.Context, root string, open func() (*DiskCache, error)) (*DiskCache, error) {
+	store, err := open()
+	if err == nil || (!errors.Is(err, syscall.ENOSPC) && !errors.Is(err, syscall.EDQUOT)) {
+		return store, err
+	}
+	slog.Warn("Cache generation could not be created for lack of space; purging the legacy cache and retrying.", "error", err)
+	if removed, purgeErr := purgeLegacyCache(ctx, root); purgeErr != nil {
+		slog.Warn("Legacy cache purge before retry was incomplete.", "removed", removed, "error", purgeErr)
+	}
+	return open()
+}
+
+// removeLegacyFile is os.Remove in production and a failure seam in tests.
+var removeLegacyFile = os.Remove
+
 // purgeLegacyCache deletes the pre-generation cache: committed entries
 // directly under root and root's temporary directory. Anything else under
 // root, including generation directories, is left alone. It returns the
-// number of entries removed. It runs after the current generation is serving,
-// so it never delays startup; the legacy files are unreachable either way.
+// number of entries removed. A file that cannot be deleted does not stop the
+// purge; its failure is reported after the scan. The purge normally runs
+// after the current generation is serving, so it never delays startup; the
+// legacy files are unreachable either way.
 func purgeLegacyCache(ctx context.Context, root string) (int, error) {
 	if err := os.RemoveAll(filepath.Join(root, tmpSubdir)); err != nil {
 		return 0, fmt.Errorf("remove legacy temp dir: %w", err)
 	}
 	removed := 0
 	// Deleting while enumerating may skip entries, so repeat until a pass
-	// finds nothing left to remove.
+	// removes nothing. Files that fail to delete never count as removed, so
+	// they cannot keep the loop going.
 	for {
-		n, err := purgeLegacyCachePass(ctx, root)
+		n, passFailures, err := purgeLegacyCachePass(ctx, root)
 		removed += n
-		if err != nil || n == 0 {
+		if err != nil {
 			return removed, err
+		}
+		if n == 0 {
+			// Report each undeletable file once: the last pass saw all of them.
+			return removed, errors.Join(passFailures...)
 		}
 	}
 }
 
-func purgeLegacyCachePass(ctx context.Context, root string) (removed int, err error) {
+func purgeLegacyCachePass(ctx context.Context, root string) (removed int, failures []error, err error) {
 	dir, err := os.Open(root)
 	if err != nil {
-		return 0, fmt.Errorf("open cache root %s: %w", root, err)
+		return 0, nil, fmt.Errorf("open cache root %s: %w", root, err)
 	}
 	defer func() { _ = dir.Close() }()
 	for {
 		if err := ctx.Err(); err != nil {
-			return removed, err
+			return removed, failures, err
 		}
 		entries, readErr := dir.ReadDir(1024)
 		for _, entry := range entries {
 			if !entry.Type().IsRegular() || !IsValidCacheKey(entry.Name()) {
 				continue
 			}
-			if err := os.Remove(filepath.Join(root, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return removed, fmt.Errorf("remove legacy cache entry: %w", err)
+			if err := removeLegacyFile(filepath.Join(root, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				failures = append(failures, fmt.Errorf("remove legacy cache entry %s: %w", keyRef(entry.Name()), redactKeyError(err, entry.Name())))
+				continue
 			}
 			removed++
 		}
 		if errors.Is(readErr, io.EOF) {
-			return removed, nil
+			return removed, failures, nil
 		}
 		if readErr != nil {
-			return removed, fmt.Errorf("read cache root %s: %w", root, readErr)
+			return removed, failures, fmt.Errorf("read cache root %s: %w", root, readErr)
 		}
 	}
 }

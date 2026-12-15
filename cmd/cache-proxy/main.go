@@ -208,15 +208,17 @@ func main() {
 	defer stopBackground()
 
 	// Initialize cache store
-	store, err := NewDiskCache(cacheGenerationDir(cacheDir), maxPercent, DiskCacheOptions{
-		IncrementalSummary:      lookupMode == peerLookupSummary && peerService != "",
-		DynamicSummary:          summaryPublishFormat == summaryPublishDynamic,
-		SummaryMemoryLimitBytes: summaryMemoryLimit,
-		DurableRecency:          true,
-		BackgroundConvergence:   true,
-		MaxEntries:              maxEntries,
-		BlockSizeBytes:          blockSize,
-		startupContext:          rootCtx,
+	store, err := openCacheGeneration(rootCtx, cacheDir, func() (*DiskCache, error) {
+		return NewDiskCache(cacheGenerationDir(cacheDir), maxPercent, DiskCacheOptions{
+			IncrementalSummary:      lookupMode == peerLookupSummary && peerService != "",
+			DynamicSummary:          summaryPublishFormat == summaryPublishDynamic,
+			SummaryMemoryLimitBytes: summaryMemoryLimit,
+			DurableRecency:          true,
+			BackgroundConvergence:   true,
+			MaxEntries:              maxEntries,
+			BlockSizeBytes:          blockSize,
+			startupContext:          rootCtx,
+		})
 	})
 	if err != nil {
 		slog.Error("Failed to initialize cache store.", "error", err)
@@ -230,7 +232,7 @@ func main() {
 	go func() {
 		removed, err := purgeLegacyCache(rootCtx, cacheDir)
 		if err != nil && !errors.Is(err, context.Canceled) {
-			slog.Error("Failed to purge legacy cache entries.", "removed", removed, "error", err)
+			slog.Error("Failed to purge some legacy cache entries.", "removed", removed, "error", err)
 			return
 		}
 		if removed > 0 {

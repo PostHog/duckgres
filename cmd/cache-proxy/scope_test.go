@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -735,5 +737,76 @@ func TestBlockModePeerTailClampsRange(t *testing.T) {
 	}
 	if got := calls.Load(); got != 0 {
 		t.Errorf("origin calls = %d, want 0", got)
+	}
+}
+
+// TestOpenCacheGenerationReclaimsLegacySpace: a disk filled by the legacy
+// cache can make creating the new generation fail. Startup must reclaim the
+// legacy files and try again rather than exit on every restart.
+func TestOpenCacheGenerationReclaimsLegacySpace(t *testing.T) {
+	root := t.TempDir()
+	legacy := filepath.Join(root, strings.Repeat("ef", 32))
+	if err := os.WriteFile(legacy, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	store, err := openCacheGeneration(context.Background(), root, func() (*DiskCache, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, fmt.Errorf("create cache dir: %w", &os.PathError{Op: "mkdir", Path: cacheGenerationDir(root), Err: syscall.ENOSPC})
+		}
+		if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+			t.Errorf("legacy entry must be purged before the retry (err=%v)", err)
+		}
+		return NewDiskCache(cacheGenerationDir(root), 80)
+	})
+	if err != nil || store == nil {
+		t.Fatalf("openCacheGeneration = %v, %v; want a store after reclaiming space", store, err)
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts)
+	}
+
+	// Any other failure is returned as is, without a purge or a retry.
+	attempts = 0
+	other := errors.New("permission denied")
+	if _, err := openCacheGeneration(context.Background(), root, func() (*DiskCache, error) {
+		attempts++
+		return nil, other
+	}); !errors.Is(err, other) || attempts != 1 {
+		t.Fatalf("non-space failure: err = %v after %d attempts, want it returned after 1", err, attempts)
+	}
+}
+
+// TestPurgeLegacyCacheContinuesPastFailures: one undeletable legacy file must
+// not leave every later one on disk. The failure is reported after the scan,
+// without the key.
+func TestPurgeLegacyCacheContinuesPastFailures(t *testing.T) {
+	root := t.TempDir()
+	stuck := strings.Repeat("0a", 32)
+	for i := 0; i < 5; i++ {
+		name := strings.Repeat(fmt.Sprintf("%02x", i+1), 32)
+		if err := os.WriteFile(filepath.Join(root, name), []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, stuck), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prev := removeLegacyFile
+	removeLegacyFile = func(path string) error {
+		if filepath.Base(path) == stuck {
+			return &os.PathError{Op: "remove", Path: path, Err: syscall.EBUSY}
+		}
+		return os.Remove(path)
+	}
+	t.Cleanup(func() { removeLegacyFile = prev })
+
+	removed, err := purgeLegacyCache(context.Background(), root)
+	if removed != 5 {
+		t.Fatalf("removed = %d, want 5", removed)
+	}
+	if err == nil || !errors.Is(err, syscall.EBUSY) || strings.Contains(err.Error(), stuck) {
+		t.Fatalf("err = %v, want the EBUSY failure without the key", err)
 	}
 }

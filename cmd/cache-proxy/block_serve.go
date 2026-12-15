@@ -315,9 +315,8 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 	// and clamps the range to it. A range past EOF then fetches no blocks that
 	// cannot exist, even when the remembered object size was evicted or lost
 	// on restart. It returns false after answering 416.
-	clampToCachedTail := func(key string, idx int64) bool {
-		size, ok := p.store.SizeOf(key)
-		if !ok || size <= 0 || size >= p.blockSize {
+	clampToCachedTail := func(size, idx int64) bool {
+		if size <= 0 || size >= p.blockSize {
 			return true
 		}
 		objectSize := idx*p.blockSize + size
@@ -332,14 +331,15 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 	}
 	for idx := firstIdx; idx <= lastIdx; idx++ {
 		key := BlockKey(scope, urlStr, idx, p.blockSize)
-		if p.blockPresent(key) {
+		// One index lookup answers both presence and the tail check.
+		if size, cached := p.store.SizeOf(key); cached {
 			if !flushRun(idx - 1) {
 				return true // error already written
 			}
 			if idx > lastIdx {
 				break
 			}
-			if !clampToCachedTail(key, idx) {
+			if !clampToCachedTail(size, idx) {
 				return true
 			}
 			nLocal++
@@ -380,7 +380,7 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 				if idx > lastIdx {
 					break
 				}
-				if !clampToCachedTail(key, idx) {
+				if size, cached := p.store.SizeOf(key); cached && !clampToCachedTail(size, idx) {
 					return true
 				}
 				nPeer++
