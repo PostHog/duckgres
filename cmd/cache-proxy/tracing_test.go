@@ -409,6 +409,11 @@ func TestTelemetryOmitsPresignedQuery(t *testing.T) {
 	closed := httptest.NewServer(http.NotFoundHandler())
 	deadURL := closed.URL
 	closed.Close()
+	// An origin that redirects to a presigned URL the client then fails to
+	// reach puts that hop's URL, not the inbound one, in the error.
+	_, redirectURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, deadURL+"/bucket/other.parquet?X-Amz-Signature="+sig, http.StatusTemporaryRedirect)
+	})
 
 	headers := map[string]http.Header{
 		"cached":   {"Range": []string{"bytes=0-99"}},
@@ -416,7 +421,7 @@ func TestTelemetryOmitsPresignedQuery(t *testing.T) {
 	}
 	for name, h := range headers {
 		for _, blockMode := range []bool{false, true} {
-			for _, origin := range []string{liveURL, deadURL} {
+			for _, origin := range []string{liveURL, deadURL, redirectURL} {
 				sr := withSpanRecorder(t)
 				logs, restore := captureSlog(t)
 				proxy := newTestProxy(t)

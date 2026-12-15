@@ -109,8 +109,14 @@ var removeLegacyFile = os.Remove
 // after the current generation is serving, so it never delays startup; the
 // legacy files are unreachable either way.
 func purgeLegacyCache(ctx context.Context, root string) (int, error) {
-	if err := os.RemoveAll(filepath.Join(root, tmpSubdir)); err != nil {
-		return 0, fmt.Errorf("remove legacy temp dir: %w", err)
+	// A staging directory that cannot be fully removed must not stop the
+	// committed-file purge below, which is what frees most of the space.
+	var stagingErr error
+	if _, err := removeTemporaryTree(ctx, filepath.Join(root, tmpSubdir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
+		stagingErr = fmt.Errorf("remove legacy temp dir: %w", err)
 	}
 	removed := 0
 	// Deleting while enumerating may skip entries, so repeat until a pass
@@ -120,14 +126,14 @@ func purgeLegacyCache(ctx context.Context, root string) (int, error) {
 		n, failed, firstFailure, err := purgeLegacyCachePass(ctx, root)
 		removed += n
 		if err != nil {
-			return removed, err
+			return removed, errors.Join(stagingErr, err)
 		}
 		if n == 0 {
 			// The last pass saw every undeletable file exactly once.
 			if failed > 0 {
-				return removed, fmt.Errorf("%d legacy cache entries could not be removed; first: %w", failed, firstFailure)
+				return removed, errors.Join(stagingErr, fmt.Errorf("%d legacy cache entries could not be removed; first: %w", failed, firstFailure))
 			}
-			return removed, nil
+			return removed, stagingErr
 		}
 	}
 }
@@ -271,14 +277,15 @@ const (
 // TenantScope), so two tenants reading the same object URL never share an
 // entry.
 //
-// Hash input format: generation + "\x00" + scope + "\x00" + url + "|" + range.
-// The NUL separators make the scope boundary unambiguous: no URL or range
-// byte sequence can shift bytes into or out of the scope field. The
+// Hash input format: generation + "\x00" + scope + "\x00exact\x00" + url +
+// "\x00" + range. A URL string escapes NUL and header values cannot contain
+// it, so every field boundary is unambiguous, and the "exact" tag keeps a
+// key from ever equaling a BlockKey whatever Range a client sends. The
 // generation keeps a peer still running an older format from answering for
 // a key it derived differently.
 func CacheKey(scope, url, rangeHeader string) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s|%s", cacheGeneration, scope, url, rangeHeader)
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00exact\x00%s\x00%s", cacheGeneration, scope, url, rangeHeader)
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 

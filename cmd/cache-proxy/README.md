@@ -193,9 +193,9 @@ where tenants share a bucket with per-org path prefixes:
   credential set. Warehouses whose S3 access is brokered through STS
   AssumeRole always send it. With `generation` the current cache generation
   (`g2`), the legacy key is
-  `sha256(generation + "\x00" + scope + "\x00" + url + "|" + range)` and the
+  `sha256(generation + "\x00" + scope + "\x00exact\x00" + url + "\x00" + range)` and the
   block key is
-  `sha256(generation + "\x00" + scope + "\x00" + url + "|blk|" + idx + "|" + blockSize)`.
+  `sha256(generation + "\x00" + scope + "\x00block\x00" + url + "\x00" + idx + "\x00" + blockSize)`.
   A request that cannot present a tenant's session token misses that tenant's entries,
   local or from a peer, and goes to the origin, where S3 authorization
   applies. Requests without an `Authorization` header share the empty-scope
@@ -249,7 +249,7 @@ where tenants share a bucket with per-org path prefixes:
 
 ## Block-aligned mode
 
-The legacy cache key is `sha256(generation + "\x00" + scope + "\x00" + url + "|" + range)` — an
+The legacy cache key is `sha256(generation + "\x00" + scope + "\x00exact\x00" + url + "\x00" + range)` — an
 exact match on the client's
 `Range` header. DuckDB's Parquet reader rarely issues the same byte range
 twice, even across repeat runs of the same query: footer probes, row-group
@@ -261,7 +261,7 @@ miss rate on a workload that should have been fully warm.
 
 Block-aligned mode fixes this by keying the cache on fixed-size blocks of the
 underlying object instead of the client's exact range. The key is
-`sha256(generation + "\x00" + scope + "\x00" + url + "|blk|" + idx + "|" + blockSize)`, where `idx`
+`sha256(generation + "\x00" + scope + "\x00block\x00" + url + "\x00" + idx + "\x00" + blockSize)`, where `idx`
 is the block index (`start /
 blockSize`) and `blockSize` is part of the key so a config change can't serve
 a wrong-sized entry — old-size entries just become unreachable and age out

@@ -34,10 +34,20 @@ func logURL(u *url.URL) string {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
 }
 
-// telemetryError renders err for logs and traces with any copy of u's full
-// form, such as the one a transport error embeds, replaced by logURL(u).
+// telemetryError renders err for logs and traces without URL query strings.
+// A transport error embeds the URL of the hop that failed, which after a
+// redirect is not the inbound one, so both are reduced to logURL form.
 func telemetryError(err error, u *url.URL) string {
-	return strings.ReplaceAll(err.Error(), u.String(), logURL(u))
+	msg := err.Error()
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.URL != "" {
+		hop := "<url>"
+		if parsed, perr := url.Parse(ue.URL); perr == nil {
+			hop = logURL(parsed)
+		}
+		msg = strings.ReplaceAll(msg, ue.URL, hop)
+	}
+	return strings.ReplaceAll(msg, u.String(), logURL(u))
 }
 
 // requestSpanAttrs returns the attributes common to every proxied request,

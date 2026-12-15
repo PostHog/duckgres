@@ -810,3 +810,54 @@ func TestPurgeLegacyCacheContinuesPastFailures(t *testing.T) {
 		t.Fatalf("err = %v, want the EBUSY failure without the key", err)
 	}
 }
+
+// TestCacheAndBlockKeyFormatsAreDistinct: an exact-range key must never equal
+// a block key, whatever Range value a client sends, or an unparseable Range
+// could fill a block entry with bytes from the wrong offset.
+func TestCacheAndBlockKeyFormatsAreDistinct(t *testing.T) {
+	const url = "http://s3/bucket/f.parquet"
+	for _, scope := range []string{"", "scope"} {
+		if CacheKey(scope, url, "blk|3|1024") == BlockKey(scope, url, 3, 1024) {
+			t.Fatalf("scope %q: Range %q collides with block 3", scope, "blk|3|1024")
+		}
+	}
+	// The URL / Range boundary must be unambiguous too.
+	if CacheKey("", url+"?a=1|bytes=0-9", "") == CacheKey("", url+"?a=1", "bytes=0-9") {
+		t.Fatal("URL / Range boundary must be unambiguous")
+	}
+}
+
+// TestPurgeLegacyCacheContinuesPastStagingFailure: a staging directory that
+// cannot be removed must not stop the committed-file purge, which is what
+// frees space for an ENOSPC retry.
+func TestPurgeLegacyCacheContinuesPastStagingFailure(t *testing.T) {
+	root := t.TempDir()
+	staging := filepath.Join(root, ".tmp")
+	if err := os.MkdirAll(filepath.Join(staging, "sub"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staging, "sub", "partial"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(staging, "sub"), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(staging, "sub"), 0o750) })
+	if os.Remove(filepath.Join(staging, "sub", "partial")) == nil {
+		t.Skip("running with privileges that ignore directory permissions")
+	}
+	legacy := filepath.Join(root, strings.Repeat("ab", 32))
+	if err := os.WriteFile(legacy, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := purgeLegacyCache(context.Background(), root)
+	if removed != 1 {
+		t.Fatalf("removed = %d, want the committed legacy entry", removed)
+	}
+	if err == nil {
+		t.Fatal("the staging failure must still be reported")
+	}
+	if _, statErr := os.Stat(legacy); !os.IsNotExist(statErr) {
+		t.Fatalf("legacy entry still exists (err=%v)", statErr)
+	}
+}
