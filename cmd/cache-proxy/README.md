@@ -8,7 +8,7 @@ available, and forwards cache misses to origin object storage.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| `CACHE_DIR` | `/cache` | Local disk cache root. Entries live in a generation subdirectory (`<CACHE_DIR>/g2`); see [Security boundaries](#security-boundaries). |
+| `CACHE_DIR` | `/cache` | Local disk cache root. Entries live in a generation subdirectory (`<CACHE_DIR>/g3`); see [Security boundaries](#security-boundaries). |
 | `CACHE_MAX_PERCENT` | `80` | Target for committed cache bytes. The proxy retains a 5%-of-total-disk reserve and accounts for its own committed files as reclaimable, so a restart of an 80%-full cache does not mistake the cache itself for external disk use. Capacity is refreshed every minute; reductions apply immediately and recovery requires two consecutive healthy samples. |
 | `CACHE_MAX_ENTRIES` | `1000000` | Soft admission and convergence target for tracked LRU entries. Startup loads inspectable committed entries up to the independent 10,000,000-entry hard safety guardrail; values above that guardrail are clamped. |
 | `LISTEN_ADDR` | `:8080` | Forward proxy listener. |
@@ -192,7 +192,7 @@ where tenants share a bucket with per-org path prefixes:
   session token is part of the credential secret and unique per issued
   credential set. Warehouses whose S3 access is brokered through STS
   AssumeRole always send it. With `generation` the current cache generation
-  (`g2`), the legacy key is
+  (`g3`), the legacy key is
   `sha256(generation + "\x00" + scope + "\x00exact\x00" + url + "\x00" + range)` and the
   block key is
   `sha256(generation + "\x00" + scope + "\x00block\x00" + url + "\x00" + idx + "\x00" + blockSize)`.
@@ -216,12 +216,13 @@ where tenants share a bucket with per-org path prefixes:
   credential binding sit directly in `CACHE_DIR` under keys anyone can
   compute from an access key ID, so the proxy never opens them, the peer API
   cannot serve them, and a background purge deletes them after startup.
+  The purge also deletes `<CACHE_DIR>/g2`, whose entries could have been
+  filled from origin responses that did not match their key.
   The cache's free-space budget does not see them until the purge finishes,
   so cacheable reads are forwarded uncached until then, which on an upgraded
   node can take minutes. The generation tag also stops a peer still on the old image
-  from answering a new pod's lookup during a rollout. Rolling back to an image
-  without generations leaves `<CACHE_DIR>/g2` as unmanaged disk use; delete
-  it by hand.
+  from answering a new pod's lookup during a rollout. Rolling back to an earlier
+  image leaves `<CACHE_DIR>/g3` as unmanaged disk use; delete it by hand.
 - **The session token is a bearer credential for cached entries.** The proxy
   checks that a request presents a credential set's session token, not that
   its signature is valid or that the session has not expired. Anyone who
@@ -290,7 +291,7 @@ everything else keeps behaving exactly as it does with block mode off:
 | Absolute `Range: bytes=start-end` on a cacheable bucket `GET` | Block-aligned |
 | Missing `Range` | Legacy exact-range path |
 | Non-`GET` (`HEAD`, `PUT`, ...) | Passthrough (never cached), unchanged |
-| `GET` with more than one `Range` header line, a `Range` other than one absolute span, or a conditional header (`If-None-Match`, `If-Range`, ...) | Passthrough (never cached) |
+| `GET` with more than one `Range` header line, a `Range` other than one absolute span, or a conditional header (`If-None-Match`, `If-Range`, ...) | Passthrough (never cached), with transient origin errors retried. Range shapes count as `cache_proxy_block_fallback_total{reason="range_shape"}` |
 | Non-bucket `GET` (`CACHE_HOST_SUFFIXES` doesn't match) | Passthrough, unchanged |
 | `CACHE_BLOCK_SIZE_BYTES` or `CACHE_BLOCK_MAX_SPAN_BLOCKS` misconfigured (≤ 0) | Legacy exact-range path |
 | Requested block span cannot fit in the configured cache capacity | Legacy exact-range path |

@@ -467,17 +467,19 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 	// origin may honor another), a Range other than one absolute span
 	// (suffix, open-ended, multi-range), or a conditional header (the origin
 	// may answer 304, or a full 200 for a failed If-Range).
+	// shouldCache already admitted the host, so these go straight to the
+	// retrying uncached path that other bypassed reads use.
 	if !cacheableRange(r) {
 		if p.blockMode {
 			// The rollout runbook watches this series for range shapes the
 			// block cache cannot serve.
 			blockFallbackTotal.WithLabelValues("range_shape").Inc()
 		}
-		p.forward(w, r)
+		p.forwardUncached(w, r, true)
 		return
 	}
 	if hasConditionalHeader(r) {
-		p.forward(w, r)
+		p.forwardUncached(w, r, true)
 		return
 	}
 
@@ -919,6 +921,10 @@ const originErrorBodyCap = 1 << 20 // 1 MiB
 // connection can be reused. S3 error envelopes are well under this.
 const retryDrainLimit = 64 << 10
 
+// retryDrainTimeout bounds how long that drain may take, so a slow error
+// body cannot delay the retry.
+const retryDrainTimeout = 250 * time.Millisecond
+
 // originStatusError captures a non-2xx response from the origin so the
 // proxy can forward it back to the client verbatim. The status code, body,
 // and response headers are all preserved (minus hop-by-hop) so DuckDB sees
@@ -1113,7 +1119,10 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, ret
 			if isRetriableOriginFetchError(oe) && attempt < p.originRetryMaxAttempts {
 				// Drain a small error body so the connection can be reused
 				// for the retry while the origin is throttling.
+				// A stalled body is cut off by closing it after a short budget.
+				stop := time.AfterFunc(retryDrainTimeout, func() { _ = res.Body.Close() })
 				_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, retryDrainLimit))
+				stop.Stop()
 				_ = res.Body.Close()
 				return oe
 			}

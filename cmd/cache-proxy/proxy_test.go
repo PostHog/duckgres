@@ -2099,3 +2099,83 @@ func TestForwardUncachedTruncatedErrorBodyDropsOriginHeaders(t *testing.T) {
 		t.Errorf("502 carries origin Content-Encoding %q", v)
 	}
 }
+
+// TestHandleProxyNonAbsoluteRangeBypassRetriesAndAborts: a range the cache
+// cannot key is forwarded uncached through the same path as other bypassed
+// reads. A transient 503 is retried, and a body that breaks mid-stream breaks
+// the client's response instead of ending it cleanly.
+func TestHandleProxyNonAbsoluteRangeBypassRetriesAndAborts(t *testing.T) {
+	for _, rng := range []string{"bytes=-5", "bytes=15-"} {
+		var calls atomic.Int32
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("<Error><Code>SlowDown</Code></Error>"))
+				return
+			}
+			w.Header().Set("Content-Range", "bytes 15-19/20")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("fghij"))
+		})
+		rec := doForwardProxyRequest(newTestProxy(t), http.MethodGet, originURL+"/bucket/public/data.parquet", http.Header{"Range": []string{rng}})
+		if rec.Code != http.StatusPartialContent || rec.Body.String() != "fghij" || calls.Load() != 2 {
+			t.Fatalf("%s: got %d %q after %d origin calls, want 206 fghij after a retry", rng, rec.Code, rec.Body.String(), calls.Load())
+		}
+
+		_, brokenURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			conn, buf, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_, _ = buf.WriteString("HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+			_ = buf.Flush()
+			_ = conn.Close()
+		})
+		proxySrv := httptest.NewServer(http.HandlerFunc(newTestProxy(t).HandleProxy))
+		t.Cleanup(proxySrv.Close)
+		proxyURL, _ := url.Parse(proxySrv.URL)
+		client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+		req, _ := http.NewRequest(http.MethodGet, brokenURL+"/bucket/public/data.parquet", nil)
+		req.Header.Set("Range", rng)
+		resp, err := client.Do(req)
+		if err != nil {
+			continue // broke before headers, which also signals the failure
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err == nil {
+			t.Fatalf("%s: client read %q with no error; a truncated origin body must abort the response", rng, body)
+		}
+	}
+}
+
+// TestHandleProxyRejectsPartialContentForWholeObject: a 206 for a GET without
+// Range would store part of the object under the whole-object key, so it
+// fails closed and the next request gets the complete object.
+func TestHandleProxyRejectsPartialContentForWholeObject(t *testing.T) {
+	body := []byte("0123456789abcdefghij")
+	var calls atomic.Int32
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Range", "bytes 0-9/20")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(body[:10])
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	})
+	proxy := newTestProxy(t)
+	target := originURL + "/bucket/public/data.parquet"
+	if rec := doForwardProxyRequest(proxy, http.MethodGet, target, nil); rec.Code != http.StatusBadGateway {
+		t.Fatalf("206 for a whole-object GET: status = %d, want 502", rec.Code)
+	}
+	rec := doForwardProxyRequest(proxy, http.MethodGet, target, nil)
+	if rec.Code != http.StatusOK || rec.Body.String() != string(body) {
+		t.Fatalf("next request: status = %d body = %q, want 200 with the whole object", rec.Code, rec.Body.String())
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("origin calls = %d, want 2", got)
+	}
+}

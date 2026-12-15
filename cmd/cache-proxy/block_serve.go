@@ -25,7 +25,7 @@ var (
 	})
 	blockFallbackTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "cache_proxy_block_fallback_total",
-		Help: "Requests that fell back to the legacy exact-range path, by reason",
+		Help: "Block-mode requests not served from block-aligned entries, by reason. range_shape requests are forwarded uncached; the others fall back to the legacy exact-range path",
 	}, []string{"reason"}) // no_range, range_shape, entry_vanished, config, capacity
 	blockReadsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "cache_proxy_block_reads_total",
