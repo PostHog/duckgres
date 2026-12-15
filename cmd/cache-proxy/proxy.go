@@ -89,7 +89,7 @@ type CacheProxy struct {
 	// Content-Range responses. Disk blocks remain the durable cache; this map
 	// lets subsequent requests in the same process emit precise range headers
 	// and reject starts beyond EOF without another origin request.
-	objectSizes sync.Map // map[string]int64, keyed by full object URL
+	objectSizes sync.Map // map[string]int64, keyed by scope + NUL + full object URL
 }
 
 // fetchResult describes a body that fetchDedup has materialized onto local
@@ -420,7 +420,8 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 	// left entirely to the origin's authorization.
 	scope, cacheable := TenantScope(r)
 	if !cacheable {
-		p.forward(w, r)
+		credentialBypassTotal.Inc()
+		p.forwardUncached(w, r, true)
 		return
 	}
 	rangeHeader := r.Header.Get("Range")
@@ -894,7 +895,7 @@ func (p *CacheProxy) forward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forward target host not allowed", http.StatusForbidden)
 		return
 	}
-	p.forwardUncached(w, r)
+	p.forwardUncached(w, r, false)
 }
 
 // forwardUncached forwards a request to the origin without caching. Used for
@@ -921,7 +922,11 @@ func (p *CacheProxy) forward(w http.ResponseWriter, r *http.Request) {
 // Content-Length-bearing PUT, the proxy was rewriting it as chunked and
 // S3 rejected it. The fix is to mirror ContentLength + TransferEncoding +
 // Trailer from the inbound request so the proxy is wire-shape-transparent.
-func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request) {
+//
+// retryGET applies the origin retry policy of cacheable GETs
+// (retryOriginFetch) to a bodiless GET that bypasses the cache, so a
+// transient S3 503 or transport blip does not fail the read.
+func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request, retryGET bool) {
 	forwardRequestsTotal.WithLabelValues(r.Method).Inc()
 	forwardStart := time.Now()
 	ctx, span := proxyTracer.Start(r.Context(), "cache.forward", trace.WithAttributes(requestSpanAttrs(r)...))
@@ -932,7 +937,28 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request) {
 	}
 	r = r.WithContext(ctx)
 
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, r.URL.String(), r.Body)
+	newRequest := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, r.URL.String(), r.Body)
+		if err != nil {
+			return nil, err
+		}
+		// Mirror body-framing fields the inbound request had so Go's Transport
+		// sends the same encoding (Content-Length vs chunked) as DuckDB chose.
+		req.ContentLength = r.ContentLength
+		req.TransferEncoding = r.TransferEncoding
+		req.Trailer = r.Trailer
+		for k, vv := range r.Header {
+			if hopByHop[strings.ToLower(k)] || strings.EqualFold(k, cachePassthroughHeader) || isInternalPropagationHeader(k) {
+				continue
+			}
+			for _, v := range vv {
+				req.Header.Add(k, v)
+			}
+		}
+		req.Host = r.Host
+		return req, nil
+	}
+	req, err := newRequest()
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		slog.Warn("Forward-proxy request build failed.",
@@ -940,25 +966,42 @@ func (p *CacheProxy) forwardUncached(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	// Mirror body-framing fields the inbound request had so Go's Transport
-	// sends the same encoding (Content-Length vs chunked) as DuckDB chose.
-	req.ContentLength = r.ContentLength
-	req.TransferEncoding = r.TransferEncoding
-	req.Trailer = r.Trailer
-	for k, vv := range r.Header {
-		if hopByHop[strings.ToLower(k)] || strings.EqualFold(k, cachePassthroughHeader) || isInternalPropagationHeader(k) {
-			continue
-		}
-		for _, v := range vv {
-			req.Header.Add(k, v)
-		}
-	}
-	req.Host = r.Host
 
-	resp, err := p.client.Do(req)
+	var resp *http.Response
+	if retryGET && r.Method == http.MethodGet {
+		err = p.retryOriginFetch(r, span, func() error {
+			attemptReq, err := newRequest()
+			if err != nil {
+				return err
+			}
+			res, err := p.client.Do(attemptReq)
+			if err != nil {
+				return err
+			}
+			oe := &originStatusError{status: res.StatusCode}
+			if isRetriableOriginFetchError(oe) {
+				oe.headers = res.Header.Clone()
+				oe.body, _ = io.ReadAll(io.LimitReader(res.Body, originErrorBodyCap))
+				_ = res.Body.Close()
+				return oe
+			}
+			resp = res
+			return nil
+		})
+	} else {
+		resp, err = p.client.Do(req)
+	}
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		if writeOriginAddressRefusal(w, r, "forward", err) {
+			return
+		}
+		var oe *originStatusError
+		if errors.As(err, &oe) {
+			slog.Warn("Forward-proxy origin returned non-2xx.",
+				"method", r.Method, "url", r.URL.String(),
+				"status", oe.status, "body_preview", previewBody(oe.body))
+			oe.writeTo(w)
 			return
 		}
 		slog.Warn("Forward-proxy origin transport failed.",

@@ -208,7 +208,7 @@ func main() {
 	defer stopBackground()
 
 	// Initialize cache store
-	store, err := NewDiskCache(cacheDir, maxPercent, DiskCacheOptions{
+	store, err := NewDiskCache(cacheGenerationDir(cacheDir), maxPercent, DiskCacheOptions{
 		IncrementalSummary:      lookupMode == peerLookupSummary && peerService != "",
 		DynamicSummary:          summaryPublishFormat == summaryPublishDynamic,
 		SummaryMemoryLimitBytes: summaryMemoryLimit,
@@ -225,6 +225,18 @@ func main() {
 		}
 		os.Exit(1)
 	}
+	// The previous generation's files are already unreachable; reclaim their
+	// disk in the background.
+	go func() {
+		removed, err := purgeLegacyCache(rootCtx, cacheDir)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			slog.Error("Failed to purge legacy cache entries.", "removed", removed, "error", err)
+			return
+		}
+		if removed > 0 {
+			slog.Info("Purged legacy cache entries.", "removed", removed)
+		}
+	}()
 	// Track the disk's free space: when something outside the cache consumes
 	// it, the cache's budget shrinks instead of evicting healthy entries for
 	// room it never actually had and then ENOSPC-ing the fill.

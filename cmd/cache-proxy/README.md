@@ -8,7 +8,7 @@ available, and forwards cache misses to origin object storage.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| `CACHE_DIR` | `/cache` | Local disk cache directory. |
+| `CACHE_DIR` | `/cache` | Local disk cache root. Entries live in a generation subdirectory (`<CACHE_DIR>/g2`); see [Security boundaries](#security-boundaries). |
 | `CACHE_MAX_PERCENT` | `80` | Target for committed cache bytes. The proxy retains a 5%-of-total-disk reserve and accounts for its own committed files as reclaimable, so a restart of an 80%-full cache does not mistake the cache itself for external disk use. Capacity is refreshed every minute; reductions apply immediately and recovery requires two consecutive healthy samples. |
 | `CACHE_MAX_ENTRIES` | `1000000` | Soft admission and convergence target for tracked LRU entries. Startup loads inspectable committed entries up to the independent 10,000,000-entry hard safety guardrail; values above that guardrail are clamped. |
 | `LISTEN_ADDR` | `:8080` | Forward proxy listener. |
@@ -201,11 +201,31 @@ where tenants share a bucket with per-org path prefixes:
   whose signature is part of the URL and therefore of the key.
   Any other signed request (long-term keys without a session token, SigV2, a
   malformed or repeated header) is forwarded verbatim and never cached, so the
-  origin authorizes it every time; a warehouse configured with long-term
-  keys therefore gets no node caching. Neither the token nor the access key ID
+  origin authorizes it every time, with the same retries as a cacheable miss;
+  a warehouse configured with long-term keys therefore gets no node caching
+  (`cache_proxy_credential_bypass_total` counts these requests). Block mode
+  keys its in-memory object lengths by the same scope, so a request outside a
+  scope cannot learn an object's size from a local `416`. Neither the token nor the access key ID
   appears in a key. Peer traffic carries only these opaque keys, so the peer
-  protocol is unchanged. Changing the key format invalidates all existing
-  on-disk entries: they become unreachable and age out by LRU.
+  protocol is unchanged.
+- **Each key format is a cache generation.** Keys hash in a generation tag,
+  and entries live in `<CACHE_DIR>/<generation>`. Entries from before
+  credential binding sit directly in `CACHE_DIR` under keys anyone can
+  compute from an access key ID, so the proxy never opens them, the peer API
+  cannot serve them, and a background purge deletes them after startup.
+  Until the purge finishes they count as external disk use, which shrinks the
+  cache budget. The generation tag also stops a peer still on the old image
+  from answering a new pod's lookup during a rollout. Rolling back to an image
+  without generations leaves `<CACHE_DIR>/g2` as unmanaged disk use; delete
+  it by hand.
+- **The session token is a bearer credential for cached entries.** The proxy
+  checks that a request presents a credential set's session token, not that
+  its signature is valid or that the session has not expired. Anyone who
+  learns a session token and its access key ID can read that session's
+  cached entries until they are evicted, including from an S3 presigned URL
+  signed by that session, which carries both in its query string. Duckgres
+  does not presign URLs with worker credentials; keep it that way, and treat
+  the session token as being as sensitive as the secret key.
 - **The relay surface is locked down.** Every origin connection, on the
   forward path and through `CONNECT`, must reach a public address: a dialer
   `Control` hook checks the resolved IP of each connection attempt and refuses

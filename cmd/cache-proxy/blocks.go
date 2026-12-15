@@ -88,10 +88,11 @@ func blockSpan(start, end, blockSize int64) (firstIdx, lastIdx int64) {
 // scope binds the requester's STS credentials (see TenantScope), so two
 // tenants reading the same object URL never share a block.
 //
-// Hash input format: scope + "\x00" + url + "|blk|" + idx + "|" + blockSize.
-// The NUL separator makes the scope boundary unambiguous, same as CacheKey.
+// Hash input format: generation + "\x00" + scope + "\x00" + url + "|blk|" +
+// idx + "|" + blockSize. The NUL separators make the scope boundary
+// unambiguous, same as CacheKey.
 func BlockKey(scope, url string, blockIdx, blockSize int64) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s\x00%s|blk|%d|%d", scope, url, blockIdx, blockSize)
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s|blk|%d|%d", cacheGeneration, scope, url, blockIdx, blockSize)
 	return fmt.Sprintf("%x", h.Sum(nil))
 }

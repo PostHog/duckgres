@@ -1,12 +1,19 @@
 package main
 
 import (
+	"context"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func TestTenantScope(t *testing.T) {
@@ -300,6 +307,7 @@ func TestHandleProxyUnboundCredentialsBypassCache(t *testing.T) {
 			})
 			target := originURL + "/bucket/org-a/data.parquet"
 			signed := http.Header{"Range": []string{"bytes=0-12"}, "Authorization": []string{auth}}
+			bypassesBefore := testutil.ToFloat64(credentialBypassTotal)
 
 			for i := 1; i <= 2; i++ {
 				rec := doForwardProxyRequest(proxy, http.MethodGet, target, signed)
@@ -309,6 +317,10 @@ func TestHandleProxyUnboundCredentialsBypassCache(t *testing.T) {
 				if got := calls.Load(); got != int32(i) {
 					t.Fatalf("origin calls after signed request %d = %d, want %d (must not be cached)", i, got, i)
 				}
+			}
+
+			if got := testutil.ToFloat64(credentialBypassTotal) - bypassesBefore; got != 2 {
+				t.Fatalf("credential bypasses = %v, want 2", got)
 			}
 
 			// An unsigned request for the same URL must not find the signed
@@ -401,5 +413,127 @@ func TestBlockModeTenantIsolation(t *testing.T) {
 	}
 	if got := originCalls.Load(); got != 2 {
 		t.Fatalf("origin calls after tenant B repeat = %d, want 2", got)
+	}
+}
+
+// TestBlockModeObjectSizeIsScoped: the object length block mode learns from a
+// fill is private metadata. A request outside the filler's scope must reach
+// the origin and get its 403, not a local 416 carrying the exact length.
+func TestBlockModeObjectSizeIsScoped(t *testing.T) {
+	const blockSize = 1024
+	body := []byte(strings.Repeat("victim-secret-", 300)) // 4200 bytes
+	calls, originURL := newAuthorizingOrigin(t, "ASIAVICTIM", "victim-token", body)
+	proxy := newTestProxy(t)
+	proxy.blockMode = true
+	proxy.blockSize = blockSize
+	proxy.maxSpanBlocks = 8
+	target := originURL + "/bucket/org-victim/data.parquet"
+
+	if rec := doForwardProxyRequest(proxy, http.MethodGet, target, stsRequestHeaders("ASIAVICTIM", "victim-token", "bytes=0-2047")); rec.Code != http.StatusPartialContent {
+		t.Fatalf("victim: status = %d, want 206", rec.Code)
+	}
+	outsiders := map[string]http.Header{
+		"unsigned":      {"Range": []string{"bytes=10000-10999"}},
+		"other session": stsRequestHeaders("ASIAVICTIM", "attacker-token", "bytes=10000-10999"),
+	}
+	for name, h := range outsiders {
+		before := calls.Load()
+		rec := doForwardProxyRequest(proxy, http.MethodGet, target, h)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s: status = %d (Content-Range %q), want origin's 403", name, rec.Code, rec.Header().Get("Content-Range"))
+		}
+		if got := calls.Load(); got == before {
+			t.Errorf("%s: answered without asking the origin", name)
+		}
+	}
+}
+
+// TestHandleProxyUnboundCredentialsRetryTransientOrigin: a GET that bypasses
+// the cache keeps the origin retry policy cacheable GETs get, so a transient
+// S3 503 does not fail the read.
+func TestHandleProxyUnboundCredentialsRetryTransientOrigin(t *testing.T) {
+	proxy := newTestProxy(t)
+	var calls atomic.Int32
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("<Error><Code>SlowDown</Code></Error>"))
+			return
+		}
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("private-bytes"))
+	})
+	h := http.Header{
+		"Range":         []string{"bytes=0-12"},
+		"Authorization": []string{"AWS4-HMAC-SHA256 Credential=AKIASTATIC/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc"},
+	}
+	rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/org-a/data.parquet", h)
+	if rec.Code != http.StatusPartialContent || rec.Body.String() != "private-bytes" {
+		t.Fatalf("status = %d body = %q, want 206 private-bytes after a retry", rec.Code, rec.Body.String())
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("origin calls = %d, want 2", got)
+	}
+}
+
+// TestCacheGenerationRetiresLegacyEntries: entries written before credential
+// binding are addressable by keys anyone can compute from an access key ID,
+// so the upgraded proxy must neither derive those keys nor serve those files
+// through the peer API, and the files are purged.
+func TestCacheGenerationRetiresLegacyEntries(t *testing.T) {
+	const url = "http://s3/bucket/org-a/data.parquet"
+	legacyKey := func(format string, args ...any) string {
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf(format, args...))))
+	}
+	// The pre-upgrade formats, computed independently of CacheKey/BlockKey.
+	if CacheKey("", url, "bytes=0-9") == legacyKey("%s\x00%s|%s", "", url, "bytes=0-9") {
+		t.Fatal("public-namespace CacheKey must differ from the legacy format")
+	}
+	if BlockKey("", url, 0, 1024) == legacyKey("%s\x00%s|blk|%d|%d", "", url, 0, 1024) {
+		t.Fatal("public-namespace BlockKey must differ from the legacy format")
+	}
+
+	root := t.TempDir()
+	legacy := legacyKey("%s\x00%s|%s", "ASIAVICTIM", url, "bytes=0-9")
+	mustWrite := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("victim-secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(filepath.Join(root, legacy))
+	mustWrite(filepath.Join(root, ".tmp", "partial"))
+	mustWrite(filepath.Join(root, "unrelated.txt"))
+
+	store, err := NewDiskCache(cacheGenerationDir(root), 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := NewCacheProxy(store, nil, nil)
+	rec := httptest.NewRecorder()
+	proxy.HandlePeerGet(rec, httptest.NewRequest(http.MethodGet, "/cache/get?key="+legacy, nil))
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "victim-secret") {
+		t.Fatalf("peer get of a legacy key: status = %d body = %q, want 404", rec.Code, rec.Body.String())
+	}
+
+	removed, err := purgeLegacyCache(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1 legacy entry", removed)
+	}
+	for _, gone := range []string{legacy, ".tmp"} {
+		if _, err := os.Stat(filepath.Join(root, gone)); !os.IsNotExist(err) {
+			t.Errorf("%s still exists after purge (err=%v)", gone, err)
+		}
+	}
+	for _, kept := range []string{"unrelated.txt", cacheGeneration} {
+		if _, err := os.Stat(filepath.Join(root, kept)); err != nil {
+			t.Errorf("%s must survive the purge: %v", kept, err)
+		}
 	}
 }

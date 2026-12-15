@@ -32,6 +32,70 @@ func IsValidCacheKey(key string) bool {
 	return validCacheKey.MatchString(key)
 }
 
+// cacheGeneration names the on-disk and key format of the cache. Entries from
+// the previous generation were keyed by the bare SigV4 access key ID, so
+// anyone who knows an access key ID and URL can compute their keys. The cache
+// therefore lives in CACHE_DIR/<generation>, which makes those files
+// unreachable from the first request, and purgeLegacyCache deletes them.
+// Bump it whenever a key format change must stop old entries being served.
+const cacheGeneration = "g2"
+
+// cacheGenerationDir returns the directory under the CACHE_DIR root that
+// holds the current generation's entries.
+func cacheGenerationDir(root string) string {
+	return filepath.Join(root, cacheGeneration)
+}
+
+// purgeLegacyCache deletes the pre-generation cache: committed entries
+// directly under root and root's temporary directory. Anything else under
+// root, including generation directories, is left alone. It returns the
+// number of entries removed. It runs after the current generation is serving,
+// so it never delays startup; the legacy files are unreachable either way.
+func purgeLegacyCache(ctx context.Context, root string) (int, error) {
+	if err := os.RemoveAll(filepath.Join(root, tmpSubdir)); err != nil {
+		return 0, fmt.Errorf("remove legacy temp dir: %w", err)
+	}
+	removed := 0
+	// Deleting while enumerating may skip entries, so repeat until a pass
+	// finds nothing left to remove.
+	for {
+		n, err := purgeLegacyCachePass(ctx, root)
+		removed += n
+		if err != nil || n == 0 {
+			return removed, err
+		}
+	}
+}
+
+func purgeLegacyCachePass(ctx context.Context, root string) (removed int, err error) {
+	dir, err := os.Open(root)
+	if err != nil {
+		return 0, fmt.Errorf("open cache root %s: %w", root, err)
+	}
+	defer func() { _ = dir.Close() }()
+	for {
+		if err := ctx.Err(); err != nil {
+			return removed, err
+		}
+		entries, readErr := dir.ReadDir(1024)
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !IsValidCacheKey(entry.Name()) {
+				continue
+			}
+			if err := os.Remove(filepath.Join(root, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return removed, fmt.Errorf("remove legacy cache entry: %w", err)
+			}
+			removed++
+		}
+		if errors.Is(readErr, io.EOF) {
+			return removed, nil
+		}
+		if readErr != nil {
+			return removed, fmt.Errorf("read cache root %s: %w", root, readErr)
+		}
+	}
+}
+
 // tmpSubdir holds in-progress streamed writes. It lives under the cache dir so
 // the temp file and its final destination share a filesystem and os.Rename is
 // atomic. Entries here are never servable and are excluded from scan/accounting.
@@ -138,12 +202,14 @@ const (
 // TenantScope), so two tenants reading the same object URL never share an
 // entry.
 //
-// Hash input format: scope + "\x00" + url + "|" + range. The NUL separator
-// makes the scope boundary unambiguous: no URL or range byte sequence can
-// shift bytes into or out of the scope field.
+// Hash input format: generation + "\x00" + scope + "\x00" + url + "|" + range.
+// The NUL separators make the scope boundary unambiguous: no URL or range
+// byte sequence can shift bytes into or out of the scope field. The
+// generation keeps a peer still running an older format from answering for
+// a key it derived differently.
 func CacheKey(scope, url, rangeHeader string) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s\x00%s|%s", scope, url, rangeHeader)
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s|%s", cacheGeneration, scope, url, rangeHeader)
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
