@@ -1804,10 +1804,13 @@ func TestHandleProxyNonAbsoluteRangesBypassCache(t *testing.T) {
 	for _, blockMode := range []bool{false, true} {
 		for _, rng := range []string{"bytes=-5", "bytes=15-", "bytes=0-1,5-6"} {
 			var calls atomic.Int32
+			var mu sync.Mutex
 			var gotRanges []string
 			_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
+				mu.Lock()
 				gotRanges = append(gotRanges, strings.Join(r.Header.Values("Range"), "|"))
+				mu.Unlock()
 				w.Header().Set("Content-Range", "bytes 15-19/20")
 				w.Header().Set("X-Origin-Marker", "origin")
 				w.WriteHeader(http.StatusPartialContent)
@@ -1826,6 +1829,8 @@ func TestHandleProxyNonAbsoluteRangesBypassCache(t *testing.T) {
 			if got := calls.Load(); got != 2 {
 				t.Fatalf("block mode %v, %s: origin calls = %d, want 2 (never cached)", blockMode, rng, got)
 			}
+			mu.Lock()
+			defer mu.Unlock()
 			for _, got := range gotRanges {
 				if got != rng {
 					t.Fatalf("block mode %v: origin received Range %q, want %q", blockMode, got, rng)
@@ -1959,6 +1964,59 @@ func TestHandleProxyRejectsMalformedPartialBody(t *testing.T) {
 		rec := doForwardProxyRequest(proxy, http.MethodGet, target, h)
 		if rec.Code != http.StatusPartialContent || rec.Body.String() != "0123456789" || calls.Load() != 2 {
 			t.Fatalf("%s: next request: status = %d body = %q calls = %d, want a fresh 206 from the origin", name, rec.Code, rec.Body.String(), calls.Load())
+		}
+	}
+}
+
+// headerEditingWriter lets an origin handler adjust the response headers
+// serveSyntheticRanged sets, just before they are sent.
+type headerEditingWriter struct {
+	http.ResponseWriter
+	edit func(http.Header)
+}
+
+func (w headerEditingWriter) WriteHeader(code int) {
+	w.edit(w.Header())
+	w.ResponseWriter.WriteHeader(code)
+}
+
+// TestHandleProxyRejectsDuplicateContentRange: a 206 with two Content-Range
+// values does not say which bytes its body holds, so it is never cached,
+// even when the first value matches the request.
+func TestHandleProxyRejectsDuplicateContentRange(t *testing.T) {
+	for _, blockMode := range []bool{false, true} {
+		body := []byte("0123456789abcdefghij")
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			serveSyntheticRanged(headerEditingWriter{w, func(h http.Header) {
+				h.Add("Content-Range", "bytes 0-0/20")
+			}}, r, body)
+		})
+		proxy := newTestProxy(t)
+		proxy.blockMode = blockMode
+		rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/public/data.parquet", http.Header{"Range": []string{"bytes=10-19"}})
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("block mode %v: status = %d body = %q, want 502", blockMode, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// TestHandleProxyAcceptsMixedCaseRangeUnit: range unit names are
+// case-insensitive, so "Bytes" is a valid Content-Range.
+func TestHandleProxyAcceptsMixedCaseRangeUnit(t *testing.T) {
+	for _, blockMode := range []bool{false, true} {
+		body := []byte("0123456789abcdefghij")
+		_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			serveSyntheticRanged(headerEditingWriter{w, func(h http.Header) {
+				if v := h.Get("Content-Range"); v != "" {
+					h.Set("Content-Range", "Bytes"+strings.TrimPrefix(v, "bytes"))
+				}
+			}}, r, body)
+		})
+		proxy := newTestProxy(t)
+		proxy.blockMode = blockMode
+		rec := doForwardProxyRequest(proxy, http.MethodGet, originURL+"/bucket/public/data.parquet", http.Header{"Range": []string{"bytes=10-19"}})
+		if rec.Code != http.StatusPartialContent || rec.Body.String() != "abcdefghij" {
+			t.Fatalf("block mode %v: status = %d body = %q, want 206 abcdefghij", blockMode, rec.Code, rec.Body.String())
 		}
 	}
 }

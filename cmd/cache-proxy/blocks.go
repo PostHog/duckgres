@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 )
@@ -33,11 +34,31 @@ func parseAbsoluteRange(rangeHeader string) (start, end int64, ok bool) {
 	return start, end, true
 }
 
+// singleContentRange returns the response's Content-Range, or "" (which no
+// parser accepts) when there are several: they would not say which bytes the
+// body holds.
+func singleContentRange(h http.Header) string {
+	if v := h.Values("Content-Range"); len(v) == 1 {
+		return v[0]
+	}
+	return ""
+}
+
+// cutBytesUnit strips the "bytes " unit from a Content-Range value. Range
+// unit names are case-insensitive (RFC 9110 section 14.1).
+func cutBytesUnit(header string) (string, bool) {
+	const unit = "bytes "
+	if len(header) < len(unit) || !strings.EqualFold(header[:len(unit)], unit) {
+		return "", false
+	}
+	return header[len(unit):], true
+}
+
 // parsePartialContentRange parses the response form
 // "bytes start-end/completeLength". Block mode requires a known complete
 // length so it can distinguish a legitimate short tail from a truncated body.
 func parsePartialContentRange(header string) (start, end, completeLength int64, ok bool) {
-	spec, found := strings.CutPrefix(header, "bytes ")
+	spec, found := cutBytesUnit(header)
 	if !found {
 		return 0, 0, 0, false
 	}
@@ -66,8 +87,9 @@ func parsePartialContentRange(header string) (start, end, completeLength int64, 
 
 // parseUnsatisfiedContentRange parses the 416 response form "bytes */N".
 func parseUnsatisfiedContentRange(header string) (completeLength int64, ok bool) {
-	total, found := strings.CutPrefix(header, "bytes */")
-	if !found || total == "" {
+	spec, found := cutBytesUnit(header)
+	total, isUnsatisfied := strings.CutPrefix(spec, "*/")
+	if !found || !isUnsatisfied || total == "" {
 		return 0, false
 	}
 	completeLength, err := strconv.ParseInt(total, 10, 64)

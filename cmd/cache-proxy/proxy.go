@@ -725,7 +725,7 @@ func (p *CacheProxy) fetchOriginOnce(cacheKey string, r *http.Request) (int64, s
 		// An unknown object length ("/*") hides whether a shorter span was
 		// clamped at EOF, so it must match the requested span exactly:
 		// standing in end+1 for the length makes the clamp a no-op.
-		contentRange := resp.Header.Get("Content-Range")
+		contentRange := singleContentRange(resp.Header)
 		if spec, unknown := strings.CutSuffix(contentRange, "/*"); unknown {
 			contentRange = spec + "/" + strconv.FormatInt(end+1, 10)
 		}
