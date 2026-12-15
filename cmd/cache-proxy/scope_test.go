@@ -688,3 +688,52 @@ func TestBlockModeWarmTailAfterSizeEviction(t *testing.T) {
 		t.Errorf("origin calls = %d, want 0", got)
 	}
 }
+
+// TestBlockModePeerTailClampsRange: a short tail block fetched from a peer
+// bounds the range just like a local one, so the first read past EOF does
+// not ask the origin for blocks that cannot exist.
+func TestBlockModePeerTailClampsRange(t *testing.T) {
+	const blockSize = 1024
+	body := make([]byte, 4200)
+	for i := range body {
+		body[i] = byte(i % 251)
+	}
+	var calls atomic.Int32
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	target := originURL + "/bucket/public/data.parquet"
+
+	peerStore := newTestCache(t)
+	if _, err := peerStore.PutStream(BlockKey("", target, 4, blockSize), bytes.NewReader(body[4*blockSize:])); err != nil {
+		t.Fatal(err)
+	}
+	peer := NewCacheProxy(peerStore, nil, nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/cache/has", peer.HandlePeerHas)
+	mux.HandleFunc("/cache/get", peer.HandlePeerGet)
+	peerSrv := httptest.NewServer(mux)
+	t.Cleanup(peerSrv.Close)
+
+	proxy := NewCacheProxy(newTestCache(t), peerManagerWith([]string{strings.TrimPrefix(peerSrv.URL, "http://")}), nil)
+	proxy.originRetryInitialBackoff = 0
+	proxy.originRetryMaxBackoff = 0
+	proxy.blockMode = true
+	proxy.blockSize = blockSize
+	proxy.maxSpanBlocks = 8
+
+	rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=4100-6000"}})
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206 from the peer's tail block", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Range"); got != "bytes 4100-4199/4200" {
+		t.Errorf("Content-Range = %q, want bytes 4100-4199/4200", got)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), body[4100:]) {
+		t.Errorf("body mismatch: got %d bytes", rec.Body.Len())
+	}
+	if got := calls.Load(); got != 0 {
+		t.Errorf("origin calls = %d, want 0", got)
+	}
+}

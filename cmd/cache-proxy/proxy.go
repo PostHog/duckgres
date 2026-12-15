@@ -446,7 +446,6 @@ func (p *CacheProxy) HandleProxy(w http.ResponseWriter, r *http.Request) {
 	// Thread the cache request span context into origin/peer work below.
 	ctx, span := proxyTracer.Start(r.Context(), "cache.get", trace.WithAttributes(requestSpanAttrs(r)...))
 	defer span.End()
-	span.SetAttributes(attribute.String("duckgres.cache.key", cacheKey))
 	r = r.WithContext(ctx)
 
 	if reader, size, ok := p.store.Open(cacheKey); ok {

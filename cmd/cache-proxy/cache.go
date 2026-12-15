@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -26,6 +27,21 @@ import (
 // that isn't a clean hex digest is rejected to prevent filepath traversal
 // when composing the on-disk path.
 var validCacheKey = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// A cache key is the only credential a peer read needs, so a full key must
+// never reach traces or logs. keyRef shortens a key to a prefix that
+// correlates log lines but cannot address an entry, and redactKey removes a
+// key from text such as an error that embeds a peer URL or a file path.
+func keyRef(key string) string {
+	return key[:min(len(key), 12)]
+}
+
+func redactKey(text, key string) string {
+	if key == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, key, keyRef(key)+"…")
+}
 
 // IsValidCacheKey returns true if key is a 64-char lowercase hex string.
 func IsValidCacheKey(key string) bool {

@@ -286,3 +286,55 @@ func TestPeerTransferCancellationStopsPeerWork(t *testing.T) {
 		t.Fatal("canceled peer transfer succeeded")
 	}
 }
+
+// TestTracesOmitCacheKeys: a cache key is the only credential a peer read
+// needs, so no exported span may carry one, in an attribute, the status, or
+// a recorded error that embeds the peer request URL.
+func TestTracesOmitCacheKeys(t *testing.T) {
+	sr := withSpanRecorder(t)
+	proxy := newTestProxy(t)
+	_, originURL := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("object-bytes"))
+	})
+	target := originURL + "/bucket/public/data.parquet"
+	if rec := doForwardProxyRequest(proxy, http.MethodGet, target, http.Header{"Range": []string{"bytes=0-11"}}); rec.Code != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206", rec.Code)
+	}
+	missKey := CacheKey("", target, "bytes=0-11")
+
+	// A peer that refuses the connection makes the transport error embed the
+	// /cache/get URL, and with it the key.
+	closed := httptest.NewServer(http.NotFoundHandler())
+	holder := strings.TrimPrefix(closed.URL, "http://")
+	closed.Close()
+	peerKey := strings.Repeat("ab", 32)
+	if _, ok := peerManagerWith([]string{holder}).FetchFromPeer(context.Background(), holder, peerKey, false, func(r io.Reader) (int64, error) {
+		return io.Copy(io.Discard, r)
+	}); ok {
+		t.Fatal("FetchFromPeer to a closed peer must fail")
+	}
+
+	spans := sr.Ended()
+	if len(spans) == 0 {
+		t.Fatal("no spans recorded")
+	}
+	for _, span := range spans {
+		texts := []string{span.Status().Description}
+		for _, attr := range span.Attributes() {
+			texts = append(texts, attr.Value.String())
+		}
+		for _, event := range span.Events() {
+			for _, attr := range event.Attributes {
+				texts = append(texts, attr.Value.String())
+			}
+		}
+		for _, text := range texts {
+			for _, key := range []string{missKey, peerKey} {
+				if strings.Contains(text, key) {
+					t.Errorf("span %s exports cache key %s in %q", span.Name(), key, text)
+				}
+			}
+		}
+	}
+}

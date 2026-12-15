@@ -310,6 +310,26 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 		missRunStart = -1
 		return true
 	}
+	// clampToCachedTail treats a short block now on local disk, whether it
+	// was already cached or just arrived from a peer, as the object's tail
+	// and clamps the range to it. A range past EOF then fetches no blocks that
+	// cannot exist, even when the remembered object size was evicted or lost
+	// on restart. It returns false after answering 416.
+	clampToCachedTail := func(key string, idx int64) bool {
+		size, ok := p.store.SizeOf(key)
+		if !ok || size <= 0 || size >= p.blockSize {
+			return true
+		}
+		objectSize := idx*p.blockSize + size
+		p.rememberObjectSize(scope, urlStr, objectSize)
+		if start >= objectSize {
+			writeRangeNotSatisfiable(w, objectSize)
+			return false
+		}
+		end = min(end, objectSize-1)
+		lastIdx = end / p.blockSize
+		return true
+	}
 	for idx := firstIdx; idx <= lastIdx; idx++ {
 		key := BlockKey(scope, urlStr, idx, p.blockSize)
 		if p.blockPresent(key) {
@@ -319,18 +339,8 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 			if idx > lastIdx {
 				break
 			}
-			// A short cached block is the object's tail. Clamp to it now, so
-			// a range past EOF does not fetch blocks that cannot exist when
-			// the remembered object size was evicted or lost on restart.
-			if size, ok := p.store.SizeOf(key); ok && size > 0 && size < p.blockSize {
-				objectSize := idx*p.blockSize + size
-				p.rememberObjectSize(scope, urlStr, objectSize)
-				if start >= objectSize {
-					writeRangeNotSatisfiable(w, objectSize)
-					return true
-				}
-				end = min(end, objectSize-1)
-				lastIdx = end / p.blockSize
+			if !clampToCachedTail(key, idx) {
+				return true
 			}
 			nLocal++
 			continue
@@ -369,6 +379,9 @@ func (p *CacheProxy) serveBlockAligned(w http.ResponseWriter, r *http.Request, r
 				}
 				if idx > lastIdx {
 					break
+				}
+				if !clampToCachedTail(key, idx) {
+					return true
 				}
 				nPeer++
 				continue
