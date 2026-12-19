@@ -76,8 +76,13 @@ jobs:
                       # as the credential-refresh scheduler keeps rotating the
                       # ducklake_s3 secret.
                       httpfs: "v1.5.5-cred-refresh-write-retry"
-                      # First PostHog DuckLake release built for DuckDB 1.5.5.
-                      ducklake: "v1.0-posthog.7"
+                      # PostHog DuckLake fork release for DuckDB 1.5.5. This
+                      # row, not the Dockerfile ARG default, decides what the
+                      # worker image ships, and the value is duplicated in
+                      # e2e-mw-dev.yml, scenario-dev.yml, Dockerfile and
+                      # Dockerfile.worker: change all five together, plus
+                      # EXPECT_DUCKLAKE_SHA in tests/mw-dev/e2e/harness.sh.
+                      ducklake: "v1.0-posthog.9"
                       # The stable 1.5.5 scanner predates duckdb-postgres
                       # 71b85668, which fixes inconsistent snapshots across
                       # scan connections, so we need a nightly build. The

@@ -142,14 +142,14 @@ WORKER_INSPECTION_ATTEMPTS=30
 
 # The bundled engine and extensions MUST be the PostHog forks. The extension
 # SHAs are what duckdb_extensions() reports for the tags the image pins
-# (DUCKLAKE_EXTENSION_TAG=v1.0-posthog.7, HTTPFS_EXTENSION_TAG=v1.5.5-cred-refresh-write-retry).
+# (DUCKLAKE_EXTENSION_TAG=v1.0-posthog.9, HTTPFS_EXTENSION_TAG=v1.5.5-cred-refresh-write-retry).
 # The engine itself is the PostHog/duckdb patchline build: library_version
 # stays v1.5.5 (extension resolution), while source_id identifies the
 # patchline commit (PostHog/duckdb v1.5.5-posthog.5, gcc-toolset-12).
 # If the image accidentally ships upstream, the version/source differs and we fail.
 EXPECT_DUCKDB_VERSION="v1.5.5"
 EXPECT_DUCKDB_SOURCE_ID="697fa6fb44"
-EXPECT_DUCKLAKE_SHA="6768849c"
+EXPECT_DUCKLAKE_SHA="50416335"
 EXPECT_HTTPFS_SHA="575da0b"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -1960,6 +1960,54 @@ explain_ducklake() { # org password
   out="$(pg "$1" "$2" ducklake "EXPLAIN ANALYZE SELECT count(*) FROM $t WHERE id > 1;")"
   [ -n "$out" ] || fail "$1 EXPLAIN ANALYZE returned empty output"
   pg "$1" "$2" ducklake "DROP TABLE $t;"
+}
+
+# Regression for the two DuckLake fork fixes in v1.0-posthog.9.
+#  1. A transaction that renames two tables (the publish swap the data-import
+#     workflow runs: live -> previous, shadow -> live) must commit both tables
+#     into their own schema. The engine bug read the schema from a freed cache
+#     entry at COMMIT and could record them in `main` with an absolute path, so
+#     the live table vanished from its schema until the next import.
+#  2. Loading the catalog reads only the column rows visible at the snapshot,
+#     filtered inside the metadata Postgres. A table whose columns were
+#     dropped, added and renamed must show exactly its current columns.
+# The use-after-free itself needs a second session to evict the first one's
+# schema cache entry between its statements and its COMMIT, which is a race the
+# Job cannot force; the fork's own test covers it
+# (test/sql/transaction/rename_table_schema_cache_pin.test). What this proves
+# on a real cluster is that the swap and the filtered catalog load are correct
+# with the bundled postgres_scanner, which the fork's CI does not use.
+ducklake_swap_and_column_history() { # org password
+  log "DuckLake transactional rename swap + column-history catalog load on $1"
+  s="e2e_swap_$(echo "$1" | tr -c 'a-z0-9' _)"
+  pg "$1" "$2" ducklake "CREATE SCHEMA IF NOT EXISTS $s;
+    DROP TABLE IF EXISTS $s.swap_live; DROP TABLE IF EXISTS $s.swap_previous;
+    DROP TABLE IF EXISTS $s.swap_shadow; DROP TABLE IF EXISTS $s.hist;
+    CREATE TABLE $s.swap_live(id INT); INSERT INTO $s.swap_live VALUES (1);
+    CREATE TABLE $s.swap_shadow(id INT); INSERT INTO $s.swap_shadow VALUES (2),(3);"
+  pg_script "$1" "$2" ducklake "BEGIN;
+ALTER TABLE $s.swap_live RENAME TO swap_previous;
+ALTER TABLE $s.swap_shadow RENAME TO swap_live;
+COMMIT;" >/dev/null || fail "$1 DuckLake rename swap transaction failed"
+  n="$(pg "$1" "$2" ducklake "SELECT COUNT(*) FROM $s.swap_live;")"
+  [ "$n" = "2" ] || fail "$1 swapped-in table rowcount=$n want 2 (the shadow table's rows)"
+  n="$(pg "$1" "$2" ducklake "SELECT COUNT(*) FROM $s.swap_previous;")"
+  [ "$n" = "1" ] || fail "$1 swapped-out table rowcount=$n want 1 (the old live table's row)"
+  n="$(pg "$1" "$2" ducklake "SELECT COUNT(*) FROM duckdb_tables() WHERE database_name = 'ducklake' AND table_name IN ('swap_live','swap_previous','swap_shadow') AND schema_name = '$s';")"
+  [ "$n" = "2" ] || fail "$1 schema $s holds $n of the swapped tables, want 2"
+  n="$(pg "$1" "$2" ducklake "SELECT COUNT(*) FROM duckdb_tables() WHERE database_name = 'ducklake' AND table_name IN ('swap_live','swap_previous','swap_shadow') AND schema_name <> '$s';")"
+  [ "$n" = "0" ] || fail "$1 $n swapped table(s) were committed outside schema $s (rename lost its schema)"
+
+  pg "$1" "$2" ducklake "CREATE TABLE $s.hist(a INT, b INT, c INT); INSERT INTO $s.hist VALUES (1,2,3);
+    ALTER TABLE $s.hist DROP COLUMN b;
+    ALTER TABLE $s.hist ADD COLUMN d VARCHAR;
+    ALTER TABLE $s.hist RENAME COLUMN c TO c2;"
+  cols="$(pg "$1" "$2" ducklake "SELECT string_agg(column_name, ',' ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'ducklake' AND schema_name = '$s' AND table_name = 'hist';")"
+  [ "$cols" = "a,c2,d" ] || fail "$1 catalog load returned columns '$cols' for a table with column history, want 'a,c2,d'"
+  row="$(pg "$1" "$2" ducklake "SELECT a, c2, d IS NULL FROM $s.hist;")"
+  [ "$row" = "1|3|t" ] || fail "$1 table with column history returned '$row', want '1|3|t'"
+
+  pg "$1" "$2" ducklake "DROP TABLE $s.swap_live; DROP TABLE $s.swap_previous; DROP TABLE $s.hist; DROP SCHEMA $s;"
 }
 
 # Regression for the S3-throttling backfill failure: a sustained HTTP 503
@@ -4959,6 +5007,7 @@ lane_cnpg() { # full wire/catalog/concurrency/sizing coverage on the cnpg org
   query_log_access_metadata "$CNPG" "$cnpg_pw"
   binary_copy_round_trip "$CNPG" "$cnpg_pw"
   explain_ducklake       "$CNPG" "$cnpg_pw"
+  ducklake_swap_and_column_history "$CNPG" "$cnpg_pw"  # fork v1.0-posthog.9 regressions
   httpfs_retry_budget    "$CNPG" "$cnpg_pw"   # S3-503 retry budget raised per worker (applyHTTPFSRetryBudget)
   persistent_user_secret "$CNPG" "$cnpg_pw"   # after rw_ducklake (org worker hot)
   persistent_user_secret_isolation "$CNPG" "$cnpg_pw"
