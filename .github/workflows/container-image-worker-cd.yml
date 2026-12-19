@@ -77,8 +77,10 @@ jobs:
                       # ducklake_s3 secret.
                       httpfs: "v1.5.5-cred-refresh-write-retry"
                       # PostHog DuckLake fork release for DuckDB 1.5.5. This
-                      # row, not the Dockerfile ARG default, decides what the
-                      # worker image ships, and the value is duplicated in
+                      # row sets the tag for the separate duckgres-worker
+                      # image only. Fleet workers run the all-in-one duckgres
+                      # image (container-image-cd.yml), which takes the
+                      # Dockerfile ARG default. The value is duplicated in
                       # e2e-mw-dev.yml, scenario-dev.yml, Dockerfile and
                       # Dockerfile.worker: change all five together, plus
                       # EXPECT_DUCKLAKE_SHA in tests/mw-dev/e2e/harness.sh.
