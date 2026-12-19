@@ -408,6 +408,15 @@ normal `go test ./...` lane.
   `assert_fork_extensions` pins that workers actually run the patched build
   (`EXPECT_HTTPFS_SHA`), and every DuckLake assertion here exercises the patched
   request paths against real S3.
+- **DuckLake rename losing its schema (fork v1.0-posthog.9)** — the engine bug
+  was a use-after-free: a second session had to evict the first one's schema
+  cache entry between its statements and its COMMIT. That is a race the Job
+  cannot force, so it stays covered by the fork's own test
+  (`test/sql/transaction/rename_table_schema_cache_pin.test`). The harness's
+  `ducklake_swap_and_column_history` asserts what a live cluster can prove: the
+  two-rename swap commits both tables into their own schema, and the catalog
+  load (now filtered inside the metadata Postgres) returns exactly the current
+  columns of a table with column history, with the bundled `postgres_scanner`.
 - **Version-mismatch worker reaper** — needs a mid-run image bump, so it stays
   covered by `controlplane/` unit tests rather than in-Job.
 - **External-store resharding** — the live harness provisions CNPG metadata
