@@ -132,7 +132,6 @@ func TestRuntimeLockdownAndBlockedFunctionsOverPGWire(t *testing.T) {
 	for _, stmt := range []string{
 		"SELECT * FROM read_csv_auto('/etc/hostname')",
 		"SELECT * FROM glob('/etc/*')",
-		"COPY (SELECT 1) TO '/tmp/duckgres_pgwire_exfil.csv' (FORMAT CSV, HEADER false)",
 		"SELECT * FROM read_csv_auto('http://169.254.169.254/latest/meta-data/')",
 	} {
 		_, err := db.Exec(stmt)
@@ -141,6 +140,25 @@ func TestRuntimeLockdownAndBlockedFunctionsOverPGWire(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "Permission Error") {
 			t.Fatalf("%q failed for unexpected reason (want Permission Error): %v", stmt, err)
+		}
+	}
+
+	// Client statements that write local files, or run the SQL files of a
+	// database directory, are refused before execution (SQLSTATE 42501).
+	for _, stmt := range []string{
+		"COPY (SELECT 1) TO '/tmp/duckgres_pgwire_local_output.csv' (FORMAT CSV, HEADER false)",
+		"COPY (SELECT 1) TO duckgres_pgwire_local_output",
+		"EXPLAIN ANALYZE COPY (SELECT 1) TO '/tmp/duckgres_pgwire_local_output.csv'",
+		"EXPORT DATABASE '/tmp/duckgres_pgwire_export'",
+		"IMPORT DATABASE '/tmp/duckgres_pgwire_export'",
+		"PRAGMA import_database('/tmp/duckgres_pgwire_export')",
+	} {
+		_, err := db.Exec(stmt)
+		if err == nil {
+			t.Fatalf("%q succeeded over pgwire; local output and IMPORT DATABASE must be refused", stmt)
+		}
+		if !strings.Contains(err.Error(), "permission denied") {
+			t.Fatalf("%q failed for unexpected reason (want permission denied): %v", stmt, err)
 		}
 	}
 

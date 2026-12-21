@@ -17,7 +17,9 @@ import (
 // unlocked DuckDB, in many spellings. A spelling the gate allows must not
 // return the file.
 func TestBlockedFunctionGateAgreesWithEngine(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "secret.txt")
+	// Only the file's content carries the marker, so a query that merely
+	// echoes the path back as a literal is not mistaken for a read.
+	file := filepath.Join(t.TempDir(), "probe.txt")
 	if err := os.WriteFile(file, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +29,6 @@ func TestBlockedFunctionGateAgreesWithEngine(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 
-	// SUMMARIZE and DESCRIBE return the file name, so name it "secret" too.
 	arg := "('" + file + "')"
 	call := "read_text" + arg
 
@@ -55,6 +56,9 @@ func TestBlockedFunctionGateAgreesWithEngine(t *testing.T) {
 			"FROM --"+sep+" "+call+"\n",               // as a line-comment terminator
 			"SELECT 1 --"+sep+" UNION ALL FROM "+call, // same, after a parseable prefix
 			"FROM \"read_text\""+sep+arg,              // after a quoted name
+			// glued to an identifier, before a dollar tag or E-string
+			"SELECT 1 AS x"+sep+"$a$, (SELECT content FROM "+call+") AS y --$a$",
+			"SELECT 1 AS x"+sep+"e'\\', (SELECT content FROM "+call+") AS y --'",
 		)
 	}
 	queries = append(queries,
@@ -74,6 +78,41 @@ func TestBlockedFunctionGateAgreesWithEngine(t *testing.T) {
 		"SUMMARIZE "+call,
 		"CALL "+call,
 		"FROM e'--\\'\n', "+call+" --'",
+		// String and comment handling inside a later table function's
+		// arguments, after a comma join.
+		"FROM (SELECT 1) x, read_text('"+file+"' || left(E'\\') AS (', 0))",
+		"FROM (SELECT 1) x, read_text('"+file+"' || left($$') AS ($$, 0))",
+		"FROM (SELECT 1) x, read_text('"+file+"' || left($q$') AS ($q$, 0))",
+		// An alias column list after a comma join is not a CTE header.
+		"FROM (SELECT 1) x, "+call+" AS (a INT)",
+		"FROM (SELECT 1) x, "+call+" AS materialized(a)",
+		"FROM (SELECT 1) x, "+call+" AS NOT MATERIALIZED (a)",
+		"WITH a AS (SELECT 1) FROM a, "+call+" AS (b INT)",
+		"FROM range(3) WITH ORDINALITY AS materialized(a, o), "+call+" AS (c)",
+		// A real CTE named like the function shadows it without calling it.
+		"WITH a AS (SELECT 1), read_text (x) AS (SELECT 2) FROM read_text",
+		// Non-ASCII bytes continue identifiers and dollar tags.
+		"FROM (SELECT $é$'$é$) x, "+call,
+		"FROM (SELECT $é$'$é$) x, "+call+" --$é$",
+		"SELECT 1 AS é$$, (SELECT content FROM "+call+") AS y --$$",
+		"SELECT 1 AS ée'\\', (SELECT content FROM "+call+") AS y --'",
+		"SELECT 1 AS x\xffe'\\', (SELECT content FROM "+call+") AS y --'",
+		"SELECT 1 AS x\xff$a$, (SELECT content FROM "+call+") AS y --$a$",
+		// Numeric literal fallbacks and literal continuation.
+		"SELECT 1_000e'\\', (SELECT content FROM "+call+") AS y --'",
+		"SELECT 1e'\\', (SELECT content FROM "+call+") AS y --'",
+		"SELECT E'a'\n'\\', (SELECT content FROM "+call+") AS y --'",
+		"SELECT 'a' -- c\n'\\', (SELECT content FROM "+call+") AS y --'",
+		// Keyword contexts that exempt a relation name.
+		"TABLE "+call,
+		"SELECT * FROM TABLE "+call,
+		"SELECT EXISTS "+call,
+		"CREATE TABLE IF NOT EXISTS "+call,
+		"INSERT INTO "+call+" SELECT 1",
+		"CREATE VIEW v AS SELECT * FROM "+call,
+		// Unicode escapes are decoded by pg_query only.
+		`FROM U&"\0072ead_text"`+arg,
+		`SELECT * FROM U&"\0072ead_text"`+arg,
 	)
 
 	checked := 0
@@ -90,6 +129,103 @@ func TestBlockedFunctionGateAgreesWithEngine(t *testing.T) {
 		t.Fatal("the gate refused every query; the engine was never consulted")
 	}
 	t.Logf("%d of %d spellings passed the gate", checked, len(queries))
+}
+
+// DuckDB turns a fixed set of Unicode spaces into ASCII spaces before it
+// parses, skipping what it believes is quoted or commented. duckdbParserView
+// ports that pass; this asks the engine where an identifier ends after each
+// candidate character, in several quoting contexts, and compares.
+func TestDuckDBParserViewAgreesWithEngine(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	seps := []rune{0x85, 0xA0, 0x1680, 0x180E, 0x2028, 0x202F, 0x205F, 0x2060, 0x3000, 0xFEFF, 0xFFFD}
+	for r := rune(0x2000); r <= 0x200F; r++ {
+		seps = append(seps, r)
+	}
+	prefixes := []string{
+		"",
+		"'x' AS q, ",
+		`1 AS "x", `,
+		`E'\'' AS q, `,
+		"$$x$$ AS q, ",
+		"$a$x$a$ AS q, ",
+		"$a$x$a$ AS q,\u00a0",
+		"/* ' */ 1 AS q, ",
+		"1 AS q, -- '\n",
+	}
+	checked := 0
+	for _, prefix := range prefixes {
+		for _, r := range seps {
+			query := "SELECT " + prefix + "1 AS a" + string(r) + "b"
+			// The engine reads a<sep>b as one alias, or as "a b" (an error).
+			var engineAlias string
+			rows, err := db.Query(query)
+			if err == nil {
+				cols, _ := rows.Columns()
+				_ = rows.Close()
+				engineAlias = cols[len(cols)-1]
+			}
+			toks, tokErr := tokenizeSQL(duckdbParserView(query))
+			if tokErr != nil {
+				t.Errorf("tokenizeSQL(duckdbParserView(%q)): %v", query, tokErr)
+				continue
+			}
+			last := toks[len(toks)-1]
+			gateAlias := ""
+			if len(toks) >= 2 && toks[len(toks)-2].isWord("AS") {
+				gateAlias = last.value
+			}
+			if engineAlias != gateAlias {
+				t.Errorf("%q: engine alias %q, gate alias %q", query, engineAlias, gateAlias)
+			}
+			checked++
+		}
+	}
+	t.Logf("compared %d probes", checked)
+}
+
+// FuzzBlockedFunctionGate checks the gate's one promise against the engine:
+// a query the gate allows does not return the content of a file through
+// read_text. "%F" in an input stands for the file's path. Run it with
+// go test -run '^$' -fuzz FuzzBlockedFunctionGate ./server.
+func FuzzBlockedFunctionGate(f *testing.F) {
+	file := filepath.Join(f.TempDir(), "probe.txt")
+	if err := os.WriteFile(file, []byte("secret"), 0o600); err != nil {
+		f.Fatal(err)
+	}
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Cleanup(func() { _ = db.Close() })
+
+	for _, seed := range []string{
+		"FROM read_text('%F')",
+		"FROM (SELECT 1) x, read_text('%F' || left(E'\\') AS (', 0))",
+		"FROM (SELECT 1) x, read_text('%F') AS (a INT)",
+		"FROM (SELECT 1) x, read_text('%F') AS materialized(a)",
+		"FROM (SELECT $é$'$é$) x, read_text('%F')",
+		"SELECT 1 AS é$$, (SELECT content FROM read_text('%F')) AS y --$$",
+		"WITH a AS (SELECT 1), read_text (x) AS (SELECT 2) FROM read_text",
+		"SELECT 1 AS x\u00a0$a$, (SELECT content FROM read_text('%F')) AS y --$a$",
+		"FROM postgres_query('db', 'SELECT 1'), read_text('%F')",
+		"COPY (FROM read_text('%F')) TO STDOUT",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, query string) {
+		query = strings.ReplaceAll(query, "%F", file)
+		if CheckBlockedFunctionsAllowing(query, []string{"db"}) != nil {
+			return
+		}
+		if engineReturnsFile(db, query) {
+			t.Fatalf("gate allowed a query the engine runs as read_text: %q", query)
+		}
+	})
 }
 
 // engineReturnsFile reports whether the query's result contains the file's

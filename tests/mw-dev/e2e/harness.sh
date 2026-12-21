@@ -1700,7 +1700,9 @@ runtime_lockdown() { # org password
       fail "$1 $stmt succeeded; local filesystem access must be blocked"
     fi
     case "$out" in
-      *"Permission Error"*) ;;
+      # The client statement policy refuses local COPY ... TO before the
+      # engine's own Permission Error.
+      *"Permission Error"* | *"permission denied"*) ;;
       *) fail "$1 $stmt failed for an unexpected reason: $out" ;;
     esac
   done

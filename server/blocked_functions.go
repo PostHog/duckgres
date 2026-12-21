@@ -21,12 +21,31 @@ func (e *BlockedFunctionError) Error() string {
 	return fmt.Sprintf("permission denied: function %q is disabled", e.Function)
 }
 
+// GateError is returned when the gate refuses a statement for a reason other
+// than a blocked function call: input it cannot tokenize the way the engine
+// does, or a statement the client statement policy does not allow.
+type GateError struct {
+	Reason string
+}
+
+func (e *GateError) Error() string {
+	return "permission denied: " + e.Reason
+}
+
+// errUnresolvedUnicodeCall is returned for a U&"..." identifier in call
+// position that pg_query could not parse, so its decoded name is unknown.
+var errUnresolvedUnicodeCall = &GateError{Reason: "function names written as Unicode escapes (U&\"...\") are not allowed in this statement"}
+
 // json_execute_serialized_sql runs a statement from its JSON serialization, so
 // a caller can assemble any blocked function name with string functions and
 // never spell it in the submitted SQL. It is the same dynamic-SQL escape as
 // query() and has to be blocked with it: DuckDB does not gate postgres_scan on
 // enable_external_access, so this text check is the only barrier for it.
+//
+// import_database is the pragma behind IMPORT DATABASE, which runs the SQL
+// files of an exported database directory (see statement_policy.go).
 var globallyBlockedFunctionNames = map[string]struct{}{
+	"import_database":             {},
 	"json_execute_serialized_sql": {},
 	"query":                       {},
 	"read_blob":                   {},
@@ -45,17 +64,21 @@ func isGloballyBlockedFunction(name string) bool {
 // CheckBlockedFunctions rejects SQL that calls any globally disabled DuckDB
 // function (postgres_scan, postgres_scan_pushdown, postgres_query,
 // postgres_execute, postgres_attach, postgres_configure_pool, read_blob,
-// read_text, read_postgres_binary, query, json_execute_serialized_sql).
+// read_text, read_postgres_binary, query, json_execute_serialized_sql,
+// import_database), and statements the client statement policy refuses
+// (statement_policy.go).
 //
 // This gate runs for ALL clients — including root, service-credential, and
 // passthrough connections — before transpilation or execution. It uses two
 // layers so neither PostgreSQL-only nor DuckDB-native syntax can bypass it:
 //
-//  1. A SQL-aware lexer scan over the raw query text (handles DuckDB-only
-//     syntax such as FROM-first queries, SELECT * EXCLUDE, multi-statement
-//     batches, schema/catalog qualification, double-quoted identifiers, and
-//     comments between function name and '(' while ignoring string literals
-//     and comments).
+//  1. A token scan (sql_tokens.go) over the query as DuckDB's parser sees it,
+//     and again over a copy with every Unicode space, format and control
+//     character turned into a space. The scan handles DuckDB-only syntax
+//     (FROM-first queries, SELECT * EXCLUDE, multi-statement batches),
+//     schema/catalog qualification, quoted identifiers and comments between a
+//     function name and '(', and ignores string literals and comments. Input
+//     the engine would reject as unterminated is refused.
 //  2. A pg_query AST walk whenever the query parses as PostgreSQL (catches
 //     PostgreSQL-specific identifier spellings such as U&"..." unicode escapes).
 func CheckBlockedFunctions(query string) error {
@@ -81,12 +104,43 @@ func CheckBlockedFunctionsAllowing(query string, federatedCatalogs []string) err
 			allowed[strings.ToLower(name)] = struct{}{}
 		}
 	}
-	query = normalizeGateWhitespace(query)
-	if err := scanBlockedFunctionCalls(query, allowed); err != nil {
-		return err
+
+	// The engine's own view decides where tokens end. The widened view is
+	// defense in depth: it reads every Unicode space-like character as a
+	// space, so it sees a call wherever any engine could.
+	engineView := duckdbParserView(query)
+	views := []string{engineView}
+	wideView := normalizeGateWhitespace(query)
+	if wideView != engineView {
+		views = append(views, wideView)
 	}
-	tree, err := pg_query.Parse(query)
-	if err == nil && tree != nil {
+	unicodeCall := false
+	for _, view := range views {
+		toks, err := tokenizeSQL(view)
+		if err != nil {
+			return err
+		}
+		sawUnicodeCall, err := scanBlockedFunctionCalls(toks, allowed)
+		if err != nil {
+			return err
+		}
+		unicodeCall = unicodeCall || sawUnicodeCall
+		if err := checkClientStatementPolicy(toks); err != nil {
+			return err
+		}
+	}
+
+	parsed := false
+	texts := []string{query}
+	if wideView != query {
+		texts = append(texts, wideView)
+	}
+	for _, text := range texts {
+		tree, err := pg_query.Parse(text)
+		if err != nil || tree == nil {
+			continue
+		}
+		parsed = true
 		for _, raw := range tree.Stmts {
 			if raw == nil || raw.Stmt == nil {
 				continue
@@ -96,34 +150,34 @@ func CheckBlockedFunctionsAllowing(query string, federatedCatalogs []string) err
 			}
 		}
 	}
+	// A U&"..." name in call position is decoded by pg_query (and the AST walk
+	// above checked the decoded name). Without a parse its name is unknown.
+	if unicodeCall && !parsed {
+		return errUnresolvedUnicodeCall
+	}
 	return nil
 }
 
-// isFederatedQueryCallText reports whether the call whose '(' is at parenIdx is
+// isFederatedQueryCall reports whether the call whose '(' is toks[paren] is
 // postgres_query('<allowed catalog>', ...). The first argument must be a plain
-// single-quoted literal followed by a comma: no E-string, no concatenation,
-// no expression, so the catalog name cannot be assembled at run time.
-func isFederatedQueryCallText(name, sql string, parenIdx int, allowed map[string]struct{}) bool {
-	if len(allowed) == 0 || name != federatedQueryFunction {
+// single-quoted literal followed by a comma: no E-string, no prefix, no
+// continuation, no concatenation, no expression, so the catalog name cannot be
+// assembled at run time.
+func isFederatedQueryCall(name string, toks []sqlToken, paren int, allowed map[string]struct{}) bool {
+	if len(allowed) == 0 || name != federatedQueryFunction || paren+2 >= len(toks) {
 		return false
 	}
-	pos := skipSQLSpaceAndComments(sql, parenIdx+1)
-	if pos >= len(sql) || sql[pos] != '\'' {
+	literal := toks[paren+1]
+	if !literal.isPlainString() {
 		return false
 	}
-	end := skipSingleQuotedLiteral(sql, pos, false)
-	if end <= pos+1 || end > len(sql) || sql[end-1] != '\'' {
+	if _, ok := allowed[strings.ToLower(literal.value)]; !ok {
 		return false
 	}
-	literal := strings.ReplaceAll(sql[pos+1:end-1], "''", "'")
-	if _, ok := allowed[strings.ToLower(literal)]; !ok {
-		return false
-	}
-	next := skipSQLSpaceAndComments(sql, end)
-	return next < len(sql) && sql[next] == ','
+	return toks[paren+2].isPunct(',')
 }
 
-// isFederatedQueryCallAST is the parsed-tree form of isFederatedQueryCallText.
+// isFederatedQueryCallAST is the parsed-tree form of isFederatedQueryCall.
 func isFederatedQueryCallAST(name string, call *pg_query.FuncCall, allowed map[string]struct{}) bool {
 	if len(allowed) == 0 || name != federatedQueryFunction || call == nil || len(call.Args) < 2 {
 		return false
@@ -197,6 +251,11 @@ func walkBlockedFunctionValue(value protoreflect.Value, blocked *error, allowed 
 // separator, format and control character. Replacing a character DuckDB does
 // not treat as a space can only make the gate see a call the engine would not
 // run. It applies inside literals too, which changes nothing the gate reads.
+//
+// Because it is wider, it can also split an identifier the engine reads whole
+// (DuckDB reads every non-space byte >= 0x80 as an identifier character), so
+// the gate never relies on this view alone: duckdbParserView is the engine's
+// exact view, and both are scanned.
 func normalizeGateWhitespace(query string) string {
 	clean := true
 	for i := 0; i < len(query); i++ {
@@ -223,347 +282,198 @@ func normalizeGateWhitespace(query string) string {
 	}, query)
 }
 
-// scanBlockedFunctionCalls tokenizes SQL (PostgreSQL + DuckDB dialect) and
-// rejects any identifier matching isGloballyBlockedFunction when followed by
-// '(' (ignoring intervening whitespace and comments).
-func scanBlockedFunctionCalls(sql string, allowed map[string]struct{}) error {
-	i := 0
-	n := len(sql)
-	// prevWord holds the previous non-dot significant token (uppercased) to
-	// avoid false positives on table/CTE declarations that share a blocked
-	// name (e.g. CREATE TABLE public.query (id INT) or
-	// INSERT INTO postgres_events (id) VALUES (1)).
-	prevWord := ""
-	prevBeforeDot := ""
-	lastWasDot := false
-
-	for i < n {
-		c := sql[i]
-
-		// Whitespace
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
-			i++
+// scanBlockedFunctionCalls rejects any identifier matching
+// isGloballyBlockedFunction that is followed by '(' (comments and whitespace
+// are already gone from toks), except where the grammar makes the name a
+// relation or CTE being declared, or the call is an allowed federated
+// postgres_query. It also reports whether a U&"..." name appears in call
+// position.
+func scanBlockedFunctionCalls(toks []sqlToken, allowed map[string]struct{}) (bool, error) {
+	cteNames := genuineCTENames(toks)
+	unicodeCall := false
+	for i, tok := range toks {
+		if !tok.isIdentLike() {
 			continue
 		}
-
-		// Line comment: -- ... \n
-		if c == '-' && i+1 < n && sql[i+1] == '-' {
-			i += 2
-			for i < n && sql[i] != '\n' && sql[i] != '\r' {
-				i++
-			}
+		paren := sqlCallParen(toks, i)
+		if paren < 0 {
 			continue
 		}
-
-		// Block comment: /* ... */ (supports nesting)
-		if c == '/' && i+1 < n && sql[i+1] == '*' {
-			i = skipNestedBlockComment(sql, i)
+		if tok.kind == sqlTokUnicodeIdent {
+			unicodeCall = true
 			continue
 		}
-
-		// Single-quoted string literal (including E'...' backslash escapes)
-		if c == '\'' {
-			i = skipSingleQuotedLiteral(sql, i, false)
-			prevWord = ""
-			prevBeforeDot = ""
-			lastWasDot = false
+		name := strings.ToLower(tok.value)
+		if !isGloballyBlockedFunction(name) {
 			continue
 		}
-		if (c == 'E' || c == 'e') && i+1 < n && sql[i+1] == '\'' {
-			i = skipSingleQuotedLiteral(sql, i+1, true)
-			prevWord = ""
-			prevBeforeDot = ""
-			lastWasDot = false
+		if cteNames[i] || isRelationDeclarationContext(toks, i) || isFederatedQueryCall(name, toks, paren, allowed) {
 			continue
 		}
-
-		// Dollar-quoted string literal: $$...$$ or $tag$...$tag$
-		if c == '$' {
-			if tag, ok := parseSQLDollarTag(sql, i); ok {
-				i += len(tag)
-				if end := strings.Index(sql[i:], tag); end >= 0 {
-					i += end + len(tag)
-				} else {
-					i = n
-				}
-				prevWord = ""
-				prevBeforeDot = ""
-				lastWasDot = false
-				continue
-			}
-			i++
-			continue
-		}
-
-		// Double-quoted identifier: "..." (with "" escapes)
-		if c == '"' {
-			ident, next := readDoubleQuotedIdent(sql, i)
-			i = next
-			lower := strings.ToLower(ident)
-			if isGloballyBlockedFunction(lower) {
-				parenIdx := skipSQLSpaceAndComments(sql, i)
-				if parenIdx < n && sql[parenIdx] == '(' {
-					contextWord := prevWord
-					if lastWasDot {
-						contextWord = prevBeforeDot
-					}
-					if !isRelationDeclarationContext(sql, contextWord, parenIdx) &&
-						!isFederatedQueryCallText(lower, sql, parenIdx, allowed) {
-						return &BlockedFunctionError{Function: lower}
-					}
-				}
-			}
-			if !lastWasDot {
-				prevBeforeDot = prevWord
-			}
-			prevWord = strings.ToUpper(ident)
-			lastWasDot = false
-			continue
-		}
-
-		// Bare identifier or keyword
-		if isSQLIdentStart(c) {
-			start := i
-			i++
-			for i < n && isSQLIdentPart(sql[i]) {
-				i++
-			}
-			word := sql[start:i]
-			lower := strings.ToLower(word)
-			if isGloballyBlockedFunction(lower) {
-				parenIdx := skipSQLSpaceAndComments(sql, i)
-				if parenIdx < n && sql[parenIdx] == '(' {
-					contextWord := prevWord
-					if lastWasDot {
-						contextWord = prevBeforeDot
-					}
-					if !isRelationDeclarationContext(sql, contextWord, parenIdx) &&
-						!isFederatedQueryCallText(lower, sql, parenIdx, allowed) {
-						return &BlockedFunctionError{Function: lower}
-					}
-				}
-			}
-			if !lastWasDot {
-				prevBeforeDot = prevWord
-			}
-			prevWord = strings.ToUpper(word)
-			lastWasDot = false
-			continue
-		}
-
-		if c == '.' {
-			lastWasDot = true
-			i++
-			continue
-		}
-
-		// Any other punctuation / operator / digit
-		if c == ',' {
-			prevWord = ","
-			prevBeforeDot = ","
-		} else {
-			prevWord = ""
-			prevBeforeDot = ""
-		}
-		lastWasDot = false
-		i++
+		return unicodeCall, &BlockedFunctionError{Function: name}
 	}
-
-	return nil
+	return unicodeCall, nil
 }
 
-// isRelationDeclarationContext distinguishes relations and CTEs whose name
-// collides with a blocked function (CREATE TABLE postgres_events (id INT),
-// INSERT INTO query (id) VALUES (1), WITH query (a) AS (...)) from calls to
-// that function. It applies to every blocked name: the postgres_ prefix in
-// particular matches ordinary tables imported from Postgres sources.
+// sqlCallParen returns the index of the '(' that makes toks[i] a call, or -1.
+// A Unicode-escaped name may carry a UESCAPE 'c' clause before it.
+func sqlCallParen(toks []sqlToken, i int) int {
+	j := i + 1
+	if toks[i].kind == sqlTokUnicodeIdent && j+1 < len(toks) && toks[j].isWord("UESCAPE") && toks[j+1].kind == sqlTokString {
+		j += 2
+	}
+	if j < len(toks) && toks[j].isPunct('(') {
+		return j
+	}
+	return -1
+}
+
+// isRelationDeclarationContext distinguishes relations whose name collides
+// with a blocked function (CREATE TABLE postgres_events (id INT),
+// INSERT INTO query (id) VALUES (1)) from calls to that function. It applies
+// to every blocked name: the postgres_ prefix in particular matches ordinary
+// tables imported from Postgres sources.
 //
 // Each keyword here is one the grammar follows with a relation name, never
-// with a function call, so a real call cannot hide behind it. COPY is
-// deliberately absent: conn_copy.go rewrites `COPY <x> TO STDOUT` into
-// `SELECT * FROM <x>`, which would turn an exempt name back into a call.
-func isRelationDeclarationContext(sql, prevWord string, parenIdx int) bool {
-	switch prevWord {
-	case "TABLE", "VIEW", "INTO", "EXISTS", "INDEX", "WITH", "RECURSIVE", "MATERIALIZED":
+// with a function call, so exempting the name there never exempts a call. A
+// quoted identifier is never a keyword. COPY is deliberately absent: conn_copy.go
+// rewrites `COPY <x> TO STDOUT` into `SELECT * FROM <x>`, which would turn an
+// exempt name back into a call. CTE headers are recognized structurally by
+// genuineCTENames instead.
+func isRelationDeclarationContext(toks []sqlToken, i int) bool {
+	k := i
+	for k >= 2 && toks[k-1].isPunct('.') && toks[k-2].isIdentLike() {
+		k -= 2
+	}
+	if k == 0 || toks[k-1].kind != sqlTokIdent {
+		return false
+	}
+	switch strings.ToUpper(toks[k-1].value) {
+	case "TABLE", "VIEW", "INTO", "EXISTS", "INDEX":
 		return true
-	case ",":
-		// CTE list item with explicit column list:
-		// WITH a AS (SELECT 1), query (col1) AS [NOT] [MATERIALIZED] (SELECT 2) ...
-		// Require '(' after AS [NOT] [MATERIALIZED] so a comma-join alias like
-		// `FROM t, query('SELECT 1') AS q` is never mistaken for a CTE header.
-		afterParen := skipSQLBalancedParens(sql, parenIdx+1)
-		pos := skipSQLSpaceAndComments(sql, afterParen)
-		kw, next := peekSQLWord(sql, pos)
-		if !strings.EqualFold(kw, "AS") {
-			return false
-		}
-		pos = skipSQLSpaceAndComments(sql, next)
-		kw, next = peekSQLWord(sql, pos)
-		if strings.EqualFold(kw, "NOT") {
-			pos = skipSQLSpaceAndComments(sql, next)
-			kw, next = peekSQLWord(sql, pos)
-		}
-		if strings.EqualFold(kw, "MATERIALIZED") {
-			pos = skipSQLSpaceAndComments(sql, next)
-		}
-		return pos < len(sql) && sql[pos] == '('
 	}
 	return false
 }
 
-func peekSQLWord(sql string, pos int) (string, int) {
-	if pos >= len(sql) || !isSQLIdentStart(sql[pos]) {
-		return "", pos
-	}
-	end := pos + 1
-	for end < len(sql) && isSQLIdentPart(sql[end]) {
-		end++
-	}
-	return sql[pos:end], end
-}
-
-func skipNestedBlockComment(s string, i int) int {
-	depth := 1
-	i += 2
-	for i < len(s) && depth > 0 {
-		if i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
-			depth++
-			i += 2
-		} else if i+1 < len(s) && s[i] == '*' && s[i+1] == '/' {
-			depth--
-			i += 2
-		} else {
-			i++
-		}
-	}
-	return i
-}
-
-func skipSingleQuotedLiteral(s string, i int, backslashEscape bool) int {
-	i++ // skip opening '\''
-	for i < len(s) {
-		if backslashEscape && s[i] == '\\' {
-			i += 2
+// genuineCTENames returns the token indexes of names declared by a WITH
+// clause's CTE list:
+//
+//	WITH [RECURSIVE] name [(col, ...)] [USING KEY (col, ...)] AS [NOT] [MATERIALIZED] ( ... )
+//	                 [, name ... AS ... ( ... )]*
+//
+// Column lists must be identifiers only, and every later CTE must follow the
+// closing parenthesis of the one before it, so a table function in a comma
+// join (`FROM t, f(...) AS (a INT)`, `... AS materialized(a)`) is never
+// mistaken for a CTE header.
+//
+// WITH ORDINALITY and WITH TIME ZONE are not CTE lists. (The grammar does
+// allow a CTE named ordinality or time; a later CTE in such a list that is
+// named like a blocked function is refused, which is only a false positive.)
+func genuineCTENames(toks []sqlToken) map[int]bool {
+	var names map[int]bool
+	for i := 0; i < len(toks); i++ {
+		if !toks[i].isWord("WITH") {
 			continue
 		}
-		if s[i] == '\'' {
-			i++
-			if i < len(s) && s[i] == '\'' {
-				i++
-				continue
-			}
-			return i
+		j := i + 1
+		if j < len(toks) && (toks[j].isWord("ORDINALITY") || toks[j].isWord("TIME")) {
+			continue
 		}
-		i++
-	}
-	return i
-}
-
-func readDoubleQuotedIdent(s string, i int) (string, int) {
-	i++ // skip opening '"'
-	var sb strings.Builder
-	for i < len(s) {
-		if s[i] == '"' {
-			i++
-			if i < len(s) && s[i] == '"' {
-				sb.WriteByte('"')
-				i++
-				continue
-			}
-			return sb.String(), i
-		}
-		sb.WriteByte(s[i])
-		i++
-	}
-	return sb.String(), i
-}
-
-func parseSQLDollarTag(s string, i int) (string, bool) {
-	if i >= len(s) || s[i] != '$' {
-		return "", false
-	}
-	j := i + 1
-	if j < len(s) && s[j] == '$' {
-		return "$$", true
-	}
-	if j >= len(s) || !isSQLIdentStart(s[j]) {
-		return "", false
-	}
-	j++
-	for j < len(s) {
-		if s[j] == '$' {
-			return s[i : j+1], true
-		}
-		if isSQLIdentPart(s[j]) {
+		if j < len(toks) && toks[j].isWord("RECURSIVE") {
 			j++
-			continue
 		}
-		return "", false
-	}
-	return "", false
-}
-
-func skipSQLSpaceAndComments(s string, i int) int {
-	n := len(s)
-	for i < n {
-		c := s[i]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
-			i++
-		} else if c == '-' && i+1 < n && s[i+1] == '-' {
-			i += 2
-			for i < n && s[i] != '\n' && s[i] != '\r' {
-				i++
+		for {
+			body, ok := parseCTEHeader(toks, j)
+			if !ok {
+				break
 			}
-		} else if c == '/' && i+1 < n && s[i+1] == '*' {
-			i = skipNestedBlockComment(s, i)
-		} else {
+			end := matchingSQLParen(toks, body)
+			if end < 0 {
+				break
+			}
+			if names == nil {
+				names = make(map[int]bool)
+			}
+			names[j] = true
+			if end+1 < len(toks) && toks[end+1].isPunct(',') {
+				j = end + 2
+				continue
+			}
 			break
 		}
 	}
-	return i
+	return names
 }
 
-func skipSQLBalancedParens(s string, i int) int {
-	depth := 1
-	n := len(s)
-	for i < n && depth > 0 {
-		switch s[i] {
-		case '(':
-			depth++
-			i++
-		case ')':
-			depth--
-			i++
-		case '\'':
-			i = skipSingleQuotedLiteral(s, i, false)
-		case '"':
-			_, i = readDoubleQuotedIdent(s, i)
-		case '-':
-			if i+1 < n && s[i+1] == '-' {
-				i += 2
-				for i < n && s[i] != '\n' && s[i] != '\r' {
-					i++
-				}
-			} else {
-				i++
-			}
-		case '/':
-			if i+1 < n && s[i+1] == '*' {
-				i = skipNestedBlockComment(s, i)
-			} else {
-				i++
-			}
-		default:
-			i++
+// parseCTEHeader parses one CTE header starting at its name and returns the
+// index of the '(' that opens its body.
+func parseCTEHeader(toks []sqlToken, j int) (int, bool) {
+	n := len(toks)
+	if j >= n || (toks[j].kind != sqlTokIdent && toks[j].kind != sqlTokQuotedIdent) {
+		return 0, false
+	}
+	k := j + 1
+	if k < n && toks[k].isPunct('(') {
+		end, ok := parseSQLNameList(toks, k, false)
+		if !ok {
+			return 0, false
+		}
+		k = end + 1
+	}
+	if k+2 < n && toks[k].isWord("USING") && toks[k+1].isWord("KEY") && toks[k+2].isPunct('(') {
+		end, ok := parseSQLNameList(toks, k+2, true)
+		if !ok {
+			return 0, false
+		}
+		k = end + 1
+	}
+	if k >= n || !toks[k].isWord("AS") {
+		return 0, false
+	}
+	k++
+	if k < n && toks[k].isWord("NOT") {
+		k++
+		if k >= n || !toks[k].isWord("MATERIALIZED") {
+			return 0, false
+		}
+		k++
+	} else if k < n && toks[k].isWord("MATERIALIZED") {
+		k++
+	}
+	if k >= n || !toks[k].isPunct('(') {
+		return 0, false
+	}
+	return k, true
+}
+
+// parseSQLNameList parses "(name, name, ...)" starting at the '(' and returns
+// the index of the closing ')'. Names are bare or quoted identifiers; with
+// qualified, a name may be dotted (a.b). A trailing comma is accepted, as the
+// grammar does for CTE column lists.
+func parseSQLNameList(toks []sqlToken, open int, qualified bool) (int, bool) {
+	n := len(toks)
+	k := open + 1
+	for {
+		if k >= n || (toks[k].kind != sqlTokIdent && toks[k].kind != sqlTokQuotedIdent) {
+			return 0, false
+		}
+		k++
+		for qualified && k+1 < n && toks[k].isPunct('.') &&
+			(toks[k+1].kind == sqlTokIdent || toks[k+1].kind == sqlTokQuotedIdent) {
+			k += 2
+		}
+		if k >= n {
+			return 0, false
+		}
+		if toks[k].isPunct(')') {
+			return k, true
+		}
+		if !toks[k].isPunct(',') {
+			return 0, false
+		}
+		k++
+		if k < n && toks[k].isPunct(')') {
+			return k, true
 		}
 	}
-	return i
-}
-
-func isSQLIdentStart(c byte) bool {
-	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-}
-
-func isSQLIdentPart(c byte) bool {
-	return isSQLIdentStart(c) || (c >= '0' && c <= '9') || c == '$'
 }

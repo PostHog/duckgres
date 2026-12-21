@@ -628,7 +628,7 @@ func (h *FlightSQLHandler) GetFlightInfoStatement(ctx context.Context, cmd fligh
 	}()
 
 	query := cmd.GetQuery()
-	if err := server.CheckBlockedFunctionsAllowing(query, h.pool.federatedCatalogNames()); err != nil {
+	if err := server.CheckBlockedFunctionsAllowing(query, h.pool.queryableFederatedCatalogNames()); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
 	var tx *sql.Tx
@@ -921,7 +921,7 @@ func (h *FlightSQLHandler) DoPutCommandStatementUpdate(ctx context.Context,
 	}
 
 	query := cmd.GetQuery()
-	if err := server.CheckBlockedFunctionsAllowing(query, h.pool.federatedCatalogNames()); err != nil {
+	if err := server.CheckBlockedFunctionsAllowing(query, h.pool.queryableFederatedCatalogNames()); err != nil {
 		return 0, status.Error(codes.PermissionDenied, err.Error())
 	}
 	var endConnWork func()

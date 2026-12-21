@@ -2011,7 +2011,7 @@ func TestExecuteSelectQueryDoesNotRollbackInsideUserTransaction(t *testing.T) {
 	}
 }
 
-func TestCopyToStdoutRegex(t *testing.T) {
+func TestParseClientCopyStatementToStdout(t *testing.T) {
 	tests := []struct {
 		name         string
 		query        string
@@ -2062,14 +2062,14 @@ func TestCopyToStdoutRegex(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			matches := copyToStdoutRegex.FindStringSubmatch(tt.query)
-			matched := len(matches) > 0
+			opts, err := ParseCopyToOptions(tt.query)
+			matched := err == nil
 			if matched != tt.shouldMatch {
-				t.Errorf("copyToStdoutRegex.Match(%q) = %v, want %v", tt.query, matched, tt.shouldMatch)
+				t.Errorf("ParseCopyToOptions(%q) matched = %v (err %v), want %v", tt.query, matched, err, tt.shouldMatch)
 				return
 			}
-			if tt.shouldMatch && len(matches) > 1 && matches[1] != tt.expectedPart {
-				t.Errorf("copyToStdoutRegex captured %q, want %q", matches[1], tt.expectedPart)
+			if tt.shouldMatch && opts.Source != tt.expectedPart {
+				t.Errorf("ParseCopyToOptions(%q) source = %q, want %q", tt.query, opts.Source, tt.expectedPart)
 			}
 		})
 	}
@@ -2117,7 +2117,7 @@ func TestShouldHandleCopyBeforeTranspile(t *testing.T) {
 	}
 }
 
-func TestCopyFromStdinRegex(t *testing.T) {
+func TestParseClientCopyStatementFromStdin(t *testing.T) {
 	tests := []struct {
 		name            string
 		query           string
@@ -2177,22 +2177,18 @@ func TestCopyFromStdinRegex(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			matches := copyFromStdinRegex.FindStringSubmatch(tt.query)
-			matched := len(matches) > 0
+			stmt, err := parseClientCopyStatement(tt.query)
+			matched := err == nil && stmt.kind == copyKindFromStdin
 			if matched != tt.shouldMatch {
-				t.Errorf("copyFromStdinRegex.Match(%q) = %v, want %v", tt.query, matched, tt.shouldMatch)
+				t.Errorf("parseClientCopyStatement(%q) FROM STDIN = %v (err %v), want %v", tt.query, matched, err, tt.shouldMatch)
 				return
 			}
 			if tt.shouldMatch {
-				if len(matches) < 2 {
-					t.Errorf("copyFromStdinRegex expected at least 2 captures, got %d", len(matches))
-					return
+				if stmt.table != tt.expectedTable {
+					t.Errorf("table: got %q, want %q", stmt.table, tt.expectedTable)
 				}
-				if matches[1] != tt.expectedTable {
-					t.Errorf("table: got %q, want %q", matches[1], tt.expectedTable)
-				}
-				if len(matches) > 2 && matches[2] != tt.expectedColumns {
-					t.Errorf("columns: got %q, want %q", matches[2], tt.expectedColumns)
+				if got := strings.Join(stmt.columns, ", "); got != tt.expectedColumns {
+					t.Errorf("columns: got %q, want %q", got, tt.expectedColumns)
 				}
 			}
 		})
@@ -2971,7 +2967,7 @@ func TestPreparedStmtMultiStatement(t *testing.T) {
 	}
 }
 
-func TestCopyBinaryRegex(t *testing.T) {
+func TestCopyStatementBinaryFormat(t *testing.T) {
 	tests := []struct {
 		name        string
 		query       string
@@ -3036,9 +3032,12 @@ func TestCopyBinaryRegex(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			matched := copyBinaryRegex.MatchString(tt.query)
-			if matched != tt.shouldMatch {
-				t.Errorf("copyBinaryRegex.Match(%q) = %v, want %v", tt.query, matched, tt.shouldMatch)
+			stmt, err := parseClientCopyStatement(tt.query)
+			if err != nil {
+				t.Fatalf("parseClientCopyStatement(%q): %v", tt.query, err)
+			}
+			if stmt.binary != tt.shouldMatch {
+				t.Errorf("parseClientCopyStatement(%q) binary = %v, want %v", tt.query, stmt.binary, tt.shouldMatch)
 			}
 		})
 	}

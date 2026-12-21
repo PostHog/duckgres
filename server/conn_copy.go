@@ -19,16 +19,16 @@ import (
 	"github.com/posthog/duckgres/server/wire"
 )
 
+// shouldHandleCopyBeforeTranspile reports whether the query's first statement
+// is COPY. Leading comments are skipped; text inside comments and literals is
+// never mistaken for the statement.
 func shouldHandleCopyBeforeTranspile(query string) bool {
-	trimmed := strings.TrimSpace(query)
-	return strings.HasPrefix(strings.ToUpper(trimmed), "COPY")
+	return isFirstSQLWord(query, "COPY")
 }
 
-// Regular expressions for parsing COPY commands
+// Regular expressions for COPY options. They run on a statement's option text
+// (clientCopyStatement.optionText), never on the whole query.
 var (
-	copyToStdoutRegex   = regexp.MustCompile(`(?i)COPY\s+(.+?)\s+TO\s+STDOUT`)
-	copyFromStdinRegex  = regexp.MustCompile(`(?i)COPY\s+(\S+)\s*(?:\(([^)]+)\)\s*)?FROM\s+STDIN`)
-	copyBinaryRegex     = regexp.MustCompile(`(?i)\b(?:STDIN|STDOUT)\b(?:[^;]*\bFORMAT\s+(?:"?binary"?|BINARY)\b|(?:\s+WITH)?\s+BINARY\b)`)
 	copyWithCSVRegex    = regexp.MustCompile(`(?i)\bCSV\b`)
 	copyWithHeaderRegex = regexp.MustCompile(`(?i)\bHEADER\b`)
 	copyDelimiterRegex  = regexp.MustCompile(`(?i)\bDELIMITER\s+['"](.)['"]\b`)
@@ -69,97 +69,134 @@ type CopyFromOptions struct {
 // records without exhausting the memory available to a standard worker.
 const copyMaxLineSizeBytes = 16 * 1024 * 1024
 
-// ParseCopyFromOptions extracts options from a COPY FROM STDIN command
+// ParseCopyFromOptions extracts options from a COPY FROM STDIN command. The
+// table and column list are validated identifiers (see copy_parse.go).
 func ParseCopyFromOptions(query string) (*CopyFromOptions, error) {
-	upperQuery := strings.ToUpper(query)
-
-	matches := copyFromStdinRegex.FindStringSubmatch(query)
-	if len(matches) < 2 {
+	stmt, err := parseClientCopyStatement(query)
+	if err != nil {
+		return nil, err
+	}
+	if stmt.kind != copyKindFromStdin {
 		return nil, fmt.Errorf("invalid COPY FROM STDIN syntax")
 	}
+	return copyFromOptionsFor(stmt), nil
+}
 
+func copyFromOptionsFor(stmt *clientCopyStatement) *CopyFromOptions {
 	opts := &CopyFromOptions{
-		TableName:  stripPublicSchema(matches[1]),
+		TableName:  stripPublicSchema(stmt.table),
+		ColumnList: stmt.columnList(),
 		Delimiter:  "\t",  // Default PostgreSQL text format delimiter
 		NullString: "\\N", // Default PostgreSQL null representation
 	}
-
-	// Extract column list if present
-	if len(matches) > 2 && matches[2] != "" {
-		opts.ColumnList = fmt.Sprintf("(%s)", matches[2])
-	}
-
-	// Detect binary format
-	if copyBinaryRegex.MatchString(upperQuery) {
+	if stmt.binary {
 		opts.IsBinary = true
-		return opts, nil
+		return opts
 	}
+
+	options := stmt.optionText
+	upperOptions := strings.ToUpper(options)
+	isCSV := copyWithCSVRegex.MatchString(upperOptions)
 
 	// Parse delimiter
-	if m := copyDelimiterRegex.FindStringSubmatch(query); len(m) > 1 {
+	if m := copyDelimiterRegex.FindStringSubmatch(options); len(m) > 1 {
 		opts.Delimiter = m[1]
-	} else if copyWithCSVRegex.MatchString(upperQuery) {
+	} else if isCSV {
 		opts.Delimiter = ","
 	}
 
 	// Parse header option (only valid with CSV)
-	opts.HasHeader = copyWithCSVRegex.MatchString(upperQuery) && copyWithHeaderRegex.MatchString(upperQuery)
+	opts.HasHeader = isCSV && copyWithHeaderRegex.MatchString(upperOptions)
 
 	// Parse NULL string option
-	if m := copyNullRegex.FindStringSubmatch(query); len(m) > 1 {
+	if m := copyNullRegex.FindStringSubmatch(options); len(m) > 1 {
 		opts.NullString = m[1]
 	}
 
 	// Parse QUOTE option (default " for CSV)
-	if m := copyQuoteRegex.FindStringSubmatch(query); len(m) > 1 {
+	if m := copyQuoteRegex.FindStringSubmatch(options); len(m) > 1 {
 		opts.Quote = m[1]
-	} else if copyWithCSVRegex.MatchString(upperQuery) {
+	} else if isCSV {
 		opts.Quote = `"` // Default quote character for CSV
 	}
 
 	// Parse ESCAPE option (default same as QUOTE)
-	if m := copyEscapeRegex.FindStringSubmatch(query); len(m) > 1 {
+	if m := copyEscapeRegex.FindStringSubmatch(options); len(m) > 1 {
 		opts.Escape = m[1]
 	}
 
-	return opts, nil
+	return opts
 }
 
 // CopyToOptions contains parsed options from a COPY TO STDOUT command
 type CopyToOptions struct {
-	Source    string // Table name or (SELECT query)
-	Delimiter string
-	HasHeader bool
-	IsQuery   bool // True if Source is a query in parentheses
+	Source     string // Table name or (SELECT query)
+	ColumnList string // Empty string or "(col1, col2, ...)" for a table source
+	Delimiter  string
+	HasHeader  bool
+	IsQuery    bool // True if Source is a query in parentheses
+	IsBinary   bool
 }
 
 // ParseCopyToOptions extracts options from a COPY TO STDOUT command
 func ParseCopyToOptions(query string) (*CopyToOptions, error) {
-	upperQuery := strings.ToUpper(query)
-
-	matches := copyToStdoutRegex.FindStringSubmatch(query)
-	if len(matches) < 2 {
+	stmt, err := parseClientCopyStatement(query)
+	if err != nil {
+		return nil, err
+	}
+	if stmt.kind != copyKindToStdout {
 		return nil, fmt.Errorf("invalid COPY TO STDOUT syntax")
 	}
+	return copyToOptionsFor(stmt), nil
+}
 
-	source := strings.TrimSpace(matches[1])
+func copyToOptionsFor(stmt *clientCopyStatement) *CopyToOptions {
 	opts := &CopyToOptions{
-		Source:    source,
-		Delimiter: "\t", // Default PostgreSQL text format delimiter
-		IsQuery:   strings.HasPrefix(source, "(") && strings.HasSuffix(source, ")"),
+		Source:     stmt.table,
+		ColumnList: stmt.columnList(),
+		Delimiter:  "\t", // Default PostgreSQL text format delimiter
+		IsQuery:    stmt.isQuery,
+		IsBinary:   stmt.binary,
+	}
+	if stmt.isQuery {
+		opts.Source = "(" + stmt.query + ")"
 	}
 
-	// Parse delimiter
-	if m := copyDelimiterRegex.FindStringSubmatch(query); len(m) > 1 {
+	options := stmt.optionText
+	upperOptions := strings.ToUpper(options)
+	isCSV := copyWithCSVRegex.MatchString(upperOptions)
+	if m := copyDelimiterRegex.FindStringSubmatch(options); len(m) > 1 {
 		opts.Delimiter = m[1]
-	} else if copyWithCSVRegex.MatchString(upperQuery) {
+	} else if isCSV {
 		opts.Delimiter = ","
 	}
 
 	// Parse header option (only valid with CSV)
-	opts.HasHeader = copyWithCSVRegex.MatchString(upperQuery) && copyWithHeaderRegex.MatchString(upperQuery)
+	opts.HasHeader = isCSV && copyWithHeaderRegex.MatchString(upperOptions)
+	return opts
+}
 
-	return opts, nil
+// copyOutSelectQuery is the SELECT a COPY TO STDOUT runs: the query body, or
+// the validated table and column list.
+func copyOutSelectQuery(stmt *clientCopyStatement) string {
+	if stmt.isQuery {
+		return stmt.query
+	}
+	columns := "*"
+	if len(stmt.columns) > 0 {
+		columns = strings.Join(stmt.columns, ", ")
+	}
+	return fmt.Sprintf("SELECT %s FROM %s", columns, stmt.table)
+}
+
+// sqlStringLiteralBody escapes s for use between single quotes.
+func sqlStringLiteralBody(s string) string {
+	return strings.ReplaceAll(s, "'", "''")
+}
+
+// quoteSQLIdentifier quotes name as a SQL identifier.
+func quoteSQLIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 // BuildDuckDBCopyFromSQL generates a DuckDB COPY FROM statement
@@ -180,24 +217,24 @@ func BuildDuckDBCopyFromSQL(tableName, columnList, filePath string, opts *CopyFr
 		copyOptions = append(copyOptions, "HEADER")
 	}
 	// Always specify NULL string - DuckDB doesn't recognize \N by default
-	copyOptions = append(copyOptions, fmt.Sprintf("NULL '%s'", opts.NullString))
+	copyOptions = append(copyOptions, fmt.Sprintf("NULL '%s'", sqlStringLiteralBody(opts.NullString)))
 	// Always specify DELIMITER explicitly (required when AUTO_DETECT is FALSE)
-	copyOptions = append(copyOptions, fmt.Sprintf("DELIMITER '%s'", opts.Delimiter))
+	copyOptions = append(copyOptions, fmt.Sprintf("DELIMITER '%s'", sqlStringLiteralBody(opts.Delimiter)))
 	// Always specify QUOTE for CSV to ensure proper quote handling
 	if opts.Quote != "" {
-		copyOptions = append(copyOptions, fmt.Sprintf("QUOTE '%s'", opts.Quote))
+		copyOptions = append(copyOptions, fmt.Sprintf("QUOTE '%s'", sqlStringLiteralBody(opts.Quote)))
 		// Set ESCAPE to match QUOTE for RFC 4180 compliance (doubled quotes = escaped quote)
 		escape := opts.Escape
 		if escape == "" {
 			escape = opts.Quote
 		}
-		copyOptions = append(copyOptions, fmt.Sprintf("ESCAPE '%s'", escape))
+		copyOptions = append(copyOptions, fmt.Sprintf("ESCAPE '%s'", sqlStringLiteralBody(escape)))
 	} else if opts.Escape != "" {
-		copyOptions = append(copyOptions, fmt.Sprintf("ESCAPE '%s'", opts.Escape))
+		copyOptions = append(copyOptions, fmt.Sprintf("ESCAPE '%s'", sqlStringLiteralBody(opts.Escape)))
 	}
 
 	return fmt.Sprintf("COPY %s %s FROM '%s' (%s)",
-		tableName, columnList, filePath, strings.Join(copyOptions, ", "))
+		tableName, columnList, sqlStringLiteralBody(filePath), strings.Join(copyOptions, ", "))
 }
 
 func postgresBinaryReaderType(typeName string) (string, bool) {
@@ -245,7 +282,6 @@ func buildDuckDBBinaryInsertSQL(
 		return "", nil, false
 	}
 
-	columns := make([]string, len(colTypes))
 	databaseTypeNames := make([]string, len(colTypes))
 	for i, colType := range colTypes {
 		exactColType, ok := colType.(sqlcore.ExactColumnTyper)
@@ -256,42 +292,56 @@ func buildDuckDBBinaryInsertSQL(
 		if !ok {
 			return "", nil, false
 		}
-		readerType, ok := postgresBinaryReaderType(databaseTypeName)
-		if !ok {
-			return "", nil, false
-		}
 		databaseTypeNames[i] = databaseTypeName
-		columns[i] = fmt.Sprintf("c%d: '%s'", i, strings.ReplaceAll(readerType, "'", "''"))
+	}
+	suffix, ok := postgresBinaryInsertSuffix(filePath, databaseTypeNames)
+	if !ok {
+		return "", nil, false
 	}
 
 	target := tableName
 	if columnList != "" {
 		target += " " + columnList
 	}
-	return fmt.Sprintf(
-		"INSERT INTO %s SELECT * FROM read_postgres_binary('%s', columns = {%s}, buffer_size = %s)",
-		target,
-		strings.ReplaceAll(filePath, "'", "''"),
-		strings.Join(columns, ", "),
-		flightclient.CopyFromStdinSizePlaceholder,
-	), databaseTypeNames, true
+	return "INSERT INTO " + target + suffix, databaseTypeNames, true
+}
+
+// rejectCopy reports a COPY the server refused before running anything.
+func (c *clientConn) rejectCopy(start time.Time, query, code, msg string) error {
+	c.sendError("ERROR", code, msg)
+	c.setTxError()
+	c.logQuery(start, query, query, "COPY", 0, 0, code, msg, "simple")
+	_ = c.writeReadyForQuery(c.txStatus)
+	_ = c.flushWriter()
+	return nil
 }
 
 // handleCopy handles COPY TO STDOUT and COPY FROM STDIN commands
 func (c *clientConn) handleCopy(query, upperQuery string) error {
 	start := time.Now()
 
-	// Check if it's COPY TO STDOUT
-	if copyToStdoutRegex.MatchString(upperQuery) {
-		return c.handleCopyOut(query, upperQuery)
+	stmt, err := parseClientCopyStatement(query)
+	if err != nil {
+		return c.rejectCopy(start, query, "42601", fmt.Sprintf("invalid COPY statement: %v", err))
 	}
-
-	// Check if it's COPY FROM STDIN
-	if copyFromStdinRegex.MatchString(upperQuery) {
+	switch stmt.kind {
+	case copyKindToStdout:
+		return c.handleCopyOut(query, upperQuery)
+	case copyKindFromStdin:
 		return c.handleCopyIn(query, upperQuery)
 	}
 
-	// For other COPY commands (e.g., COPY TO file), pass through to DuckDB
+	// Other COPY commands (COPY ... TO a cloud object store, COPY ... FROM a
+	// file, COPY FROM DATABASE) run as written. The gate already applied the
+	// client statement policy to the client's text; apply it again to the text
+	// that runs, which is not always the same string (transpiled queries).
+	toks, err := tokenizeSQL(duckdbParserView(query))
+	if err == nil {
+		err = checkClientStatementPolicy(toks)
+	}
+	if err != nil {
+		return c.rejectCopy(start, query, "42501", err.Error())
+	}
 	ctx, cleanup := c.queryContext()
 	defer cleanup()
 	workerStatement := workerStatementWithQuery(workerOriginClient, workerOperationCopyDirect, query)
@@ -330,26 +380,25 @@ func (c *clientConn) handleCopy(query, upperQuery string) error {
 // handleCopyOut handles COPY ... TO STDOUT
 func (c *clientConn) handleCopyOut(query, upperQuery string) error {
 	start := time.Now()
-	matches := copyToStdoutRegex.FindStringSubmatch(query)
-	if len(matches) < 2 {
-		c.sendError("ERROR", "42601", "Invalid COPY TO STDOUT syntax")
-		c.setTxError()
-		c.logQuery(start, query, query, "COPY", 0, 0, "42601", "Invalid COPY TO STDOUT syntax", "simple")
-		_ = c.writeReadyForQuery(c.txStatus)
-		_ = c.flushWriter()
-		return nil
+	stmt, err := parseClientCopyStatement(query)
+	if err != nil || stmt.kind != copyKindToStdout {
+		errMsg := "Invalid COPY TO STDOUT syntax"
+		if err != nil {
+			errMsg += ": " + err.Error()
+		}
+		return c.rejectCopy(start, query, "42601", errMsg)
 	}
+	copyOpts := copyToOptionsFor(stmt)
 
-	// The source can be a table name or a query in parentheses
-	source := strings.TrimSpace(matches[1])
-	sourceIsQuery := strings.HasPrefix(source, "(") && strings.HasSuffix(source, ")")
-	var selectQuery string
-	if sourceIsQuery {
-		selectQuery = source[1 : len(source)-1]
-	} else {
-		selectQuery = fmt.Sprintf("SELECT * FROM %s", source)
-	}
+	// The source is a query in parentheses or a validated table and column list.
+	sourceIsQuery := stmt.isQuery
+	selectQuery := copyOutSelectQuery(stmt)
 	originalSelectQuery := selectQuery
+
+	// The rewritten SELECT is what runs, so it passes the gate itself.
+	if err := CheckBlockedFunctionsAllowing(selectQuery, c.federatedCatalogs()); err != nil {
+		return c.rejectCopy(start, query, "42501", err.Error())
+	}
 
 	// Transpile the inner SELECT to handle schema mappings (e.g., public -> main)
 	// The outer COPY statement may not have been transpiled if pg_query can't parse
@@ -359,6 +408,11 @@ func (c *clientConn) handleCopyOut(query, upperQuery string) error {
 		tr := c.newTranspiler(false)
 		if result, err := tr.Transpile(selectQuery); err == nil && !result.FallbackToNative {
 			selectQuery = result.SQL
+		}
+	}
+	if selectQuery != originalSelectQuery {
+		if err := CheckBlockedFunctionsAllowing(selectQuery, c.federatedCatalogs()); err != nil {
+			return c.rejectCopy(start, query, "42501", err.Error())
 		}
 	}
 
@@ -420,9 +474,7 @@ func (c *clientConn) handleCopyOut(query, upperQuery string) error {
 		return nil
 	}
 
-	isBinary := copyBinaryRegex.MatchString(query)
-
-	if isBinary {
+	if copyOpts.IsBinary {
 		return c.handleCopyOutBinary(query, rows, cols, &workerErr, &workerRows)
 	}
 
@@ -442,13 +494,8 @@ func (c *clientConn) handleCopyOut(query, upperQuery string) error {
 		typeOIDs[i] = getTypeInfo(ct).OID
 	}
 
-	// Parse text/CSV options
-	delimiter := "\t"
-	if m := copyDelimiterRegex.FindStringSubmatch(query); len(m) > 1 {
-		delimiter = m[1]
-	} else if copyWithCSVRegex.MatchString(upperQuery) {
-		delimiter = ","
-	}
+	// Text/CSV options
+	delimiter := copyOpts.Delimiter
 
 	// Send CopyOutResponse (text format)
 	if err := wire.WriteCopyOutResponse(c.writer, int16(len(cols)), true); err != nil {
@@ -457,7 +504,7 @@ func (c *clientConn) handleCopyOut(query, upperQuery string) error {
 	_ = c.flushWriter()
 
 	// Send header if CSV with HEADER
-	if copyWithCSVRegex.MatchString(upperQuery) && copyWithHeaderRegex.MatchString(upperQuery) {
+	if copyOpts.HasHeader {
 		header := strings.Join(cols, delimiter) + "\n"
 		if err := wire.WriteCopyData(c.writer, []byte(header)); err != nil {
 			return err
@@ -682,14 +729,11 @@ func (c *clientConn) handleCopyIn(query, upperQuery string) error {
 	c.logger().Debug("COPY FROM STDIN starting.", "query", query)
 
 	// Parse COPY options using the helper function
+	// The table and column list are validated identifiers from here on: they
+	// go into the schema probe, the COPY template and the fallback INSERTs.
 	opts, err := ParseCopyFromOptions(query)
 	if err != nil {
-		c.sendError("ERROR", "42601", "Invalid COPY FROM STDIN syntax")
-		c.setTxError()
-		c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "42601", "Invalid COPY FROM STDIN syntax", "simple")
-		_ = c.writeReadyForQuery(c.txStatus)
-		_ = c.flushWriter()
-		return nil
+		return c.rejectCopy(copyStartTime, query, "42601", fmt.Sprintf("Invalid COPY FROM STDIN syntax: %v", err))
 	}
 
 	tableName := opts.TableName
@@ -1406,7 +1450,7 @@ func (c *clientConn) batchInsertRows(ctx context.Context, tableName, columnList 
 	if colNames == "" {
 		quotedCols := make([]string, numCols)
 		for i, col := range cols {
-			quotedCols[i] = fmt.Sprintf(`"%s"`, col)
+			quotedCols[i] = quoteSQLIdentifier(col)
 		}
 		colNames = "(" + strings.Join(quotedCols, ", ") + ")"
 	}
