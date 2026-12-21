@@ -32,6 +32,8 @@ func RegisterCLIInputsFlags(fs *flag.FlagSet) func() CLIInputs {
 	idleTimeout := fs.String("idle-timeout", "", "Connection idle timeout: close a connection idle (no traffic) this long, freeing its worker (e.g., '30m', '1h', '-1s' to disable). Default 24h standalone, 5m control-plane where idle connections pin a worker (env: DUCKGRES_IDLE_TIMEOUT)")
 	sessionInitTimeout := fs.String("session-init-timeout", "", "Session startup metadata/probe timeout (e.g., '10s', '30s') (env: DUCKGRES_SESSION_INIT_TIMEOUT)")
 	statementTimeout := fs.String("statement-timeout", "", "Cancel any single statement that runs longer than this (e.g., '60m'); empty or '0' leaves statements unbounded (env: DUCKGRES_STATEMENT_TIMEOUT)")
+	protocolMemoryBudget := fs.String("protocol-memory-budget", "", "Memory the wire protocol layer may hold for all clients of this process: message bodies, prepared statements, portals, cursors and COPY fallback buffers (e.g. '128MiB'; one organization may use half). Default 128MiB (env: DUCKGRES_PROTOCOL_MEMORY_BUDGET)")
+	maxWireMessageSize := fs.String("max-wire-message-size", "", "Largest Query/Parse/Bind message a client may send (e.g. '32MiB'); larger messages fail with SQLSTATE 54000. Default 32MiB (env: DUCKGRES_MAX_WIRE_MESSAGE_SIZE)")
 	memoryLimit := fs.String("memory-limit", "", "DuckDB memory_limit per session (e.g., '4GB') (env: DUCKGRES_MEMORY_LIMIT)")
 	threads := fs.Int("threads", 0, "DuckDB threads per session (env: DUCKGRES_THREADS)")
 	memoryBudget := fs.String("memory-budget", "", "Total memory for all DuckDB sessions (e.g., '24GB') (env: DUCKGRES_MEMORY_BUDGET)")
@@ -87,6 +89,8 @@ func RegisterCLIInputsFlags(fs *flag.FlagSet) func() CLIInputs {
 		cli.IdleTimeout = *idleTimeout
 		cli.SessionInitTimeout = *sessionInitTimeout
 		cli.StatementTimeout = *statementTimeout
+		cli.ProtocolMemoryBudget = *protocolMemoryBudget
+		cli.MaxWireMessageSize = *maxWireMessageSize
 		cli.MemoryLimit = *memoryLimit
 		cli.Threads = *threads
 		cli.MemoryBudget = *memoryBudget

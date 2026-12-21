@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/posthog/duckgres/duckdbservice/arrowmap"
@@ -910,122 +912,80 @@ func (c *clientConn) handleCopyIn(query, upperQuery string) error {
 
 	// Stream COPY data directly to temp file (no memory buffering)
 	rowCount := 0
-	copyDataMessages := 0
-	bytesWritten := int64(0)
 	dataReceiveStart := time.Now()
-
-	for {
-		c.armIdleReadDeadline() // per-message: don't kill an actively-streaming COPY
-		msgType, body, err := wire.ReadMessage(c.reader)
-		if err != nil {
-			c.logger().Error("COPY FROM STDIN error reading message.", "error", err)
-			_ = tmpFile.Close()
-			return err
-		}
-
-		switch msgType {
-		case wire.MsgCopyData:
-			// Skip the PostgreSQL text COPY end-of-data marker (\.\n).
-			// Some clients send this as a CopyData message before CopyDone.
-			if (len(body) == 3 && body[0] == '\\' && body[1] == '.' && body[2] == '\n') ||
-				(len(body) == 2 && body[0] == '\\' && body[1] == '.') {
-				continue
-			}
-			n, err := tmpFile.Write(body)
-			if err != nil {
-				c.logger().Error("COPY FROM STDIN failed to write to temp file.", "error", err)
-				_ = tmpFile.Close()
-				errMsg := fmt.Sprintf("failed to write to temp file: %v", err)
-				c.sendError("ERROR", "58000", errMsg)
-				c.setTxError()
-				c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "58000", errMsg, "simple")
-				_ = c.writeReadyForQuery(c.txStatus)
-				_ = c.flushWriter()
-				return nil
-			}
-			bytesWritten += int64(n)
-			copyDataMessages++
-			if copyDataMessages%10000 == 0 {
-				c.logger().Debug("COPY FROM STDIN progress.", "messages", copyDataMessages, "bytes", bytesWritten)
-			}
-
-		case wire.MsgCopyDone:
-			_ = tmpFile.Close()
-			dataReceiveElapsed := time.Since(dataReceiveStart)
-			c.logger().Debug("COPY FROM STDIN CopyDone received.", "messages", copyDataMessages, "bytes", bytesWritten, "duration", dataReceiveElapsed)
-
-			// Build DuckDB COPY FROM statement using the helper function
-			copySQL := BuildDuckDBCopyFromSQL(tableName, columnList, tmpPath, opts)
-
-			c.logger().Debug("COPY FROM STDIN executing native DuckDB COPY.", "column_list_specified", columnList != "")
-			loadStart := time.Now()
-
-			// The generated local-file COPY must not be presented as client SQL.
-			workerStatement := generatedWorkerStatement(
-				workerOriginCopy,
-				workerOperationCopyFromStdinNative,
-				"column_list_specified", columnList != "",
-			)
-			c.logWorkerStatementStarted(workerStatement)
-			result, err := c.executor.ExecContext(ctx, copySQL)
-			var copyRowsAffected int64
-			if result != nil {
-				copyRowsAffected, _ = result.RowsAffected()
-			}
-			c.logWorkerStatementFinished(workerStatement, loadStart, copyRowsAffected, err)
-			if err != nil {
-				if c.isCallerCancellation(err) {
-					errMsg := c.cancellationMessage(err)
-					c.sendError("ERROR", "57014", errMsg)
-					c.setTxError()
-					c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "57014", errMsg, "simple")
-					_ = c.writeReadyForQuery(c.txStatus)
-					_ = c.flushWriter()
-					return nil
-				}
-				c.logger().Error("COPY FROM STDIN DuckDB COPY failed.", "error", err)
-				errMsg := fmt.Sprintf("COPY failed: %v", err)
-				c.sendError("ERROR", "22P02", errMsg)
-				c.setTxError()
-				c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "22P02", errMsg, "simple")
-				_ = c.writeReadyForQuery(c.txStatus)
-				_ = c.flushWriter()
-				return nil
-			}
-
-			rowCount = int(copyRowsAffected)
-
-			totalElapsed := time.Since(copyStartTime)
-			loadElapsed := time.Since(loadStart)
-			c.logger().Info("COPY FROM STDIN completed.", "rows", rowCount, "total_duration", totalElapsed, "load_duration", loadElapsed)
-
-			_ = c.writeCommandComplete(fmt.Sprintf("COPY %d", rowCount))
-			c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "", "", "simple")
-			_ = c.writeReadyForQuery(c.txStatus)
-			_ = c.flushWriter()
-			return nil
-
-		case wire.MsgCopyFail:
-			// Client cancelled COPY
-			errMsg := string(bytes.TrimRight(body, "\x00"))
-			exception := fmt.Sprintf("COPY failed: %s", errMsg)
-			c.sendError("ERROR", "57014", exception)
-			c.setTxError()
-			c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "57014", exception, "simple")
-			_ = c.writeReadyForQuery(c.txStatus)
-			_ = c.flushWriter()
-			return nil
-
-		default:
-			errMsg := fmt.Sprintf("unexpected message type during COPY: %c", msgType)
-			c.sendError("ERROR", "08P01", errMsg)
-			c.setTxError()
-			c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "08P01", errMsg, "simple")
-			_ = c.writeReadyForQuery(c.txStatus)
-			_ = c.flushWriter()
-			return nil
-		}
+	r := c.newCopyDataReader(ctx, false)
+	bytesWritten, copyErr := io.Copy(tmpFile, r)
+	if handled, retErr := c.endCopyReceive(r, query, copyStartTime, int64(rowCount)); handled {
+		_ = tmpFile.Close()
+		return retErr
 	}
+	if copyErr != nil {
+		// The reader ended cleanly, so this is the spool file write failing.
+		c.logger().Error("COPY FROM STDIN failed to write to temp file.", "error", copyErr)
+		_ = tmpFile.Close()
+		errMsg := fmt.Sprintf("failed to write to temp file: %v", copyErr)
+		c.sendError("ERROR", "58000", errMsg)
+		c.setTxError()
+		c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "58000", errMsg, "simple")
+		_ = c.writeReadyForQuery(c.txStatus)
+		_ = c.flushWriter()
+		return nil
+	}
+
+	_ = tmpFile.Close()
+	dataReceiveElapsed := time.Since(dataReceiveStart)
+	c.logger().Debug("COPY FROM STDIN CopyDone received.", "bytes", bytesWritten, "duration", dataReceiveElapsed)
+
+	// Build DuckDB COPY FROM statement using the helper function
+	copySQL := BuildDuckDBCopyFromSQL(tableName, columnList, tmpPath, opts)
+
+	c.logger().Debug("COPY FROM STDIN executing native DuckDB COPY.", "column_list_specified", columnList != "")
+	loadStart := time.Now()
+
+	// The generated local-file COPY must not be presented as client SQL.
+	workerStatement := generatedWorkerStatement(
+		workerOriginCopy,
+		workerOperationCopyFromStdinNative,
+		"column_list_specified", columnList != "",
+	)
+	c.logWorkerStatementStarted(workerStatement)
+	result, err := c.executor.ExecContext(ctx, copySQL)
+	var copyRowsAffected int64
+	if result != nil {
+		copyRowsAffected, _ = result.RowsAffected()
+	}
+	c.logWorkerStatementFinished(workerStatement, loadStart, copyRowsAffected, err)
+	if err != nil {
+		if c.isCallerCancellation(err) {
+			errMsg := c.cancellationMessage(err)
+			c.sendError("ERROR", "57014", errMsg)
+			c.setTxError()
+			c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "57014", errMsg, "simple")
+			_ = c.writeReadyForQuery(c.txStatus)
+			_ = c.flushWriter()
+			return nil
+		}
+		c.logger().Error("COPY FROM STDIN DuckDB COPY failed.", "error", err)
+		errMsg := fmt.Sprintf("COPY failed: %v", err)
+		c.sendError("ERROR", "22P02", errMsg)
+		c.setTxError()
+		c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "22P02", errMsg, "simple")
+		_ = c.writeReadyForQuery(c.txStatus)
+		_ = c.flushWriter()
+		return nil
+	}
+
+	rowCount = int(copyRowsAffected)
+
+	totalElapsed := time.Since(copyStartTime)
+	loadElapsed := time.Since(loadStart)
+	c.logger().Info("COPY FROM STDIN completed.", "rows", rowCount, "total_duration", totalElapsed, "load_duration", loadElapsed)
+
+	_ = c.writeCommandComplete(fmt.Sprintf("COPY %d", rowCount))
+	c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "", "", "simple")
+	_ = c.writeReadyForQuery(c.txStatus)
+	_ = c.flushWriter()
+	return nil
 }
 
 // handleCopyInRemoteStreaming handles COPY FROM STDIN when the executor is
@@ -1045,7 +1005,7 @@ func (c *clientConn) handleCopyInRemoteStreaming(
 ) error {
 	c.logger().Debug("COPY FROM STDIN streaming to remote worker.", "binary", binary)
 
-	r := &copyDataWireReader{c: c, binary: binary}
+	r := c.newCopyDataReader(ctx, binary)
 
 	loadStart := time.Now()
 	workerStatement := generatedWorkerStatement(
@@ -1057,27 +1017,14 @@ func (c *clientConn) handleCopyInRemoteStreaming(
 	rowCount, err := streamer.CopyFromStdin(ctx, request, r)
 	c.logWorkerStatementFinished(workerStatement, loadStart, rowCount, err)
 
-	// On wire-level CopyFail / unexpected message, the reader returns a
-	// non-EOF error so the streamer aborts the gRPC stream (its deferred
-	// cancel() prevents the worker from running COPY on partial bytes).
-	// We then surface the precise cause via the sticky flags below before
-	// falling through to the generic transport-error branch.
-	if r.cancelled {
-		exception := fmt.Sprintf("COPY failed: %s", r.cancelMsg)
-		c.sendError("ERROR", "57014", exception)
-		c.setTxError()
-		c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "57014", exception, "simple")
-		_ = c.writeReadyForQuery(c.txStatus)
-		_ = c.flushWriter()
-		return nil
-	}
-	if r.protoErr != "" {
-		c.sendError("ERROR", "08P01", r.protoErr)
-		c.setTxError()
-		c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "08P01", r.protoErr, "simple")
-		_ = c.writeReadyForQuery(c.txStatus)
-		_ = c.flushWriter()
-		return nil
+	// On wire-level CopyFail / unexpected message / statement cancel, the
+	// reader returns a non-EOF error so the streamer aborts the gRPC stream
+	// (its deferred cancel() prevents the worker from running COPY on
+	// partial bytes). endCopyReceive surfaces the precise cause from the
+	// reader's sticky state; it also discards the rest of a CopyData body the
+	// upload stopped reading after a worker-side failure.
+	if handled, retErr := c.endCopyReceive(r, query, copyStartTime, 0); handled {
+		return retErr
 	}
 	if err != nil {
 		if c.isCallerCancellation(err) {
@@ -1112,98 +1059,414 @@ func (c *clientConn) handleCopyInRemoteStreaming(
 }
 
 // errCopyAborted is returned from copyDataWireReader.Read when the client
-// signalled CopyFail or sent an unexpected wire message mid-stream. The
-// streamer propagates this; the deferred gRPC context cancel then fires,
-// which causes the worker's Recv to fail with Canceled and skip running
-// the partially-uploaded COPY. handleCopyInRemoteStreaming inspects the
-// reader's sticky flags to decide the client-facing error code (57014 for
-// cancellation vs 08P01 for protocol error).
+// signalled CopyFail, sent an unexpected wire message mid-stream, or the
+// statement was cancelled. The streamer propagates this; the deferred gRPC
+// context cancel then fires, which causes the worker's Recv to fail with
+// Canceled and skip running the partially-uploaded COPY. Callers inspect the
+// reader's sticky state (failure) to decide the client-facing error.
 var errCopyAborted = errors.New("copy data stream aborted")
 
 // copyDataWireReader adapts the PostgreSQL wire CopyData stream into an
-// io.Reader so it can be fed straight into a remote-worker upload. Behavior:
+// io.Reader. Every COPY FROM STDIN receive path reads through it: the local
+// spool file, the remote-worker upload and the in-process fallbacks.
+//
+//   - CopyData bodies are streamed straight into the caller's buffer, so no
+//     frame is ever held in memory as a whole, whatever its size.
 //   - CopyDone           → io.EOF (clean end-of-stream)
 //   - CopyFail           → errCopyAborted, with cancelled / cancelMsg sticky
-//   - unexpected message → errCopyAborted, with protoErr sticky
+//   - Flush, Sync        → ignored, as PostgreSQL does during COPY IN
+//   - other message      → errCopyAborted, with protoErr sticky (its body is
+//     discarded unread)
+//   - statement cancel/timeout at a message boundary → errCopyAborted, with
+//     ctxErr sticky
+//   - framing violation  → sticky fatal error; the connection must close
 //   - wire transport err → a sticky non-EOF error; transport EOF before
 //     CopyDone is io.ErrUnexpectedEOF
+//
+// Each read waits at most until the earlier of the statement deadline and a
+// refreshed idle deadline, and a statement cancel interrupts a blocked read.
 //
 // Returning a non-EOF error on cancellation matters for correctness:
 // if the reader pretended cancellation was a clean EOF, the streamer would
 // CloseSend cleanly and the worker would happily run COPY on the partial
 // bytes already received.
 type copyDataWireReader struct {
-	c *clientConn
+	c   *clientConn
+	ctx context.Context // statement context; nil disables cancellation checks
 	// binary keeps every CopyData byte opaque. In text mode only, PostgreSQL
 	// clients may send the legacy end marker before CopyDone.
 	binary bool
 
-	pending   []byte
+	remaining int    // unread body bytes of the current CopyData message
+	small     []byte // body of a short CopyData message read to check for the end marker
 	bytesRead int64
+
+	stopInterrupt func() bool
+	// deadlineMu orders the cancel hook against armDeadline and finish, so
+	// a cancel is never overwritten by a fresh deadline and never lands
+	// after the receive has ended.
+	deadlineMu       sync.Mutex
+	interruptStopped bool
 
 	done         bool
 	cancelled    bool
 	cancelMsg    string
 	protoErr     string
+	ctxErr       error
+	fatalErr     error // framing violation: connection must close
 	transportErr error
 }
 
-func (r *copyDataWireReader) Read(p []byte) (int, error) {
-	for len(r.pending) == 0 {
-		if r.done {
-			if r.transportErr != nil {
-				return 0, r.transportErr
+// newCopyDataReader starts receiving COPY data for a statement running under
+// ctx. Callers must call finish before writing their response.
+func (c *clientConn) newCopyDataReader(ctx context.Context, binary bool) *copyDataWireReader {
+	r := &copyDataWireReader{c: c, ctx: ctx, binary: binary}
+	if ctx != nil && c.conn != nil {
+		conn := c.conn
+		// A cancel or deadline interrupts a blocked read; the reader then
+		// finds ctx done and stops at the message boundary.
+		r.stopInterrupt = context.AfterFunc(ctx, func() {
+			r.deadlineMu.Lock()
+			defer r.deadlineMu.Unlock()
+			if !r.interruptStopped {
+				_ = conn.SetReadDeadline(time.Unix(1, 0))
 			}
-			if r.cancelled || r.protoErr != "" {
-				return 0, errCopyAborted
-			}
-			return 0, io.EOF
-		}
-		r.c.armIdleReadDeadline() // per-message: don't kill an actively-streaming COPY
-		msgType, body, err := wire.ReadMessage(r.c.reader)
-		if err != nil {
-			r.done = true
-			if errors.Is(err, io.EOF) {
-				// The binary file trailer is part of CopyData; only a frontend
-				// CopyDone successfully terminates PostgreSQL COPY-in mode.
-				r.transportErr = fmt.Errorf("copy stream ended before CopyDone: %w", io.ErrUnexpectedEOF)
-			} else {
-				r.transportErr = err
-			}
-			return 0, r.transportErr
-		}
-		switch msgType {
-		case wire.MsgCopyData:
-			// Skip the PostgreSQL text COPY end-of-data marker (\.\n).
-			if !r.binary && ((len(body) == 3 && body[0] == '\\' && body[1] == '.' && body[2] == '\n') ||
-				(len(body) == 2 && body[0] == '\\' && body[1] == '.')) {
-				continue
-			}
-			r.pending = body
-		case wire.MsgCopyDone:
-			r.done = true
-			return 0, io.EOF
-		case wire.MsgCopyFail:
-			r.done = true
-			r.cancelled = true
-			r.cancelMsg = string(bytes.TrimRight(body, "\x00"))
-			return 0, errCopyAborted
-		default:
-			r.done = true
-			r.protoErr = fmt.Sprintf("unexpected message type during COPY: %c", msgType)
-			return 0, errCopyAborted
+		})
+	}
+	return r
+}
+
+// armDeadline bounds the next read by the earlier of the statement deadline
+// and a refreshed idle deadline.
+func (r *copyDataWireReader) armDeadline() {
+	c := r.c
+	if c.conn == nil {
+		return
+	}
+	r.deadlineMu.Lock()
+	defer r.deadlineMu.Unlock()
+	if r.ctx != nil && r.ctx.Err() != nil {
+		// Cancelled since the last check: keep the read interrupted.
+		_ = c.conn.SetReadDeadline(time.Unix(1, 0))
+		return
+	}
+	var deadline time.Time
+	if c.server != nil {
+		if idle := c.effectiveIdleTimeout(); idle > 0 {
+			deadline = time.Now().Add(idle)
 		}
 	}
-	n := copy(p, r.pending)
-	r.pending = r.pending[n:]
+	if r.ctx != nil {
+		if d, ok := r.ctx.Deadline(); ok && (deadline.IsZero() || d.Before(deadline)) {
+			deadline = d
+		}
+	}
+	_ = c.conn.SetReadDeadline(deadline)
+}
+
+// statementDone reports the statement context's error, treating a read that
+// timed out at the statement deadline as that deadline.
+func (r *copyDataWireReader) statementDone() error {
+	if r.ctx == nil {
+		return nil
+	}
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	if d, ok := r.ctx.Deadline(); ok && !time.Now().Before(d) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func isNetTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// fail records a transport error (or the statement's cancellation, if that
+// is what interrupted the read) and returns the error Read reports.
+func (r *copyDataWireReader) fail(err error) error {
+	r.done = true
+	if isNetTimeout(err) {
+		if ctxErr := r.statementDone(); ctxErr != nil {
+			r.ctxErr = ctxErr
+			return errCopyAborted
+		}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		// The binary file trailer is part of CopyData; only a frontend
+		// CopyDone successfully terminates PostgreSQL COPY-in mode.
+		r.transportErr = fmt.Errorf("copy stream ended before CopyDone: %w", io.ErrUnexpectedEOF)
+	} else {
+		r.transportErr = err
+	}
+	return r.transportErr
+}
+
+func (r *copyDataWireReader) stickyErr() error {
+	switch {
+	case r.fatalErr != nil:
+		return r.fatalErr
+	case r.transportErr != nil:
+		return r.transportErr
+	case r.cancelled || r.protoErr != "" || r.ctxErr != nil:
+		return errCopyAborted
+	}
+	return io.EOF
+}
+
+// nextMessage reads message headers until a CopyData body is pending or the
+// stream ends. Called only at a message boundary.
+func (r *copyDataWireReader) nextMessage() error {
+	c := r.c
+	for {
+		if err := r.statementDone(); err != nil {
+			r.done = true
+			r.ctxErr = err
+			return errCopyAborted
+		}
+		r.armDeadline()
+		// Wait for the next message without consuming it, so a cancel or
+		// deadline that interrupts the wait leaves the stream at a boundary.
+		if _, err := c.reader.Peek(1); err != nil {
+			return r.fail(err)
+		}
+		hdr, err := wire.ReadMessageHeader(c.reader)
+		if err != nil {
+			var frameErr *wire.FrameError
+			if errors.As(err, &frameErr) {
+				r.done = true
+				r.fatalErr = err
+				return err
+			}
+			// A partial header cannot be resumed even when the statement
+			// was cancelled meanwhile.
+			r.done = true
+			r.transportErr = fmt.Errorf("reading COPY message header: %w", err)
+			return r.transportErr
+		}
+		switch hdr.Type {
+		case wire.MsgCopyData:
+			if !r.binary && (hdr.BodyLen == 2 || hdr.BodyLen == 3) {
+				// Skip the PostgreSQL text COPY end-of-data marker (\.\n).
+				var marker [3]byte
+				if _, err := io.ReadFull(c.reader, marker[:hdr.BodyLen]); err != nil {
+					return r.fail(err)
+				}
+				if marker[0] == '\\' && marker[1] == '.' && (hdr.BodyLen == 2 || marker[2] == '\n') {
+					continue
+				}
+				r.small = append(r.small[:0], marker[:hdr.BodyLen]...)
+				return nil
+			}
+			if hdr.BodyLen == 0 {
+				continue
+			}
+			r.remaining = hdr.BodyLen
+			return nil
+		case wire.MsgCopyDone, wire.MsgCopyFail, wire.MsgFlush, wire.MsgSync:
+			if hdr.Length() > wire.MaxSmallMessageLength {
+				r.done = true
+				r.fatalErr = &wire.FrameError{Type: hdr.Type, Length: hdr.Length(), Limit: wire.MaxSmallMessageLength, Reason: "invalid message length"}
+				return r.fatalErr
+			}
+			body, err := wire.ReadMessageBody(c.reader, hdr.BodyLen)
+			if err != nil {
+				return r.fail(err)
+			}
+			switch hdr.Type {
+			case wire.MsgCopyDone:
+				r.done = true
+				return io.EOF
+			case wire.MsgCopyFail:
+				r.done = true
+				r.cancelled = true
+				r.cancelMsg = string(bytes.TrimRight(body, "\x00"))
+				return errCopyAborted
+			}
+			// Flush and Sync are ignored during COPY IN.
+			continue
+		default:
+			// The unexpected message is consumed but not executed, like
+			// PostgreSQL. Its body is discarded within the framing limits.
+			if fe := frontendFramingViolation(c, hdr); fe != nil {
+				r.done = true
+				r.fatalErr = fe
+				return fe
+			}
+			if err := wire.DiscardMessageBody(c.reader, hdr.BodyLen); err != nil {
+				return r.fail(err)
+			}
+			r.done = true
+			r.protoErr = fmt.Sprintf("unexpected message type during COPY: %c", hdr.Type)
+			return errCopyAborted
+		}
+	}
+}
+
+func (r *copyDataWireReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for r.remaining == 0 && len(r.small) == 0 {
+		if r.done {
+			return 0, r.stickyErr()
+		}
+		if err := r.nextMessage(); err != nil {
+			return 0, err
+		}
+	}
+	if len(r.small) > 0 {
+		n := copy(p, r.small)
+		r.small = r.small[n:]
+		r.bytesRead += int64(n)
+		return n, nil
+	}
+	if len(p) > r.remaining {
+		p = p[:r.remaining]
+	}
+	r.armDeadline()
+	n, err := r.c.reader.Read(p)
+	r.remaining -= n
 	r.bytesRead += int64(n)
+	if err != nil {
+		return n, r.fail(err)
+	}
 	return n, nil
+}
+
+// failure classifies how the stream ended early, or returns nil for a clean
+// CopyDone (or a stream the consumer stopped reading on its own).
+func (r *copyDataWireReader) failure() *copyReceiveFailure {
+	switch {
+	case r.fatalErr != nil:
+		return &copyReceiveFailure{fatal: true, err: r.fatalErr}
+	case r.transportErr != nil:
+		return &copyReceiveFailure{transport: true, err: r.transportErr}
+	case r.cancelled:
+		return &copyReceiveFailure{code: "57014", message: fmt.Sprintf("COPY failed: %s", r.cancelMsg)}
+	case r.protoErr != "":
+		return &copyReceiveFailure{code: "08P01", message: r.protoErr}
+	case r.ctxErr != nil:
+		return &copyReceiveFailure{code: "57014", message: r.c.cancellationMessage(r.ctxErr), err: r.ctxErr}
+	}
+	return nil
+}
+
+// finish ends the receive: it stops the cancel hook, discards the rest of a
+// CopyData body the consumer stopped reading mid-way (within a fixed time
+// bound) and returns the read deadline to the idle policy. An error means
+// the stream could not be resynchronized and the connection must close.
+func (r *copyDataWireReader) finish() error {
+	r.deadlineMu.Lock()
+	r.interruptStopped = true
+	r.deadlineMu.Unlock()
+	if r.stopInterrupt != nil {
+		r.stopInterrupt()
+		r.stopInterrupt = nil
+	}
+	r.small = nil
+	if r.remaining > 0 && r.transportErr == nil && r.fatalErr == nil {
+		n := r.remaining
+		r.remaining = 0
+		if err := r.c.drainRefusedBody(n); err != nil {
+			r.transportErr = err
+			return err
+		}
+		return nil
+	}
+	r.c.restoreIdleReadDeadline()
+	if r.transportErr != nil {
+		return r.transportErr
+	}
+	if r.fatalErr != nil {
+		return r.fatalErr
+	}
+	return nil
+}
+
+// copyReceiveFailure is a COPY receive that ended without CopyDone.
+type copyReceiveFailure struct {
+	code, message string
+	err           error
+	fatal         bool // framing violation: FATAL 08P01, close
+	transport     bool // connection lost or unsynchronized: close
+}
+
+// frontendFramingViolation checks a message header against the per-type
+// framing limits of the established-session message loop.
+func frontendFramingViolation(c *clientConn, hdr wire.MessageHeader) *wire.FrameError {
+	switch wire.ClassifyFrontendMessage(hdr.Type) {
+	case wire.FrontendMessageSmall:
+		if hdr.Length() > wire.MaxSmallMessageLength {
+			return &wire.FrameError{Type: hdr.Type, Length: hdr.Length(), Limit: wire.MaxSmallMessageLength, Reason: "invalid message length"}
+		}
+	case wire.FrontendMessageStatement:
+		if _, ceiling := c.wireMessageLimits(); hdr.Length() > ceiling {
+			return &wire.FrameError{Type: hdr.Type, Length: hdr.Length(), Limit: ceiling, Reason: "invalid message length"}
+		}
+	case wire.FrontendMessageCopyData:
+	default:
+		return &wire.FrameError{Type: hdr.Type, Length: hdr.Length(), Reason: "invalid frontend message type"}
+	}
+	return nil
+}
+
+// endCopyReceive finishes r and, when the receive failed, reports it. It
+// returns handled=true when the caller must return retErr without writing
+// its own response: either the failure was reported with ReadyForQuery, or
+// the connection must close (retErr non-nil).
+func (c *clientConn) endCopyReceive(r *copyDataWireReader, query string, copyStartTime time.Time, rows int64) (handled bool, retErr error) {
+	finishErr := r.finish()
+	failure := r.failure()
+	if failure == nil && finishErr != nil {
+		failure = &copyReceiveFailure{transport: true, err: finishErr}
+	}
+	if failure == nil {
+		return false, nil
+	}
+	switch {
+	case failure.fatal:
+		c.sendError("FATAL", "08P01", fmt.Sprintf("invalid message during COPY: %v", failure.err))
+		return true, fmt.Errorf("%w: %v", errConnectionFatal, failure.err)
+	case failure.transport:
+		c.logger().Error("COPY FROM STDIN error reading message.", "error", failure.err)
+		if errors.Is(failure.err, io.ErrUnexpectedEOF) {
+			// The client went away mid-COPY: report it (best effort) and let
+			// the message loop see the closed stream on its next read.
+			errMsg := fmt.Sprintf("COPY failed: %v", failure.err)
+			c.sendError("ERROR", "08P01", errMsg)
+			c.setTxError()
+			c.logQuery(copyStartTime, query, query, "COPY", 0, rows, "08P01", errMsg, "simple")
+			_ = c.writeReadyForQuery(c.txStatus)
+			_ = c.flushWriter()
+			return true, nil
+		}
+		return true, failure.err
+	}
+	if finishErr != nil {
+		// The failure itself is recoverable, but the rest of a CopyData body
+		// could not be discarded in time: the stream is unsynchronized.
+		c.logger().Error("COPY FROM STDIN could not discard pending input.", "error", finishErr)
+		return true, finishErr
+	}
+	c.sendError("ERROR", failure.code, failure.message)
+	c.setTxError()
+	c.logQuery(copyStartTime, query, query, "COPY", 0, rows, failure.code, failure.message, "simple")
+	_ = c.writeReadyForQuery(c.txStatus)
+	_ = c.flushWriter()
+	return true, nil
 }
 
 // handleCopyInCSVWithBlob handles COPY FROM STDIN for tables that contain BLOB columns.
 // DuckDB's native CSV COPY cannot handle raw binary data in BLOB columns because it
 // auto-detects the type and fails to parse the bytes. This method parses the CSV in Go,
 // converts BLOB column values to []byte, and uses batched INSERT statements.
+//
+// The input is buffered whole, so the buffer, the decoded rows and each
+// generated INSERT batch are charged to the session's protocol memory
+// (copyFallbackMemory); a load that does not fit fails with 54000/53200.
 func (c *clientConn) handleCopyInCSVWithBlob(ctx context.Context, query string, opts *CopyFromOptions, cols []string, colTypes []ColumnTyper, blobColIndices []int) error {
 	copyStartTime := time.Now()
 
@@ -1219,134 +1482,108 @@ func (c *clientConn) handleCopyInCSVWithBlob(ctx context.Context, query string, 
 	}
 	_ = c.flushWriter()
 
+	mem := &copyFallbackMemory{c: c}
+	defer mem.releaseAll()
+
 	// Buffer all CopyData messages into memory (we need to parse CSV, not stream to file)
-	var buf bytes.Buffer
-	for {
-		c.armIdleReadDeadline() // per-message: don't kill an actively-streaming COPY
-		msgType, body, err := wire.ReadMessage(c.reader)
-		if err != nil {
-			return err
-		}
+	r := c.newCopyDataReader(ctx, false)
+	data, readErr := mem.readAll(r)
+	if handled, retErr := c.endCopyReceive(r, query, copyStartTime, 0); handled {
+		return retErr
+	}
+	if readErr != nil {
+		return c.failCopyFallback(query, copyStartTime, readErr)
+	}
+	c.logger().Debug("COPY FROM STDIN (BLOB fallback) CopyDone received.", "bytes", len(data), "duration", time.Since(copyStartTime))
 
-		switch msgType {
-		case wire.MsgCopyData:
-			// Skip end-of-data marker
-			if (len(body) == 3 && body[0] == '\\' && body[1] == '.' && body[2] == '\n') ||
-				(len(body) == 2 && body[0] == '\\' && body[1] == '.') {
-				continue
-			}
-			buf.Write(body)
+	// Parse CSV from the buffered data
+	csvReader := csv.NewReader(bytes.NewReader(data))
+	csvReader.Comma = rune(opts.Delimiter[0])
+	csvReader.LazyQuotes = true
+	csvReader.FieldsPerRecord = -1 // field count is checked below, with a clear error
 
-		case wire.MsgCopyDone:
-			dataReceiveElapsed := time.Since(copyStartTime)
-			c.logger().Debug("COPY FROM STDIN (BLOB fallback) CopyDone received.", "bytes", buf.Len(), "duration", dataReceiveElapsed)
-
-			// Parse CSV from the buffered data
-			csvReader := csv.NewReader(&buf)
-			csvReader.Comma = rune(opts.Delimiter[0])
-			csvReader.LazyQuotes = true
-
-			// Skip header row if present
-			if opts.HasHeader {
-				if _, err := csvReader.Read(); err != nil {
-					errMsg := fmt.Sprintf("COPY failed: error reading CSV header: %v", err)
-					c.sendError("ERROR", "22P02", errMsg)
-					c.setTxError()
-					c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "22P02", errMsg, "simple")
-					_ = c.writeReadyForQuery(c.txStatus)
-					_ = c.flushWriter()
-					return nil
-				}
-			}
-
-			// Parse all rows and convert BLOB columns to []byte
-			var rows [][]interface{}
-			for {
-				record, err := csvReader.Read()
-				if err != nil {
-					break // EOF or error — stop reading
-				}
-				if len(record) != len(cols) {
-					c.logger().Warn("COPY FROM STDIN (BLOB fallback) skipping row with wrong field count.", "expected", len(cols), "got", len(record))
-					continue
-				}
-				row := make([]interface{}, len(cols))
-				for j, field := range record {
-					if field == opts.NullString {
-						row[j] = nil
-					} else if isBlobCol[j] {
-						row[j] = []byte(field)
-					} else {
-						row[j] = field
-					}
-				}
-				rows = append(rows, row)
-			}
-
-			if len(rows) == 0 {
-				_ = c.writeCommandComplete("COPY 0")
-				c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "", "", "simple")
-				_ = c.writeReadyForQuery(c.txStatus)
-				_ = c.flushWriter()
-				return nil
-			}
-
-			loadStart := time.Now()
-			rowCount, err := c.batchInsertRows(ctx, opts.TableName, opts.ColumnList, cols, rows)
-			if err != nil {
-				if c.isCallerCancellation(err) {
-					errMsg := c.cancellationMessage(err)
-					c.sendError("ERROR", "57014", errMsg)
-					c.setTxError()
-					c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "57014", errMsg, "simple")
-					_ = c.writeReadyForQuery(c.txStatus)
-					_ = c.flushWriter()
-					return nil
-				}
-				c.logger().Error("COPY FROM STDIN (BLOB fallback) INSERT failed.", "error", err)
-				errMsg := fmt.Sprintf("COPY failed: %v", err)
-				c.sendError("ERROR", "22P02", errMsg)
-				c.setTxError()
-				c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "22P02", errMsg, "simple")
-				_ = c.writeReadyForQuery(c.txStatus)
-				_ = c.flushWriter()
-				return nil
-			}
-
-			totalElapsed := time.Since(copyStartTime)
-			loadElapsed := time.Since(loadStart)
-			c.logger().Info("COPY FROM STDIN (BLOB fallback) completed.", "rows", rowCount, "total_duration", totalElapsed, "load_duration", loadElapsed)
-
-			_ = c.writeCommandComplete(fmt.Sprintf("COPY %d", rowCount))
-			c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "", "", "simple")
-			_ = c.writeReadyForQuery(c.txStatus)
-			_ = c.flushWriter()
-			return nil
-
-		case wire.MsgCopyFail:
-			errMsg := string(bytes.TrimRight(body, "\x00"))
-			exception := fmt.Sprintf("COPY failed: %s", errMsg)
-			c.sendError("ERROR", "57014", exception)
-			c.setTxError()
-			c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "57014", exception, "simple")
-			_ = c.writeReadyForQuery(c.txStatus)
-			_ = c.flushWriter()
-			return nil
-
-		default:
-			errMsg := fmt.Sprintf("unexpected message type during COPY: %c", msgType)
-			c.sendError("ERROR", "08P01", errMsg)
-			c.setTxError()
-			c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "08P01", errMsg, "simple")
-			_ = c.writeReadyForQuery(c.txStatus)
-			_ = c.flushWriter()
-			return nil
+	// Skip header row if present
+	if opts.HasHeader {
+		if _, err := csvReader.Read(); err != nil && !errors.Is(err, io.EOF) {
+			return c.failCopyFallback(query, copyStartTime, fmt.Errorf("error reading CSV header: %w", err))
 		}
 	}
+
+	// Parse all rows and convert BLOB columns to []byte. A malformed record
+	// fails the whole COPY, as in PostgreSQL; nothing is skipped silently.
+	var rows [][]interface{}
+	for {
+		record, err := csvReader.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return c.failCopyFallback(query, copyStartTime, fmt.Errorf("invalid CSV input: %w", err))
+		}
+		if len(record) != len(cols) {
+			line, _ := csvReader.FieldPos(0)
+			return c.failCopyFallback(query, copyStartTime, fmt.Errorf("invalid CSV input: line %d has %d fields, expected %d", line, len(record), len(cols)))
+		}
+		row := make([]interface{}, len(cols))
+		rowBytes := copyFallbackRowOverhead(len(cols))
+		for j, field := range record {
+			if field == opts.NullString {
+				row[j] = nil
+			} else if isBlobCol[j] {
+				row[j] = []byte(field)
+			} else {
+				row[j] = field
+			}
+			rowBytes += int64(len(field))
+		}
+		if err := mem.reserve(rowBytes); err != nil {
+			return c.failCopyFallback(query, copyStartTime, err)
+		}
+		rows = append(rows, row)
+	}
+	// The decoded rows own copies of every field; the raw input is no longer
+	// needed.
+	mem.releaseInput()
+
+	if len(rows) == 0 {
+		_ = c.writeCommandComplete("COPY 0")
+		c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "", "", "simple")
+		_ = c.writeReadyForQuery(c.txStatus)
+		_ = c.flushWriter()
+		return nil
+	}
+
+	loadStart := time.Now()
+	rowCount, err := c.batchInsertRows(ctx, opts.TableName, opts.ColumnList, cols, rows, mem)
+	if err != nil {
+		if c.isCallerCancellation(err) {
+			errMsg := c.cancellationMessage(err)
+			c.sendError("ERROR", "57014", errMsg)
+			c.setTxError()
+			c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "57014", errMsg, "simple")
+			_ = c.writeReadyForQuery(c.txStatus)
+			_ = c.flushWriter()
+			return nil
+		}
+		c.logger().Error("COPY FROM STDIN (BLOB fallback) INSERT failed.", "error", err)
+		return c.failCopyFallback(query, copyStartTime, err)
+	}
+
+	totalElapsed := time.Since(copyStartTime)
+	loadElapsed := time.Since(loadStart)
+	c.logger().Info("COPY FROM STDIN (BLOB fallback) completed.", "rows", rowCount, "total_duration", totalElapsed, "load_duration", loadElapsed)
+
+	_ = c.writeCommandComplete(fmt.Sprintf("COPY %d", rowCount))
+	c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "", "", "simple")
+	_ = c.writeReadyForQuery(c.txStatus)
+	_ = c.flushWriter()
+	return nil
 }
 
 // handleCopyInBinary handles COPY ... FROM STDIN with binary format.
 // It parses the PostgreSQL binary COPY format, decodes each field, and INSERTs rows.
+// Like the BLOB fallback, its buffer, decoded rows and generated batches are
+// charged to the session's protocol memory.
 func (c *clientConn) handleCopyInBinary(ctx context.Context, query string, opts *CopyFromOptions, cols []string, colTypes []ColumnTyper) error {
 	copyStartTime := time.Now()
 
@@ -1363,103 +1600,214 @@ func (c *clientConn) handleCopyInBinary(ctx context.Context, query string, opts 
 	_ = c.flushWriter()
 	c.logger().Debug("COPY FROM STDIN binary: sent CopyInResponse.")
 
+	mem := &copyFallbackMemory{c: c}
+	defer mem.releaseAll()
+
 	// Collect all CopyData messages into a buffer
-	var buf bytes.Buffer
+	r := c.newCopyDataReader(ctx, true)
+	data, readErr := mem.readAll(r)
+	if handled, retErr := c.endCopyReceive(r, query, copyStartTime, 0); handled {
+		return retErr
+	}
+	if readErr != nil {
+		return c.failCopyFallback(query, copyStartTime, readErr)
+	}
+	inputBytes := len(data)
+
+	// Parse binary data and insert rows
+	rowCount, err := c.parseBinaryCopyAndInsert(ctx, data, opts.TableName, opts.ColumnList, cols, typeOIDs, mem)
+	if err != nil {
+		if c.isCallerCancellation(err) {
+			errMsg := c.cancellationMessage(err)
+			c.sendError("ERROR", "57014", errMsg)
+			c.setTxError()
+			c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "57014", errMsg, "simple")
+			_ = c.writeReadyForQuery(c.txStatus)
+			_ = c.flushWriter()
+			return nil
+		}
+		c.logger().Error("COPY FROM STDIN binary: parse/insert failed.", "error", err)
+		return c.failCopyFallback(query, copyStartTime, err)
+	}
+
+	elapsed := time.Since(copyStartTime)
+	c.logger().Info("COPY FROM STDIN binary completed.", "rows", rowCount, "bytes", inputBytes, "duration", elapsed)
+
+	_ = c.writeCommandComplete(fmt.Sprintf("COPY %d", rowCount))
+	c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "", "", "simple")
+	_ = c.writeReadyForQuery(c.txStatus)
+	_ = c.flushWriter()
+	return nil
+}
+
+// failCopyFallback reports a failed fallback COPY: a memory admission
+// refusal keeps its SQLSTATE (54000/53200), anything else is a data error
+// (22P02). The transaction fails and ReadyForQuery follows; any COPY input
+// still in flight is discarded by the message loop.
+func (c *clientConn) failCopyFallback(query string, copyStartTime time.Time, err error) error {
+	code, errMsg := "22P02", fmt.Sprintf("COPY failed: %v", err)
+	var limitErr *protocolLimitError
+	if errors.As(err, &limitErr) {
+		code, errMsg = limitErr.Code, fmt.Sprintf("COPY failed: %s", limitErr.Message)
+	}
+	c.sendError("ERROR", code, errMsg)
+	c.setTxError()
+	c.logQuery(copyStartTime, query, query, "COPY", 0, 0, code, errMsg, "simple")
+	_ = c.writeReadyForQuery(c.txStatus)
+	_ = c.flushWriter()
+	return nil
+}
+
+// copyFallbackMemory charges a fallback COPY's buffered input, decoded rows
+// and generated INSERT batches to the session's protocol memory (and through
+// it the organization and process budgets). Everything is returned when the
+// COPY ends.
+type copyFallbackMemory struct {
+	c       *clientConn
+	charged int64
+	input   int64 // part of charged held by the input buffer
+}
+
+const (
+	copyFallbackMinGrowth = 64 << 10
+	copyFallbackCellBytes = 40 // interface header plus string/slice header per decoded value
+)
+
+func copyFallbackRowOverhead(numCols int) int64 {
+	return sliceElemOverhead + int64(numCols)*copyFallbackCellBytes
+}
+
+func (m *copyFallbackMemory) reserve(n int64) error {
+	if err := m.c.reserveSessionBytes(n); err != nil {
+		return err
+	}
+	m.charged += n
+	return nil
+}
+
+func (m *copyFallbackMemory) release(n int64) {
+	if n > m.charged {
+		n = m.charged
+	}
+	m.c.releaseSessionBytes(n)
+	m.charged -= n
+}
+
+func (m *copyFallbackMemory) releaseInput() {
+	m.release(m.input)
+	m.input = 0
+}
+
+func (m *copyFallbackMemory) releaseAll() {
+	m.release(m.charged)
+	m.input = 0
+}
+
+// readAll buffers the COPY input, charging the buffer's capacity before each
+// growth. It stops with the admission error once the input no longer fits;
+// the caller still finishes the reader.
+func (m *copyFallbackMemory) readAll(r *copyDataWireReader) ([]byte, error) {
+	var data []byte
 	for {
-		c.armIdleReadDeadline() // per-message: don't kill an actively-streaming COPY
-		msgType, body, err := wire.ReadMessage(c.reader)
-		if err != nil {
-			c.logger().Error("COPY FROM STDIN binary: error reading message.", "error", err)
-			return err
-		}
-
-		switch msgType {
-		case wire.MsgCopyData:
-			buf.Write(body)
-
-		case wire.MsgCopyDone:
-			// Parse binary data and insert rows
-			data := buf.Bytes()
-			rowCount, err := c.parseBinaryCopyAndInsert(ctx, data, opts.TableName, opts.ColumnList, cols, typeOIDs)
-			if err != nil {
-				if c.isCallerCancellation(err) {
-					errMsg := c.cancellationMessage(err)
-					c.sendError("ERROR", "57014", errMsg)
-					c.setTxError()
-					c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "57014", errMsg, "simple")
-					_ = c.writeReadyForQuery(c.txStatus)
-					_ = c.flushWriter()
-					return nil
-				}
-				c.logger().Error("COPY FROM STDIN binary: parse/insert failed.", "error", err)
-				errMsg := fmt.Sprintf("COPY failed: %v", err)
-				c.sendError("ERROR", "22P02", errMsg)
-				c.setTxError()
-				c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "22P02", errMsg, "simple")
-				_ = c.writeReadyForQuery(c.txStatus)
-				_ = c.flushWriter()
-				return nil
+		if len(data) == cap(data) {
+			grow := cap(data)
+			if grow < copyFallbackMinGrowth {
+				grow = copyFallbackMinGrowth
 			}
-
-			elapsed := time.Since(copyStartTime)
-			c.logger().Info("COPY FROM STDIN binary completed.", "rows", rowCount, "bytes", buf.Len(), "duration", elapsed)
-
-			_ = c.writeCommandComplete(fmt.Sprintf("COPY %d", rowCount))
-			c.logQuery(copyStartTime, query, query, "COPY", 0, int64(rowCount), "", "", "simple")
-			_ = c.writeReadyForQuery(c.txStatus)
-			_ = c.flushWriter()
-			return nil
-
-		case wire.MsgCopyFail:
-			errMsg := string(bytes.TrimRight(body, "\x00"))
-			exception := fmt.Sprintf("COPY failed: %s", errMsg)
-			c.sendError("ERROR", "57014", exception)
-			c.setTxError()
-			c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "57014", exception, "simple")
-			_ = c.writeReadyForQuery(c.txStatus)
-			_ = c.flushWriter()
-			return nil
-
-		default:
-			errMsg := fmt.Sprintf("unexpected message type during COPY: %c", msgType)
-			c.sendError("ERROR", "08P01", errMsg)
-			c.setTxError()
-			c.logQuery(copyStartTime, query, query, "COPY", 0, 0, "08P01", errMsg, "simple")
-			_ = c.writeReadyForQuery(c.txStatus)
-			_ = c.flushWriter()
-			return nil
+			if err := m.reserve(int64(grow)); err != nil {
+				if grow == copyFallbackMinGrowth {
+					return nil, err
+				}
+				// Near the limit: grow in small steps instead of doubling.
+				grow = copyFallbackMinGrowth
+				if err := m.reserve(int64(grow)); err != nil {
+					return nil, err
+				}
+			}
+			m.input += int64(grow)
+			grown := make([]byte, len(data), cap(data)+grow)
+			copy(grown, data)
+			data = grown
+		}
+		n, err := r.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if errors.Is(err, io.EOF) {
+			return data, nil
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 }
 
-// splitQualifiedName splits a possibly-quoted SQL name like "schema"."table" into parts.
-func splitQualifiedName(name string) []string {
-	var parts []string
-	var current strings.Builder
-	inQuotes := false
-	for i := 0; i < len(name); i++ {
-		if name[i] == '"' {
-			inQuotes = !inQuotes
-			continue
-		}
-		if name[i] == '.' && !inQuotes {
-			parts = append(parts, current.String())
-			current.Reset()
-			continue
-		}
-		current.WriteByte(name[i])
+// copyFallbackBatchSize is the maximum number of rows per generated INSERT.
+const copyFallbackBatchSize = 1000
+
+// copyFallbackBatchLiteralBytes caps the estimated size of one generated
+// INSERT with its arguments inlined as SQL literals, as remote executors
+// send it (see flightclient.ArgLiteralSizeBound). A row whose own estimate
+// is larger is sent in a batch of its own and admitted (or refused) by the
+// protocol memory limits. Variable so tests can lower it.
+var copyFallbackBatchLiteralBytes int64 = 2 << 20
+
+// copyFallbackPlaceholderBytes bounds one "$N, " placeholder in the
+// generated INSERT template.
+const copyFallbackPlaceholderBytes = 16
+
+// copyFallbackRowLiteralBytes estimates a row's share of a generated INSERT
+// with its arguments inlined as SQL literals: the "(...), " template plus
+// every argument's literal.
+func copyFallbackRowLiteralBytes(row []interface{}) int64 {
+	n := int64(4) + int64(len(row))*copyFallbackPlaceholderBytes
+	for _, v := range row {
+		n += flightclient.ArgLiteralSizeBound(v)
 	}
-	parts = append(parts, current.String())
-	return parts
+	return n
 }
 
-// appendWithDuckDBAppender uses the DuckDB Appender API for fast bulk inserts.
-// Only works for full-column inserts (no column subset).
+// copyFallbackBatch is one generated INSERT: rows[start:end], whose
+// arguments inline to an estimated literalBytes.
+type copyFallbackBatch struct {
+	start, end   int
+	literalBytes int64
+}
+
+// planCopyFallbackBatches splits rows into INSERT batches of at most
+// copyFallbackBatchSize rows and, unless a single row is larger on its own,
+// at most copyFallbackBatchLiteralBytes of estimated inlined literals.
+func planCopyFallbackBatches(rows [][]interface{}) []copyFallbackBatch {
+	var batches []copyFallbackBatch
+	cur := copyFallbackBatch{}
+	for i, row := range rows {
+		n := copyFallbackRowLiteralBytes(row)
+		if i > cur.start && (i-cur.start >= copyFallbackBatchSize || cur.literalBytes+n > copyFallbackBatchLiteralBytes) {
+			cur.end = i
+			batches = append(batches, cur)
+			cur = copyFallbackBatch{start: i}
+		}
+		cur.literalBytes += n
+	}
+	if len(rows) > cur.start {
+		cur.end = len(rows)
+		batches = append(batches, cur)
+	}
+	return batches
+}
+
 // batchInsertRows inserts rows using batched multi-row INSERT statements.
-// Used as fallback when Appender can't be used (column subsets, unsupported types).
-func (c *clientConn) batchInsertRows(ctx context.Context, tableName, columnList string, cols []string, rows [][]interface{}) (int, error) {
-	const batchSize = 1000
+// Used by the COPY fallbacks. Batches are bounded by row count and by the
+// estimated size of the statement with its arguments inlined as literals.
+// Each batch's generated SQL, arguments and inlined form (the rendered
+// statement and its encoded request) are charged to mem before it runs and
+// returned after.
+//
+// More than one batch outside a transaction block runs inside a transaction
+// this function owns, so a failure (or cancellation) part-way leaves nothing
+// behind, as a single COPY would. Inside the client's transaction block the
+// batches simply join it and the caller fails the transaction on error.
+func (c *clientConn) batchInsertRows(ctx context.Context, tableName, columnList string, cols []string, rows [][]interface{}, mem *copyFallbackMemory) (rowCount int, retErr error) {
 	numCols := len(cols)
+	batches := planCopyFallbackBatches(rows)
 
 	colNames := columnList
 	if colNames == "" {
@@ -1470,12 +1818,37 @@ func (c *clientConn) batchInsertRows(ctx context.Context, tableName, columnList 
 		colNames = "(" + strings.Join(quotedCols, ", ") + ")"
 	}
 
-	rowCount := 0
-	for start := 0; start < len(rows); start += batchSize {
-		end := start + batchSize
-		if end > len(rows) {
-			end = len(rows)
+	if len(batches) > 1 && c.txStatus == txStatusIdle {
+		if err := c.execCopyFallbackTxControl(ctx, "BEGIN"); err != nil {
+			return 0, fmt.Errorf("failed to start COPY transaction: %w", err)
 		}
+		committed := false
+		defer func() {
+			if committed {
+				return
+			}
+			// Roll back on a context that outlives a cancelled statement.
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if err := c.execCopyFallbackTxControl(rbCtx, "ROLLBACK"); err != nil {
+				c.logger().Error("COPY FROM STDIN fallback rollback failed.", "error", err)
+			}
+			rowCount = 0
+		}()
+		defer func() {
+			if retErr != nil {
+				return
+			}
+			if err := c.execCopyFallbackTxControl(ctx, "COMMIT"); err != nil {
+				retErr = fmt.Errorf("failed to commit COPY transaction: %w", err)
+				return
+			}
+			committed = true
+		}()
+	}
+
+	for _, b := range batches {
+		start, end := b.start, b.end
 		batch := rows[start:end]
 
 		var valueClauses []string
@@ -1493,6 +1866,12 @@ func (c *clientConn) batchInsertRows(ctx context.Context, tableName, columnList 
 
 		insertSQL := fmt.Sprintf("INSERT INTO %s %s VALUES %s",
 			tableName, colNames, strings.Join(valueClauses, ", "))
+		batchBytes := int64(2*len(insertSQL)) + int64(len(args))*copyFallbackCellBytes + 2*b.literalBytes
+		if mem != nil {
+			if err := mem.reserve(batchBytes); err != nil {
+				return rowCount, err
+			}
+		}
 
 		// Each generated fallback batch is a physical worker statement. Never
 		// attach the generated INSERT, placeholders, identifiers, or arguments
@@ -1514,7 +1893,13 @@ func (c *clientConn) batchInsertRows(ctx context.Context, tableName, columnList 
 			rowsAff, _ = result.RowsAffected()
 		}
 		c.logWorkerStatementFinished(workerStatement, batchStart, rowsAff, err)
+		if mem != nil {
+			mem.release(batchBytes)
+		}
 		if err != nil {
+			if c.isCallerCancellation(err) {
+				return rowCount, err
+			}
 			return rowCount, fmt.Errorf("batch INSERT failed at rows %d-%d: %v", start+1, start+len(batch), err)
 		}
 		rowCount += len(batch)
@@ -1523,10 +1908,24 @@ func (c *clientConn) batchInsertRows(ctx context.Context, tableName, columnList 
 	return rowCount, nil
 }
 
-// parseBinaryCopyAndInsert parses PostgreSQL binary COPY format data and inserts rows.
-// Uses the DuckDB Appender API for full-column inserts (fast path), falling back to
-// batched multi-row INSERT for column subsets or unsupported types.
-func (c *clientConn) parseBinaryCopyAndInsert(ctx context.Context, data []byte, tableName, columnList string, cols []string, typeOIDs []int32) (int, error) {
+// execCopyFallbackTxControl runs BEGIN/COMMIT/ROLLBACK for a multi-batch
+// fallback COPY. It is logged as generated COPY work, separate from the
+// batches themselves.
+func (c *clientConn) execCopyFallbackTxControl(ctx context.Context, stmt string) error {
+	workerStatement := generatedWorkerStatement(workerOriginCopy, workerOperationCopyFallbackTx, "statement", stmt)
+	start := time.Now()
+	c.logWorkerStatementStarted(workerStatement)
+	_, err := c.executor.ExecContext(ctx, stmt)
+	c.logWorkerStatementFinished(workerStatement, start, 0, err)
+	return err
+}
+
+// parseBinaryCopyAndInsert parses PostgreSQL binary COPY format data and
+// inserts the rows with batched multi-row INSERT statements on the session's
+// own connection, so the load stays inside the client's transaction and
+// statement context. Decoded rows are charged to mem; the raw input is
+// released once decoded.
+func (c *clientConn) parseBinaryCopyAndInsert(ctx context.Context, data []byte, tableName, columnList string, cols []string, typeOIDs []int32, mem *copyFallbackMemory) (int, error) {
 	offset := 0
 
 	// Validate and skip header (19+ bytes)
@@ -1544,12 +1943,16 @@ func (c *clientConn) parseBinaryCopyAndInsert(ctx context.Context, data []byte, 
 	offset += 4
 	extLen := binary.BigEndian.Uint32(data[offset:])
 	offset += 4
+	if uint64(extLen) > uint64(len(data)-offset) {
+		return 0, fmt.Errorf("truncated binary COPY header extension")
+	}
 	offset += int(extLen) // skip extension area
 
 	numCols := len(cols)
 
 	// Parse all rows from binary data first
 	var rows [][]interface{}
+	sawTrailer := false
 	for offset < len(data) {
 		if offset+2 > len(data) {
 			return len(rows), fmt.Errorf("truncated binary COPY data at tuple header")
@@ -1560,6 +1963,7 @@ func (c *clientConn) parseBinaryCopyAndInsert(ctx context.Context, data []byte, 
 
 		// Trailer: field count of -1
 		if fieldCount == -1 {
+			sawTrailer = true
 			break
 		}
 
@@ -1568,6 +1972,7 @@ func (c *clientConn) parseBinaryCopyAndInsert(ctx context.Context, data []byte, 
 		}
 
 		values := make([]interface{}, numCols)
+		rowBytes := copyFallbackRowOverhead(numCols)
 		for i := 0; i < numCols; i++ {
 			if offset+4 > len(data) {
 				return len(rows), fmt.Errorf("truncated binary COPY data at field %d length", i)
@@ -1576,10 +1981,14 @@ func (c *clientConn) parseBinaryCopyAndInsert(ctx context.Context, data []byte, 
 			fieldLen := int32(binary.BigEndian.Uint32(data[offset:]))
 			offset += 4
 
-			if fieldLen == -1 {
-				values[i] = nil
-			} else {
-				if offset+int(fieldLen) > len(data) {
+			switch {
+			case fieldLen == -1:
+				values[i] = nil // NULL
+			case fieldLen < 0:
+				// -1 is the only valid negative length.
+				return len(rows), fmt.Errorf("invalid binary COPY field %d length %d", i, fieldLen)
+			default:
+				if int64(fieldLen) > int64(len(data)-offset) {
 					return len(rows), fmt.Errorf("truncated binary COPY data at field %d data", i)
 				}
 				fieldData := data[offset : offset+int(fieldLen)]
@@ -1589,27 +1998,34 @@ func (c *clientConn) parseBinaryCopyAndInsert(ctx context.Context, data []byte, 
 				if err != nil {
 					return len(rows), fmt.Errorf("failed to decode field %d (OID %d, %d bytes): %v", i, typeOIDs[i], fieldLen, err)
 				}
+				if raw, ok := decoded.([]byte); ok {
+					decoded = bytes.Clone(raw) // bytea decodes as a view of the input
+				}
 				values[i] = decoded
+				rowBytes += int64(fieldLen)
+			}
+		}
+		if mem != nil {
+			if err := mem.reserve(rowBytes); err != nil {
+				return len(rows), err
 			}
 		}
 		rows = append(rows, values)
+	}
+	if sawTrailer && offset != len(data) {
+		return len(rows), fmt.Errorf("binary COPY data continues after the file trailer")
+	}
+
+	// Decoded values do not alias the input; drop it before inserting.
+	if mem != nil {
+		mem.releaseInput()
 	}
 
 	if len(rows) == 0 {
 		return 0, nil
 	}
 
-	// Fast path: use Appender for full-column inserts (no column subset)
-	if columnList == "" {
-		count, err := c.appendWithDuckDBAppender(tableName, rows)
-		if err == nil {
-			return count, nil
-		}
-		c.logger().Warn("Appender failed, falling back to batched INSERT.", "table", tableName, "error", err)
-	}
-
-	// Fallback: batched multi-row INSERT
-	return c.batchInsertRows(ctx, tableName, columnList, cols, rows)
+	return c.batchInsertRows(ctx, tableName, columnList, cols, rows, mem)
 }
 
 // decodeBinaryCopy decodes a binary COPY field, using field length to resolve type ambiguity.

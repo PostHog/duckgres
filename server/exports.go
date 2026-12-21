@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"time"
@@ -22,6 +23,35 @@ func ReadStartupMessage(r io.Reader) (wire.StartupMessage, error) {
 
 func ReadMessage(r io.Reader) (byte, []byte, error) {
 	return wire.ReadMessage(r)
+}
+
+// ReadPasswordMessage reads the authentication response with the
+// password-message limits (type checked before any allocation, length
+// capped at wire.MaxPasswordMessageLength).
+func ReadPasswordMessage(r io.Reader) ([]byte, error) {
+	return wire.ReadPasswordMessage(r)
+}
+
+// AuthHandshakeReadTimeout bounds the reads of the startup packet and the
+// password message that follow the TLS handshake. Callers arm it once TLS is
+// up and clear it as soon as the credentials are in hand.
+func AuthHandshakeReadTimeout() time.Duration {
+	return startupReadTimeout
+}
+
+// PasswordReadFailure maps an error from ReadPasswordMessage to the FATAL
+// response to send (best effort) before closing the connection. ok is false
+// for transport errors, which get no response.
+func PasswordReadFailure(err error) (code, message string, ok bool) {
+	var unexpected *wire.UnexpectedMessageError
+	if errors.As(err, &unexpected) {
+		return "28000", "expected password message", true
+	}
+	var frameErr *wire.FrameError
+	if errors.As(err, &frameErr) {
+		return "08P01", "invalid password message length", true
+	}
+	return "", "", false
 }
 
 func WriteAuthOK(w io.Writer) error {
@@ -451,6 +481,15 @@ func InitMinimalServer(s *Server, cfg Config, queryCancelCh <-chan struct{}) {
 	s.externalCancelCh = queryCancelCh
 	s.conns = make(map[int32]*clientConn)
 	s.recentErrors = newRecentErrorRing(0)
+	s.protocolBudget = NewProtocolMemoryBudget(cfg.ProtocolMemoryBudget)
+}
+
+// ProtocolBudget returns the server's shared protocol memory budget.
+func ProtocolBudget(s *Server) *ProtocolMemoryBudget {
+	if s == nil {
+		return nil
+	}
+	return s.protocolBudget
 }
 
 // GenerateSecretKey re-exports wire.GenerateSecretKey so existing callers

@@ -282,6 +282,21 @@ type Config struct {
 	// SessionManager.DestroySession.
 	StatementTimeout time.Duration
 
+	// ProtocolMemoryBudget bounds, in bytes, the memory the wire protocol
+	// layer of this process holds for clients: message bodies being handled,
+	// retained per-session state (prepared statements, portals, cursors) and
+	// COPY FROM STDIN fallback buffers. In multi-tenant mode one organization
+	// may use at most half of it. Admission past the budget fails with
+	// SQLSTATE 53200. 0 selects DefaultProtocolMemoryBudget.
+	ProtocolMemoryBudget int64
+
+	// MaxWireMessageSize is the largest Query, Parse or Bind message, in
+	// bytes, a client may send. A larger message (up to an internal framing
+	// ceiling) is discarded and fails with SQLSTATE 54000 while the
+	// connection stays usable; past the ceiling the connection is closed.
+	// 0 selects DefaultMaxWireMessageSize.
+	MaxWireMessageSize int64
+
 	// FilePersistence stores DuckDB data in <DataDir>/<username>.duckdb instead of :memory:.
 	// DuckDB memory-maps the file and serves queries from RAM, so performance is similar
 	// to in-memory mode while data persists across connections and restarts.
@@ -456,6 +471,10 @@ type Server struct {
 	// In control plane mode, returns cached progress from worker health checks.
 	// Nil in standalone mode.
 	progressFn func(pid int32) (pct float64, rows, totalRows uint64, stalled bool)
+
+	// protocolBudget accounts wire-protocol memory across all connections of
+	// this process (see Config.ProtocolMemoryBudget). Nil admits everything.
+	protocolBudget *ProtocolMemoryBudget
 }
 
 func New(cfg Config) (*Server, error) {
@@ -507,6 +526,7 @@ func New(cfg Config) (*Server, error) {
 		fileDBs:       make(map[string]*fileDBEntry),
 		recentErrors:  newRecentErrorRing(0),
 	}
+	s.protocolBudget = NewProtocolMemoryBudget(cfg.ProtocolMemoryBudget)
 
 	// Configure TLS: ACME DNS-01, ACME HTTP-01, or static certificate files
 	if cfg.ACMEDomain != "" && cfg.ACMEDNSProvider != "" {

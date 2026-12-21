@@ -37,6 +37,8 @@ type CLIInputs struct {
 	IdleTimeout                 string
 	SessionInitTimeout          string
 	StatementTimeout            string
+	ProtocolMemoryBudget        string
+	MaxWireMessageSize          string
 	MemoryLimit                 string
 	Threads                     int
 	MemoryBudget                string
@@ -349,6 +351,20 @@ func ResolveEffective(fileCfg *configloader.FileConfig, cli CLIInputs, getenv fu
 				warn("Invalid statement_timeout duration: " + err.Error())
 			}
 		}
+		if fileCfg.ProtocolMemoryBudget != "" {
+			if n, err := parseByteSize(fileCfg.ProtocolMemoryBudget); err == nil {
+				cfg.ProtocolMemoryBudget = n
+			} else {
+				warn("Invalid protocol_memory_budget: " + err.Error())
+			}
+		}
+		if fileCfg.MaxWireMessageSize != "" {
+			if n, err := parseByteSize(fileCfg.MaxWireMessageSize); err == nil {
+				cfg.MaxWireMessageSize = n
+			} else {
+				warn("Invalid max_wire_message_size: " + err.Error())
+			}
+		}
 		if fileCfg.SessionInitTimeout != "" {
 			if d, err := time.ParseDuration(fileCfg.SessionInitTimeout); err == nil {
 				cfg.SessionInitTimeout = d
@@ -609,6 +625,20 @@ func ResolveEffective(fileCfg *configloader.FileConfig, cli CLIInputs, getenv fu
 			cfg.StatementTimeout = d
 		} else {
 			warn("Invalid DUCKGRES_STATEMENT_TIMEOUT duration: " + err.Error())
+		}
+	}
+	if v := getenv("DUCKGRES_PROTOCOL_MEMORY_BUDGET"); v != "" {
+		if n, err := parseByteSize(v); err == nil {
+			cfg.ProtocolMemoryBudget = n
+		} else {
+			warn("Invalid DUCKGRES_PROTOCOL_MEMORY_BUDGET: " + err.Error())
+		}
+	}
+	if v := getenv("DUCKGRES_MAX_WIRE_MESSAGE_SIZE"); v != "" {
+		if n, err := parseByteSize(v); err == nil {
+			cfg.MaxWireMessageSize = n
+		} else {
+			warn("Invalid DUCKGRES_MAX_WIRE_MESSAGE_SIZE: " + err.Error())
 		}
 	}
 	if v := getenv("DUCKGRES_SESSION_INIT_TIMEOUT"); v != "" {
@@ -972,6 +1002,20 @@ func ResolveEffective(fileCfg *configloader.FileConfig, cli CLIInputs, getenv fu
 			warn("Invalid --statement-timeout duration: " + err.Error())
 		}
 	}
+	if cli.Set["protocol-memory-budget"] {
+		if n, err := parseByteSize(cli.ProtocolMemoryBudget); err == nil {
+			cfg.ProtocolMemoryBudget = n
+		} else {
+			warn("Invalid --protocol-memory-budget: " + err.Error())
+		}
+	}
+	if cli.Set["max-wire-message-size"] {
+		if n, err := parseByteSize(cli.MaxWireMessageSize); err == nil {
+			cfg.MaxWireMessageSize = n
+		} else {
+			warn("Invalid --max-wire-message-size: " + err.Error())
+		}
+	}
 	if cli.Set["session-init-timeout"] {
 		if d, err := time.ParseDuration(cli.SessionInitTimeout); err == nil {
 			cfg.SessionInitTimeout = d
@@ -1181,6 +1225,8 @@ func ResolveEffective(fileCfg *configloader.FileConfig, cli CLIInputs, getenv fu
 	if cfg.DuckLake.DeltaCatalogEnabled && cfg.DuckLake.DeltaCatalogPath == "" {
 		cfg.DuckLake.DeltaCatalogPath = ducklake.DefaultDeltaCatalogPath(cfg.DuckLake)
 	}
+
+	cfg.ProtocolMemoryBudget, cfg.MaxWireMessageSize = validateProtocolLimits(cfg.ProtocolMemoryBudget, cfg.MaxWireMessageSize, warn)
 
 	return Resolved{
 		Server:                          cfg,

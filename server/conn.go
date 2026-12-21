@@ -36,6 +36,10 @@ import (
 // processed. This signals serve() to exit without creating a DB connection.
 var errCancelHandled = errors.New("cancel request handled")
 
+// maxStartupNegotiationRounds bounds the startup messages read before
+// authentication: GSSENCRequest, SSLRequest and the startup packet.
+const maxStartupNegotiationRounds = 3
+
 // nextPID generates a unique per-connection PID for standalone mode.
 // In standalone mode, os.Getpid() is the same for all connections, which causes
 // the pg_stat_activity registry (keyed by PID) to overwrite entries when connections
@@ -72,6 +76,11 @@ type cursorState struct {
 	colTypes []ColumnTyper // Column types (cached after first FETCH)
 	typeOIDs []int32       // PG type OIDs (cached after first FETCH)
 	cleanup  func()        // Query context cleanup
+
+	// Protocol memory charges (see storeCursor); zero for a cursor not
+	// stored through it.
+	keyCharged     int64
+	payloadCharged int64
 }
 
 type preparedStmt struct {
@@ -105,6 +114,14 @@ type preparedStmt struct {
 	// statement reaches the executor — including Describe, whose LIMIT-0
 	// schema probe really executes the statement.
 	pinsWorker bool
+
+	// Protocol memory accounting (see storePreparedStmt). refs counts the
+	// session map entry plus every portal bound to the statement; the
+	// payload stays charged until the last reference is released, so a
+	// portal keeps its statement's bytes charged after Close or replacement.
+	refs           int
+	payloadCharged int64
+	keyCharged     int64
 }
 
 type portal struct {
@@ -118,6 +135,11 @@ type portal struct {
 	// Execute on this portal resumes streaming from exec.rows instead of
 	// re-running the query.
 	exec *portalExec
+	// completed is set once an Execute ran this portal without leaving it
+	// suspended; an idle Sync collects completed portals.
+	completed bool
+	// charged is the portal's protocol memory charge (see storePortal).
+	charged int64
 }
 
 // portalExec is the streaming state of a suspended portal: the still-open
@@ -141,6 +163,8 @@ type portalExec struct {
 	// its terminal Execute. Cancelling at the opening Execute's return would
 	// tear down the rowset the next Execute resumes from.
 	releaseStmtCtx func()
+	// releaseCharge returns the protocol memory charged for this state.
+	releaseCharge func()
 }
 
 // closeExec releases a suspended portal's open rowset (if any). Must be
@@ -156,6 +180,9 @@ func (p *portal) closeExec() {
 	}
 	if p.exec.releaseStmtCtx != nil {
 		p.exec.releaseStmtCtx()
+	}
+	if p.exec.releaseCharge != nil {
+		p.exec.releaseCharge()
 	}
 	p.exec = nil
 }
@@ -362,6 +389,10 @@ type clientConn struct {
 	// next logQuery and then cleared. Per-connection state is safe because
 	// each connection processes queries serially on a single goroutine.
 	lastProfilingSummary observe.QueryProfilingSummary
+
+	// protoAcct is this connection's protocol memory accounting: retained
+	// session state and the message being handled (conn_session_limits.go).
+	protoAcct sessionProtocolAccounting
 }
 
 // newTranspiler creates a transpiler configured for this connection.
@@ -1126,7 +1157,12 @@ func (c *clientConn) handleStartup() error {
 		return fmt.Errorf("failed to set startup deadline: %w", err)
 	}
 
-	for {
+	// A client sends at most a GSSENCRequest, an SSLRequest and its startup
+	// packet; anything longer is not a real negotiation.
+	for round := 0; ; round++ {
+		if round >= maxStartupNegotiationRounds {
+			return fmt.Errorf("startup negotiation exceeded %d messages", maxStartupNegotiationRounds)
+		}
 		startup, err := wire.ReadStartupMessage(c.reader)
 		if err != nil {
 			return err
@@ -1143,6 +1179,9 @@ func (c *clientConn) handleStartup() error {
 
 		// Handle SSL request - upgrade to TLS
 		if startup.SSLRequest {
+			if tlsUpgraded {
+				return fmt.Errorf("SSLRequest received on an encrypted connection")
+			}
 			if err := c.conn.SetReadDeadline(time.Time{}); err != nil {
 				return fmt.Errorf("failed to clear startup deadline: %w", err)
 			}
@@ -1162,6 +1201,11 @@ func (c *clientConn) handleStartup() error {
 			}
 			if err := tlsConn.SetDeadline(time.Time{}); err != nil {
 				return fmt.Errorf("failed to clear TLS deadline: %w", err)
+			}
+			// The startup packet and password must follow within the same
+			// bound as the pre-TLS negotiation; cleared once they arrive.
+			if err := tlsConn.SetReadDeadline(time.Now().Add(startupReadTimeout)); err != nil {
+				return fmt.Errorf("failed to set startup deadline: %w", err)
 			}
 
 			// Replace connection with TLS connection
@@ -1242,15 +1286,18 @@ func (c *clientConn) handleStartup() error {
 		return fmt.Errorf("failed to flush writer: %w", err)
 	}
 
-	// Read password response
-	msgType, body, err := wire.ReadMessage(c.reader)
+	// Read password response (type checked before the body is read; length
+	// capped at wire.MaxPasswordMessageLength)
+	body, err := wire.ReadPasswordMessage(c.reader)
 	if err != nil {
+		if code, msg, ok := PasswordReadFailure(err); ok {
+			c.sendError("FATAL", code, msg)
+		}
 		return err
 	}
-
-	if msgType != wire.MsgPassword {
-		c.sendError("FATAL", "28000", "expected password message")
-		return fmt.Errorf("expected password message, got %c", msgType)
+	// Credentials are in hand: the handshake deadline no longer applies.
+	if err := c.conn.SetReadDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("failed to clear startup deadline: %w", err)
 	}
 
 	// Password is null-terminated
@@ -1319,8 +1366,14 @@ func (c *clientConn) messageLoop() error {
 	// Startup and authentication are behind us on every path that reaches
 	// here; see the postStartup field for why sendError cares.
 	c.postStartup = true
+	// Prepared statements, portals, cursors and their protocol memory charges
+	// are released here, on every serving path that runs this loop.
+	c.bindProtocolBudget()
+	defer c.releaseSessionState()
 	atReadyBoundary := true
 	for {
+		// The previous message has been handled; return its charge.
+		c.releaseFrameCharge()
 		if atReadyBoundary && c.drainRequested.Load() {
 			return nil
 		}
@@ -1333,7 +1386,9 @@ func (c *clientConn) messageLoop() error {
 			c.idleRead.Store(false)
 			return nil
 		}
-		msgType, body, err := wire.ReadMessage(c.reader)
+		// Read only the header first: the type and length decide whether the
+		// body is read, refused, streamed or discarded (conn_wire_limits.go).
+		hdr, err := wire.ReadMessageHeader(c.reader)
 		c.idleRead.Store(false)
 		if err != nil {
 			if c.drainRequested.Load() {
@@ -1348,6 +1403,10 @@ func (c *clientConn) messageLoop() error {
 				c.sendIdleTimeoutError()
 				return nil
 			}
+			var frameErr *wire.FrameError
+			if errors.As(err, &frameErr) {
+				return c.failFrontendFraming(err)
+			}
 			return err
 		}
 		// A drain may race with the client sending its next message while the
@@ -1356,8 +1415,26 @@ func (c *clientConn) messageLoop() error {
 		if atReadyBoundary && c.drainRequested.Load() {
 			return nil
 		}
+		frame, err := c.readFrontendBody(hdr)
+		if err != nil {
+			if c.drainRequested.Load() && !errors.Is(err, errFrontendProtocolViolation) {
+				return nil
+			}
+			return err
+		}
+		msgType, body := frame.typ, frame.body
 		wasAtReadyBoundary := atReadyBoundary
 		atReadyBoundary = false
+
+		if frame.reject != nil {
+			// A Query/Parse/Bind refused by size or memory admission: its
+			// body was drained, so report it and resynchronize.
+			atReadyBoundary = c.rejectRefusedFrame(frame)
+			if atReadyBoundary && c.drainRequested.Load() {
+				return nil
+			}
+			continue
+		}
 
 		switch msgType {
 		case wire.MsgQuery:
@@ -1423,7 +1500,7 @@ func (c *clientConn) messageLoop() error {
 
 		case wire.MsgExecute:
 			// Extended query protocol - Execute
-			if err := c.runExtendedQueryMessage(c.handleExecute, body); err != nil {
+			if err := c.runExtendedQueryMessage(c.handleExecuteMessage, body); err != nil {
 				return err
 			}
 
@@ -1431,6 +1508,13 @@ func (c *clientConn) messageLoop() error {
 			// Extended query protocol - Sync: ends any skip-until-Sync error
 			// recovery, then reports readiness.
 			c.ignoreTillSync = false
+			// Outside a transaction block Sync ends the implicit transaction:
+			// completed portals are destroyed. Suspended portals stay so a
+			// client can keep paging with Execute/Sync; COMMIT/ROLLBACK
+			// destroy every portal.
+			if c.txStatus == txStatusIdle {
+				c.collectCompletedPortals()
+			}
 			if err := c.writeReadyForQuery(c.txStatus); err != nil {
 				return err
 			}
@@ -2618,7 +2702,7 @@ func (c *clientConn) updateTxStatus(cmdType string) {
 	case "COMMIT", "ROLLBACK":
 		c.txStatus = txStatusIdle
 		c.closeAllCursors()
-		c.closeSuspendedPortals()
+		c.closeAllPortals()
 	}
 	// For other commands, keep the current status
 }

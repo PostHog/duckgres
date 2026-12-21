@@ -26,6 +26,8 @@ type FileConfig struct {
 	IdleTimeout          string              `yaml:"idle_timeout"`
 	SessionInitTimeout   string              `yaml:"session_init_timeout"`
 	StatementTimeout     string              `yaml:"statement_timeout"`
+	ProtocolMemoryBudget string              `yaml:"protocol_memory_budget"` // e.g. "128MiB"; wire-protocol memory per process
+	MaxWireMessageSize   string              `yaml:"max_wire_message_size"`  // e.g. "32MiB"; largest Query/Parse/Bind message
 	MemoryLimit          string              `yaml:"memory_limit"`
 	Threads              int                 `yaml:"threads"`
 	MemoryBudget         string              `yaml:"memory_budget"`

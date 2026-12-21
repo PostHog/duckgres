@@ -1456,6 +1456,38 @@ EOF
   pg "$1" "$2" ducklake "DROP TABLE $t;"
 }
 
+# Wire message size limit (server/conn_wire_limits.go): a simple Query above
+# the default 32 MiB maximum message size fails with SQLSTATE 54000 and the
+# SAME session keeps working — the oversized body is discarded without being
+# buffered, and ReadyForQuery follows the error. The SQL goes through a file
+# because it is far larger than an argv string may be.
+wire_message_size_limit() { # org password
+  log "oversized wire message refused, session reusable on $1"
+  big_sql="$(mktemp)"
+  { printf '%s\n' '\set VERBOSITY verbose'; printf '%s' "SELECT length('"; head -c 34603008 /dev/zero | tr '\0' 'x'; printf '%s\n' "');" 'SELECT 1;'; } > "$big_sql"
+  a=0
+  while :; do
+    out="$(PGPASSWORD="$2" timeout 180 psql \
+        "sslmode=require host=$1$SNI_SUFFIX hostaddr=$CP_IP port=5432 user=root dbname=ducklake" \
+        -tA -f "$big_sql" 2>&1 || true)"
+    case "$out" in
+      *"capacity exhausted"*|*"no Duckgres worker"*|\
+      *"still provisioning"*|*"failed to initialize session"*|\
+      *"timed out waiting for an available worker"*|*"failed to start"*|*"spawn sized worker"*|\
+      *"failed to detect attached catalogs"*)
+        [ "$a" -lt 12 ] || { rm -f "$big_sql"; fail "$1 wire limit: backpressure never cleared ($(printf %s "$out" | tr '\n' ' ' | tail -c 120))"; }
+        sleep 10; a=$((a + 1)); continue ;;
+    esac
+    break
+  done
+  rm -f "$big_sql"
+  case "$out" in
+    *"54000"*) ;;
+    *) fail "$1 wire limit: oversized Query not refused with 54000 ($(printf %s "$out" | tr '\n' ' ' | tail -c 300))" ;;
+  esac
+  [ "$(printf %s "$out" | tail -n 1)" = "1" ] || fail "$1 wire limit: session unusable after the refusal ($(printf %s "$out" | tr '\n' ' ' | tail -c 300))"
+}
+
 # Server-side cursor emulation (server/conn_cursor.go) on a live worker:
 # DECLARE → FETCH n → MOVE n (advances WITHOUT returning rows) → FETCH ALL
 # (remaining rows only) → CLOSE, with exact value assertions. The second
@@ -5047,6 +5079,7 @@ lane_cnpg() { # full wire/catalog/concurrency/sizing coverage on the cnpg org
   persistent_user_secret_isolation "$CNPG" "$cnpg_pw"
   pipeline_error_recovery "$CNPG" "$cnpg_pw"  # after rw_ducklake (table writes proven)
   server_side_cursors    "$CNPG" "$cnpg_pw"
+  wire_message_size_limit "$CNPG" "$cnpg_pw"
   cancel_then_reuse_same_session "$CNPG" "$cnpg_pw"
   assert_fork_extensions "$CNPG" "$cnpg_pw"   # after a DuckLake R/W (httpfs loaded)
   extension_lockdown     "$CNPG" "$cnpg_pw"   # forks loaded above, then gates closed

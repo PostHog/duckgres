@@ -297,3 +297,29 @@ func TestChildConfigCarriesExtensionLockdownOptOut(t *testing.T) {
 		t.Fatal("a ChildConfig without the field must keep the lockdown on")
 	}
 }
+
+// The protocol limits travel to a process-isolation child; an older parent
+// that omits them leaves the child on the defaults.
+func TestChildConfigCarriesProtocolLimits(t *testing.T) {
+	child := newChildConfig(Config{ProtocolMemoryBudget: 192 << 20, MaxWireMessageSize: 8 << 20}, "10.0.0.1:5432", 42)
+	data, err := json.Marshal(child)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var decoded ChildConfig
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	got := decoded.serverConfig()
+	if got.ProtocolMemoryBudget != 192<<20 || got.MaxWireMessageSize != 8<<20 {
+		t.Fatalf("limits after round trip = %d/%d, want %d/%d", got.ProtocolMemoryBudget, got.MaxWireMessageSize, 192<<20, 8<<20)
+	}
+
+	var legacy ChildConfig
+	if err := json.Unmarshal([]byte(`{"data_dir":"/data"}`), &legacy); err != nil {
+		t.Fatalf("unmarshal legacy: %v", err)
+	}
+	if cfg := legacy.serverConfig(); cfg.ProtocolMemoryBudget != 0 || cfg.MaxWireMessageSize != 0 {
+		t.Fatalf("legacy child limits = %d/%d, want defaults (0/0)", cfg.ProtocolMemoryBudget, cfg.MaxWireMessageSize)
+	}
+}

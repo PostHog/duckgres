@@ -1301,6 +1301,36 @@ func blockCommentEnd(query string, start int) int {
 	return len(query)
 }
 
+// fixedLiteralBound bounds the literal formatArgValue renders for every
+// fixed-size scalar: bools, integers, floats and timestamps.
+const fixedLiteralBound = 48
+
+// ArgLiteralSizeBound returns an upper bound on len(formatArgValue(v)), the
+// size of v once inlined into a statement as a SQL literal. Strings can
+// double (every quote escaped) and byte slices are hex-encoded, so callers
+// building large parameterized statements use this to account for the
+// inlined form.
+func ArgLiteralSizeBound(v any) int64 {
+	switch val := v.(type) {
+	case nil:
+		return int64(len("NULL"))
+	case string:
+		return 2*int64(len(val)) + 2
+	case []byte:
+		return 2*int64(len(val)) + int64(len(`'\x'::BLOB`))
+	case bool, int, int8, int16, int32, int64, float32, float64, time.Time:
+		return fixedLiteralBound
+	case *big.Int:
+		if val == nil {
+			return fixedLiteralBound
+		}
+		// Decimal digits never exceed BitLen/3 + 1; one more for the sign.
+		return int64(val.BitLen())/3 + 2
+	default:
+		return 2*int64(len(fmt.Sprintf("%v", val))) + 2
+	}
+}
+
 func formatArgValue(v any) string {
 	if v == nil {
 		return "NULL"

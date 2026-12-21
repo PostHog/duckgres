@@ -42,6 +42,11 @@ type ChildConfig struct {
 	IdleTimeout          int64    `json:"idle_timeout"`            // nanoseconds
 	ClientIdleTimeoutMax int64    `json:"client_idle_timeout_max"` // nanoseconds
 
+	// Protocol limits (bytes; 0 = default). Absent fields from an older
+	// parent decode to 0 and select the defaults.
+	ProtocolMemoryBudget int64 `json:"protocol_memory_budget,omitempty"`
+	MaxWireMessageSize   int64 `json:"max_wire_message_size,omitempty"`
+
 	// DisableExtensionLockdown mirrors Config.DisableExtensionLockdown. The
 	// child does not run configresolve, so the opt-out must travel here; an
 	// absent field (older parent) decodes to false and keeps the lockdown on.
@@ -150,17 +155,15 @@ func authenticateChildClient(reader *bufio.Reader, writer *bufio.Writer, users m
 		return ExitError
 	}
 
-	// Read password response
-	msgType, body, err := wire.ReadMessage(reader)
+	// Read password response (type checked before the body is read; length
+	// capped at wire.MaxPasswordMessageLength)
+	body, err := wire.ReadPasswordMessage(reader)
 	if err != nil {
 		slog.Error("Failed to read password message", "error", err)
-		return ExitError
-	}
-
-	if msgType != wire.MsgPassword {
-		slog.Error("Expected password message", "got", string(msgType))
-		_ = wire.WriteErrorResponse(writer, "FATAL", "28000", "expected password message")
-		_ = writer.Flush()
+		if code, msg, ok := PasswordReadFailure(err); ok {
+			_ = wire.WriteErrorResponse(writer, "FATAL", code, msg)
+			_ = writer.Flush()
+		}
 		return ExitError
 	}
 
@@ -205,6 +208,8 @@ func newChildConfig(cfg Config, remoteAddr string, backendSecretKey int32) Child
 		Extensions:               cfg.Extensions,
 		IdleTimeout:              int64(cfg.IdleTimeout),
 		ClientIdleTimeoutMax:     int64(cfg.ClientIdleTimeoutMax),
+		ProtocolMemoryBudget:     cfg.ProtocolMemoryBudget,
+		MaxWireMessageSize:       cfg.MaxWireMessageSize,
 		DisableExtensionLockdown: cfg.DisableExtensionLockdown,
 		TLSCertFile:              cfg.TLSCertFile,
 		TLSKeyFile:               cfg.TLSKeyFile,
@@ -224,6 +229,8 @@ func (cfg *ChildConfig) serverConfig() Config {
 		DuckLake:                 cfg.DuckLake,
 		IdleTimeout:              time.Duration(cfg.IdleTimeout),
 		ClientIdleTimeoutMax:     time.Duration(cfg.ClientIdleTimeoutMax),
+		ProtocolMemoryBudget:     cfg.ProtocolMemoryBudget,
+		MaxWireMessageSize:       cfg.MaxWireMessageSize,
 		TLSCertFile:              cfg.TLSCertFile,
 		TLSKeyFile:               cfg.TLSKeyFile,
 		Users:                    cfg.Users,
@@ -296,6 +303,12 @@ func runChildWorker(tcpConn *net.TCPConn, cfg *ChildConfig) int {
 		slog.Error("Failed to clear TLS deadline", "error", err)
 		return ExitError
 	}
+	// The startup packet and password must arrive within the startup bound;
+	// cleared once authentication has read them.
+	if err := tlsConn.SetReadDeadline(time.Now().Add(startupReadTimeout)); err != nil {
+		slog.Error("Failed to set startup deadline", "error", err)
+		return ExitError
+	}
 
 	slog.Info("TLS connection established", "remote_addr", cfg.RemoteAddr)
 
@@ -328,6 +341,10 @@ func runChildWorker(tcpConn *net.TCPConn, cfg *ChildConfig) int {
 
 	if exitCode := authenticateChildClient(reader, writer, cfg.Users, username, cfg.RemoteAddr); exitCode != ExitSuccess {
 		return exitCode
+	}
+	if err := tlsConn.SetReadDeadline(time.Time{}); err != nil {
+		slog.Error("Failed to clear startup deadline", "error", err)
+		return ExitError
 	}
 
 	slog.Info("User authenticated", "user", username, "remote_addr", cfg.RemoteAddr)
@@ -382,6 +399,7 @@ func runChildWorker(tcpConn *net.TCPConn, cfg *ChildConfig) int {
 		secretKey:       cfg.BackendSecretKey,
 		stmts:           make(map[string]*preparedStmt),
 		portals:         make(map[string]*portal),
+		cursors:         make(map[string]*cursorState),
 		txStatus:        txStatusIdle,
 		backendStart:    time.Now(),
 		workerID:        -1,
@@ -396,6 +414,7 @@ func runChildWorker(tcpConn *net.TCPConn, cfg *ChildConfig) int {
 		activeQueries:    make(map[BackendKey]context.CancelFunc),
 		duckLakeSem:      make(chan struct{}, 1),
 		externalCancelCh: queryCancelCh, // Wire signal-based cancellation to query context
+		protocolBudget:   NewProtocolMemoryBudget(serverCfg.ProtocolMemoryBudget),
 	}
 	srv.initConnsMap()
 	clientConn.server = srv

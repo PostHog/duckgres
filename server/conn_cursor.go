@@ -66,15 +66,51 @@ func (c *clientConn) openCursor(cursor *cursorState) error {
 		cursor.cleanup = nil
 		return err
 	}
-	cursor.colTypes = colTypes
-	c.logWorkerStatementFinished(workerStatement, cursorStart, 0, nil)
-
+	compactTypes := make([]ColumnTyper, len(colTypes))
 	typeOIDs := make([]int32, len(colTypes))
 	for i, ct := range colTypes {
-		typeOIDs[i] = getTypeInfo(ct).OID
+		compactTypes[i], typeOIDs[i] = compactCursorColumnType(ct)
 	}
+	cursor.colTypes = compactTypes
 	cursor.typeOIDs = typeOIDs
+	c.logWorkerStatementFinished(workerStatement, cursorStart, 0, nil)
+	if err := c.rechargeCursor(cursor); err != nil {
+		// The metadata does not fit the session's protocol memory: drop the
+		// result stream and metadata so the cursor stays declared but
+		// unopened, holding only its declaration charge.
+		_ = rows.Close()
+		cursor.rows = nil
+		cursor.cols, cursor.colTypes, cursor.typeOIDs = nil, nil, nil
+		cleanup()
+		cursor.cleanup = nil
+		return err
+	}
 	return nil
+}
+
+// cursorOpenErrorFields maps an openCursor failure to its SQLSTATE and
+// message.
+func (c *clientConn) cursorOpenErrorFields(err error) (code, msg string) {
+	switch {
+	case isProtocolLimitError(err):
+		return protocolLimitFields(err)
+	case c.isCallerCancellation(err):
+		return "57014", c.cancellationMessage(err)
+	default:
+		return "42000", err.Error()
+	}
+}
+
+// reportCursorAdmissionError reports a cursor open refused by protocol
+// memory admission and fails the transaction. Returns false (sending
+// nothing) for any other error.
+func (c *clientConn) reportCursorAdmissionError(err error) bool {
+	if !isProtocolLimitError(err) {
+		return false
+	}
+	c.sendProtocolLimitError(err)
+	c.setTxError()
+	return true
 }
 
 // closeCursor closes a specific cursor and cleans up its resources.
@@ -90,6 +126,7 @@ func (c *clientConn) closeCursor(name string) {
 		cursor.cleanup()
 	}
 	delete(c.cursors, name)
+	c.releaseCursorCharges(cursor)
 }
 
 // closeAllCursors closes all open cursors on this connection.
@@ -114,7 +151,7 @@ func (c *clientConn) closeCursorsAtTxEnd(cmdType string) {
 	c.closeAllCursors()
 	// Suspended portals hold an open rowset for the same liveness reason
 	// cursors do, and PostgreSQL destroys portals at transaction end anyway.
-	c.closeSuspendedPortals()
+	c.closeAllPortals()
 }
 
 // getCursorSchema opens the cursor if needed to retrieve column metadata,
@@ -268,10 +305,19 @@ func (c *clientConn) handleDeclareCursor(query string, stmt *pg_query.DeclareCur
 		}
 	}
 
-	// Close existing cursor with same name (PostgreSQL behavior)
-	c.closeCursor(stmt.Portalname)
-
-	c.cursors[stmt.Portalname] = &cursorState{query: transpiledSQL}
+	// Replace any existing cursor with the same name (PostgreSQL behavior)
+	if err := c.storeCursor(stmt.Portalname, &cursorState{query: transpiledSQL}); err != nil {
+		code, errMsg := "53200", err.Error()
+		if le, ok := err.(*protocolLimitError); ok {
+			code = le.Code
+		}
+		c.sendError("ERROR", code, errMsg)
+		c.setTxError()
+		c.logQuery(start, query, query, "DECLARE", 0, 0, code, errMsg, "simple")
+		_ = c.writeReadyForQuery(c.txStatus)
+		_ = c.flushWriter()
+		return nil
+	}
 	c.logger().Debug("Cursor declared.", "cursor", stmt.Portalname, "query", transpiledSQL)
 
 	_ = c.writeCommandComplete("DECLARE CURSOR")
@@ -306,12 +352,7 @@ func (c *clientConn) handleFetchCursor(query string, stmt *pg_query.FetchStmt) e
 	// Open cursor on first FETCH
 	if cursor.rows == nil {
 		if err := c.openCursor(cursor); err != nil {
-			errCode := "42000"
-			errMsg := err.Error()
-			if c.isCallerCancellation(err) {
-				errCode = "57014"
-				errMsg = c.cancellationMessage(err)
-			}
+			errCode, errMsg := c.cursorOpenErrorFields(err)
 			c.sendError("ERROR", errCode, errMsg)
 			c.setTxError()
 			c.logQuery(start, query, query, "FETCH", 0, 0, errCode, errMsg, "simple")
@@ -344,6 +385,7 @@ func (c *clientConn) handleFetchCursor(query string, stmt *pg_query.FetchStmt) e
 			_ = cursor.rows.Scan(valuePtrs...)
 			moveCount++
 		}
+		c.finishCursorRead(cursor, moveCount, howMany)
 		_ = c.writeCommandComplete(fmt.Sprintf("MOVE %d", moveCount))
 		c.logQuery(start, query, query, "FETCH", moveCount, 0, "", "", "simple")
 		_ = c.writeReadyForQuery(c.txStatus)
@@ -395,6 +437,7 @@ func (c *clientConn) handleFetchCursor(query string, stmt *pg_query.FetchStmt) e
 		return nil
 	}
 
+	c.finishCursorRead(cursor, rowCount, howMany)
 	_ = c.writeCommandComplete(fmt.Sprintf("FETCH %d", rowCount))
 	c.logQuery(start, query, query, "FETCH", rowCount, 0, "", "", "simple")
 	_ = c.writeReadyForQuery(c.txStatus)
@@ -430,10 +473,12 @@ func (c *clientConn) handleCloseCursor(query string, stmt *pg_query.ClosePortalS
 
 // handleDeclareCursorExtended handles DECLARE cursor in the Extended Query protocol.
 func (c *clientConn) handleDeclareCursorExtended(p *portal) {
-	// Close existing cursor with same name
-	c.closeCursor(p.stmt.cursorName)
-
-	c.cursors[p.stmt.cursorName] = &cursorState{query: p.stmt.cursorQuery}
+	// Replace any existing cursor with the same name
+	if err := c.storeCursor(p.stmt.cursorName, &cursorState{query: p.stmt.cursorQuery}); err != nil {
+		c.sendProtocolLimitError(err)
+		c.setTxError()
+		return
+	}
 	c.logger().Debug("Cursor declared (extended).", "cursor", p.stmt.cursorName, "query", p.stmt.cursorQuery)
 
 	_ = c.writeCommandComplete("DECLARE CURSOR")
@@ -450,11 +495,8 @@ func (c *clientConn) handleFetchCursorExtended(p *portal) {
 	// Open cursor on first FETCH
 	if cursor.rows == nil {
 		if err := c.openCursor(cursor); err != nil {
-			if c.isCallerCancellation(err) {
-				c.sendError("ERROR", "57014", c.cancellationMessage(err))
-			} else {
-				c.sendError("ERROR", "42000", err.Error())
-			}
+			errCode, errMsg := c.cursorOpenErrorFields(err)
+			c.sendError("ERROR", errCode, errMsg)
 			c.setTxError()
 			return
 		}
@@ -476,6 +518,7 @@ func (c *clientConn) handleFetchCursorExtended(p *portal) {
 			_ = cursor.rows.Scan(valuePtrs...)
 			moveCount++
 		}
+		c.finishCursorRead(cursor, moveCount, howMany)
 		_ = wire.WriteCommandComplete(c.writer, fmt.Sprintf("MOVE %d", moveCount))
 		return
 	}
@@ -518,6 +561,7 @@ func (c *clientConn) handleFetchCursorExtended(p *portal) {
 		return
 	}
 
+	c.finishCursorRead(cursor, rowCount, howMany)
 	_ = c.writeCommandComplete(fmt.Sprintf("FETCH %d", rowCount))
 }
 
