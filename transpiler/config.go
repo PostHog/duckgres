@@ -24,8 +24,9 @@ type Config struct {
 	// logical database name. Defaults to "ducklake" when empty in DuckLake mode.
 	PhysicalCatalogName string
 
-	// ConvertPlaceholders converts PostgreSQL $1, $2 placeholders to ? for database/sql.
-	// This is needed for the extended query protocol (prepared statements).
+	// ConvertPlaceholders enables parameter counting for the extended query
+	// protocol (prepared statements): Result.ParamCount reports the highest $n
+	// in the statement's own scope. Placeholders are left as $n in the SQL.
 	ConvertPlaceholders bool
 }
 
@@ -76,7 +77,8 @@ type Result struct {
 	// and COMMIT statements. Execute these with best-effort (ignore errors).
 	CleanupStatements []string
 
-	// ParamCount is the number of parameters found (when ConvertPlaceholders is true)
+	// ParamCount is the highest $n parameter in the statement's own scope
+	// (when ConvertPlaceholders is true)
 	ParamCount int
 
 	// IsNoOp indicates the command should be acknowledged but not executed.

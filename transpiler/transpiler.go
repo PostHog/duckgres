@@ -3,11 +3,11 @@ package transpiler
 import (
 	"log/slog"
 	"regexp"
-	"strconv"
 	"strings"
 
 	pg_query "github.com/pganalyze/pg_query_go/v18"
 	"github.com/posthog/duckgres/internal/pgparse"
+	"github.com/posthog/duckgres/server/sqlcore"
 	"github.com/posthog/duckgres/transpiler/backend"
 	"github.com/posthog/duckgres/transpiler/transform"
 )
@@ -34,7 +34,7 @@ const (
 	FlagLocking                                      // FOR UPDATE/SHARE removal
 	FlagCtid                                         // ctid -> rowid mapping
 	FlagDDL                                          // DDL constraint stripping
-	FlagPlaceholder                                  // $1/$2 placeholder conversion
+	FlagPlaceholder                                  // $n parameters present (extended protocol): forces a parse for counting
 	FlagLiterals                                     // bytea hex / bit-string literal rewrites
 	flagSentinel                                     // must be last — used to derive FlagAll
 
@@ -148,10 +148,9 @@ func New(cfg Config) *Transpiler {
 		t.transforms = append(t.transforms, taggedTransform{FlagDDL, transform.NewDDLTransform(ddlPolicy)})
 	}
 
-	// Placeholder transform only when needed (extended query protocol)
-	if cfg.ConvertPlaceholders {
-		t.transforms = append(t.transforms, taggedTransform{FlagPlaceholder, transform.NewPlaceholderTransform()})
-	}
+	// Parameter counting for the extended query protocol (cfg.ConvertPlaceholders)
+	// is not a transform: transpileWithFlags counts from the freshly parsed AST
+	// before any transform runs, because several transforms return early.
 
 	return t
 }
@@ -197,15 +196,16 @@ func (t *Transpiler) Transpile(sql string) (*Result, error) {
 	cls := Classify(sql, t.config)
 	if cls.Direct {
 		// No PG-specific patterns found — send directly to DuckDB.
-		// For ConvertPlaceholders mode, count params with regex (no parse needed).
-		paramCount := 0
+		res := &Result{SQL: sql}
 		if t.config.ConvertPlaceholders {
-			paramCount = countParametersRegex(sql)
+			n, err := countParamsRaw(sql)
+			if pgparse.IsTerminal(err) {
+				// Too complex for the parser: refused outright, never handed to DuckDB.
+				return nil, err
+			}
+			res.ParamCount, res.Error = n, err
 		}
-		return &Result{
-			SQL:        sql,
-			ParamCount: paramCount,
-		}, nil
+		return res, nil
 	}
 
 	// Tier 1: Selective transform execution
@@ -239,19 +239,33 @@ func (t *Transpiler) transpileWithFlags(sql string, flags TransformFlags) (*Resu
 	}
 	if err != nil {
 		// PostgreSQL parsing failed - signal that we should try native DuckDB execution
-		// Count parameters using regex since we can't use the AST
+		// Count parameters with the engine-aligned lexer since we can't use the AST
 		slog.Debug("PostgreSQL parse failed, falling back to native DuckDB.",
 			"error", err,
 			"sql", sql)
-		return &Result{
+		res := &Result{
 			SQL:              sql,
 			FallbackToNative: true,
-			ParamCount:       countParametersRegex(sql),
-		}, nil
+		}
+		if t.config.ConvertPlaceholders {
+			res.ParamCount, res.Error = sqlcore.ScanParams(sql)
+		}
+		return res, nil
 	}
 
 	// Create transform result to collect metadata from transforms
 	transformResult := &transform.Result{}
+
+	// Count parameters from the original AST, before any transform mutates it
+	// or returns early (writable-CTE and split-ALTER rewrites return their
+	// statements directly, so a count taken later would never run for them).
+	if t.config.ConvertPlaceholders {
+		info, err := transform.CollectParams(tree)
+		if err != nil {
+			return &Result{SQL: sql, Error: err}, nil
+		}
+		transformResult.ParamCount = info.MaxOuter
+	}
 
 	// Apply selected transforms
 	for _, tt := range t.transforms {
@@ -809,9 +823,10 @@ func hasAnyPrefix(s string, prefixes ...string) bool {
 	return false
 }
 
-// CountParameters parses SQL and counts $N placeholders without applying any transforms.
-// This is used for prepared statements in native DuckDB mode where we skip transpilation
-// but still need to know the parameter count for the extended query protocol.
+// CountParameters parses SQL and returns the highest $n parameter in its
+// own scope (see transform.CollectParams). It is used for prepared statements
+// in native DuckDB mode where we skip transpilation but still need the
+// parameter count for the extended query protocol.
 func CountParameters(sql string) (int, error) {
 	sql = strings.TrimSpace(sql)
 	if sql == "" {
@@ -822,113 +837,34 @@ func CountParameters(sql string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-
-	// Use the PlaceholderTransform just for counting
-	pt := transform.NewPlaceholderTransform()
-	result := &transform.Result{}
-	_, err = pt.Transform(tree, result)
+	info, err := transform.CollectParams(tree)
 	if err != nil {
 		return 0, err
 	}
-
-	return result.ParamCount, nil
+	return info.MaxOuter, nil
 }
 
-// countParametersRegex counts $N parameter placeholders using a stateful scan.
-// This is a fallback for when pg_query can't parse the SQL (e.g., DuckDB-specific syntax).
-// It ignores $N placeholders inside single-quoted strings, double-quoted identifiers,
-// and comments (both -- and /* */).
-// It finds the highest $N placeholder number, which represents the parameter count.
-func countParametersRegex(sql string) int {
-	maxParam := 0
-	inString := false
-	inIdent := false
-	inLineComment := false
-	inBlockComment := false
-
-	for i := 0; i < len(sql); i++ {
-		c := sql[i]
-
-		// Handle block comments
-		if inBlockComment {
-			if c == '*' && i+1 < len(sql) && sql[i+1] == '/' {
-				inBlockComment = false
-				i++
-			}
-			continue
-		}
-
-		// Handle line comments
-		if inLineComment {
-			if c == '\n' {
-				inLineComment = false
-			}
-			continue
-		}
-
-		// Handle strings
-		if inString {
-			if c == '\'' {
-				// Check for escaped quote ''
-				if i+1 < len(sql) && sql[i+1] == '\'' {
-					i++
-				} else {
-					inString = false
-				}
-			}
-			continue
-		}
-
-		// Handle double-quoted identifiers
-		if inIdent {
-			if c == '"' {
-				// Check for escaped quote ""
-				if i+1 < len(sql) && sql[i+1] == '"' {
-					i++
-				} else {
-					inIdent = false
-				}
-			}
-			continue
-		}
-
-		// Check for comment start
-		if c == '-' && i+1 < len(sql) && sql[i+1] == '-' {
-			inLineComment = true
-			i++
-			continue
-		}
-		if c == '/' && i+1 < len(sql) && sql[i+1] == '*' {
-			inBlockComment = true
-			i++
-			continue
-		}
-
-		// Check for string/ident start
-		if c == '\'' {
-			inString = true
-			continue
-		}
-		if c == '"' {
-			inIdent = true
-			continue
-		}
-
-		// Check for parameter placeholder $N
-		if c == '$' && i+1 < len(sql) && sql[i+1] >= '0' && sql[i+1] <= '9' {
-			j := i + 1
-			for j < len(sql) && sql[j] >= '0' && sql[j] <= '9' {
-				j++
-			}
-			numStr := sql[i+1 : j]
-			if n, err := strconv.Atoi(numStr); err == nil && n > maxParam {
-				maxParam = n
-			}
-			i = j - 1
-		}
+// countParamsRaw counts parameters for a statement that skipped parsing
+// (Tier 0). The engine-aligned lexer decides what the engine would read as a
+// parameter and rejects every form other than $n. When it finds $n, the AST
+// (if PostgreSQL can parse the statement) narrows the count to the
+// statement's own scope, so $n inside PREPARE/EXECUTE/function bodies is not
+// counted. A parser rejection (pgparse.IsTerminal) is returned as the error;
+// only an ordinary syntax error falls back to the lexer's count.
+func countParamsRaw(sql string) (int, error) {
+	n, err := sqlcore.ScanParams(sql)
+	if err != nil || n == 0 {
+		return 0, err
 	}
-
-	return maxParam
+	tree, perr := pgparse.Parse(sql)
+	if pgparse.IsTerminal(perr) {
+		return 0, perr
+	}
+	if perr == nil {
+		info, err := transform.CollectParams(tree)
+		return info.MaxOuter, err
+	}
+	return n, nil
 }
 
 // fixupAST applies DuckDB compatibility fixups to the parsed AST before deparsing.

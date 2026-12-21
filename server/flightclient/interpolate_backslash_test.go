@@ -7,9 +7,7 @@ import (
 	_ "github.com/duckdb/duckdb-go/v2"
 )
 
-// Audit H5 regression test.
-//
-// formatArgValue doubles backslashes (`\` → `\\`) before wrapping the value
+// Regression test: formatArgValue used to double backslashes (`\` → `\\`) before wrapping the value
 // in a single-quoted literal. DuckDB standard `'...'` literals — like
 // standard-conforming PostgreSQL — treat backslash as a literal character,
 // so `'a\\b'` is the four-character string `a\\b`, not `a\b`. Every bound
@@ -34,7 +32,10 @@ func TestFormatArgValueBackslashRoundTrip(t *testing.T) {
 		`regex \d+ with 'quote'`,
 		`trailing backslash \`,
 	} {
-		query := interpolateArgs("SELECT ?", []any{in})
+		query, err := interpolateArgs("SELECT $1", []any{in})
+		if err != nil {
+			t.Fatalf("interpolateArgs(%q): %v", in, err)
+		}
 		var out string
 		if err := db.QueryRow(query).Scan(&out); err != nil {
 			t.Fatalf("round-trip query %q: %v", query, err)

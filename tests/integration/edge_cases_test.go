@@ -240,7 +240,7 @@ func TestPreparedStatementEdgeCases(t *testing.T) {
 		conn := openDuckgresConn(t)
 		defer func() { _ = conn.Close() }()
 
-		// Build query with 20 parameters — tests PlaceholderTransform at scale
+		// Build query with 20 parameters — tests parameter counting at scale
 		var placeholders []string
 		var args []interface{}
 		for i := 1; i <= 20; i++ {

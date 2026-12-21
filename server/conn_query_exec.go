@@ -11,6 +11,7 @@ import (
 	pg_query "github.com/pganalyze/pg_query_go/v18"
 	"github.com/posthog/duckgres/internal/pgparse"
 	"github.com/posthog/duckgres/server/observe"
+	"github.com/posthog/duckgres/server/sqlcore"
 	"github.com/posthog/duckgres/server/usersecrets"
 	"github.com/posthog/duckgres/server/wire"
 	"github.com/posthog/duckgres/transpiler"
@@ -1250,6 +1251,20 @@ func (c *clientConn) executeMultiStatementExtended(statements []string, cleanup 
 		return
 	}
 
+	// Check every step's argument substitution before running any step: a
+	// step refused after earlier steps ran would leave them applied and then
+	// run the cleanup (including the wrapper's COMMIT) over partial work.
+	if len(args) > 0 {
+		for _, stmt := range statements {
+			if err := sqlcore.ValidateArgs(stmt, args); err != nil {
+				code, msg, _ := paramErrorState(err)
+				c.setTxError()
+				c.sendError("ERROR", code, msg)
+				return
+			}
+		}
+	}
+
 	// Check if we're adding our own transaction wrapper
 	hasOurTransaction := len(statements) >= 2 &&
 		strings.ToUpper(strings.TrimSpace(statements[0])) == "BEGIN" &&
@@ -1286,11 +1301,7 @@ func (c *clientConn) executeMultiStatementExtended(statements []string, cleanup 
 			c.setTxError()
 			// On error, still try to cleanup (best effort)
 			c.executeCleanup(cleanup)
-			if c.isCallerCancellation(err) {
-				c.sendError("ERROR", "57014", c.cancellationMessage(err))
-			} else {
-				c.sendError("ERROR", "42000", err.Error())
-			}
+			c.sendMultiStatementStepError(err)
 			return
 		}
 	}
@@ -1318,11 +1329,7 @@ func (c *clientConn) executeMultiStatementExtended(statements []string, cleanup 
 			c.logger().Error("Multi-stmt-ext final query error.", "error_code", classifyErrorCode(err))
 			c.setTxError()
 			c.executeCleanup(cleanup)
-			if c.isCallerCancellation(err) {
-				c.sendError("ERROR", "57014", c.cancellationMessage(err))
-			} else {
-				c.sendError("ERROR", "42000", err.Error())
-			}
+			c.sendMultiStatementStepError(err)
 			return
 		}
 		defer func() { _ = rows.Close() }()
@@ -1344,11 +1351,7 @@ func (c *clientConn) executeMultiStatementExtended(statements []string, cleanup 
 			c.logger().Error("Multi-stmt-ext final exec error.", "error_code", classifyErrorCode(err))
 			c.setTxError()
 			c.executeCleanup(cleanup)
-			if c.isCallerCancellation(err) {
-				c.sendError("ERROR", "57014", c.cancellationMessage(err))
-			} else {
-				c.sendError("ERROR", "42000", err.Error())
-			}
+			c.sendMultiStatementStepError(err)
 			return
 		}
 		if result != nil {
@@ -1361,5 +1364,20 @@ func (c *clientConn) executeMultiStatementExtended(statements []string, cleanup 
 		// Send completion (no ReadyForQuery - that's done by Sync)
 		tag := c.buildCommandTag(cmdType, result)
 		_ = c.writeCommandComplete(tag)
+	}
+}
+
+// sendMultiStatementStepError reports a failed step of a multi-statement
+// rewrite on the extended protocol.
+func (c *clientConn) sendMultiStatementStepError(err error) {
+	switch {
+	case c.isCallerCancellation(err):
+		c.sendError("ERROR", "57014", c.cancellationMessage(err))
+	default:
+		if code, msg, ok := paramErrorState(err); ok {
+			c.sendError("ERROR", code, msg)
+			return
+		}
+		c.sendError("ERROR", "42000", err.Error())
 	}
 }

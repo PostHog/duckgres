@@ -101,8 +101,10 @@ func TestHandleBindMalformedFieldsReturnProtocolViolation(t *testing.T) {
 			body: bindMessageBody("p1", "s1", int16(0), int16(1), int32(-2)),
 		},
 		{
+			// One NULL value for the one-parameter statement, so the Bind
+			// passes the arity check and reaches the result format count.
 			name: "negative result format count",
-			body: bindMessageBody("p1", "s1", int16(0), int16(0), int16(-1)),
+			body: bindMessageBody("p1", "s1", int16(0), int16(1), int32(-1), int16(-1)),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

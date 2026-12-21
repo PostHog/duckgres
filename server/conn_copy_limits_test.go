@@ -22,13 +22,15 @@ import (
 )
 
 // copyLimitsExecutor answers the COPY schema probe with fixed columns and
-// records every Exec. failInsert makes the n-th generated INSERT fail.
+// records every Exec. failInsert makes the n-th generated INSERT fail;
+// insertErr, when set, is that failure's error.
 type copyLimitsExecutor struct {
 	noopProfiling
 	columns    []string
 	types      []ColumnTyper
 	execs      []string
 	failInsert int
+	insertErr  error
 	inserts    int
 	spoolBytes int64
 	onInsert   func(args []any) // runs before each generated INSERT is answered
@@ -52,6 +54,9 @@ func (e *copyLimitsExecutor) ExecContext(_ context.Context, query string, args .
 			e.onInsert(args)
 		}
 		if e.failInsert > 0 && e.inserts == e.failInsert {
+			if e.insertErr != nil {
+				return nil, e.insertErr
+			}
 			return nil, errors.New("Constraint Error: duplicate key")
 		}
 		return copyFallbackTelemetryExecResult{rows: int64(len(args) / max(len(e.columns), 1))}, nil
@@ -669,6 +674,60 @@ func TestCopyFallbacksRejectMalformedInput(t *testing.T) {
 			}
 			if executor.inserts != 0 {
 				t.Fatalf("%d INSERTs ran for malformed input", executor.inserts)
+			}
+		})
+	}
+}
+
+// A generated INSERT refused by argument substitution (for example a text
+// value with a NUL byte, sent to a remote worker) fails the COPY with the
+// refusal's own SQLSTATE on both buffering fallbacks, not 22P02.
+func TestCopyFallbacksKeepSubstitutionState(t *testing.T) {
+	blobCols := []string{"id", "payload"}
+	blobTypes := []ColumnTyper{copyFallbackTelemetryColumnType("INTEGER"), copyFallbackTelemetryColumnType("BLOB")}
+	binCols, binTypes := textColumns(1, "VARCHAR")
+
+	var binaryRow bytes.Buffer
+	binaryRow.Write([]byte{'P', 'G', 'C', 'O', 'P', 'Y', '\n', 0xFF, '\r', '\n', 0x00})
+	_ = binary.Write(&binaryRow, binary.BigEndian, int32(0)) // flags
+	_ = binary.Write(&binaryRow, binary.BigEndian, int32(0)) // header extension length
+	_ = binary.Write(&binaryRow, binary.BigEndian, int16(1)) // field count
+	_ = binary.Write(&binaryRow, binary.BigEndian, int32(3)) // field length
+	binaryRow.WriteString("abc")
+	_ = binary.Write(&binaryRow, binary.BigEndian, int16(-1)) // trailer
+
+	cases := []struct {
+		name    string
+		cols    []string
+		types   []ColumnTyper
+		query   string
+		payload []byte
+	}{
+		{"csv with BLOB column", blobCols, blobTypes, "COPY t FROM STDIN WITH (FORMAT csv)", []byte("1,abc\n")},
+		{"binary", binCols, binTypes, "COPY t FROM STDIN WITH (FORMAT binary)", binaryRow.Bytes()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			executor := &copyLimitsExecutor{
+				columns:    tc.cols,
+				types:      tc.types,
+				failInsert: 1,
+				insertErr:  &sqlcore.ParamError{Code: "22021", Msg: "invalid byte sequence for encoding \"UTF8\": 0x00 in parameter value"},
+			}
+			c, out := newCopyLimitsConn(t, executor)
+			frames, err := runLoop(t, c, out, joinFrames(
+				pgFrame(wire.MsgQuery, []byte(tc.query+"\x00")),
+				pgFrame(wire.MsgCopyData, tc.payload),
+				pgFrame(wire.MsgCopyDone, nil),
+			))
+			if err != nil {
+				t.Fatalf("messageLoop: %v", err)
+			}
+			if got := errorSeverityCodes(frames); len(got) != 1 || got[0] != "ERROR 22021" {
+				t.Fatalf("errors = %v (frames %q), want [ERROR 22021]", got, frameTypes(frames))
+			}
+			if executor.inserts != 1 {
+				t.Fatalf("%d INSERTs ran, want 1", executor.inserts)
 			}
 		})
 	}

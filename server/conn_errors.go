@@ -136,6 +136,10 @@ func classifyErrorCode(err error) string {
 	if code, ok := parserRejectionSQLState(err); ok {
 		return code
 	}
+	// Refused before execution (argument substitution); carries its own state.
+	if code, _, ok := paramErrorState(err); ok {
+		return code
+	}
 
 	// Workers reach the control plane over Arrow Flight SQL, so DuckDB errors
 	// arrive wrapped as "flight execute update: rpc error: code = X desc = <msg>".

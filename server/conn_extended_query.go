@@ -82,9 +82,28 @@ func (c *clientConn) handleParse(body []byte) {
 	// Describe and Execute escalate off the small worker before a pinning
 	// statement reaches the executor, without re-parsing per Execute.
 	pinsWorker := classifyParsedTier(cursorTree, cursorParseErr) == tierPinning
+
+	// Parameter metadata comes from the original query, before transpilation
+	// or any interception below: every Bind must supply exactly params.slots
+	// values, and ParameterDescription reports params.types.
+	params, err := resolveStmtParams(query, cursorTree, cursorParseErr, paramTypes)
+	if err != nil {
+		code, msg, _ := paramErrorState(err)
+		c.observeExtendedParseQueryError(errorResponseFor(err, code, msg))
+		return
+	}
+	paramTypes = params.types
+
 	if cursorParseErr == nil && len(cursorTree.Stmts) == 1 {
 		switch s := cursorTree.Stmts[0].Stmt.Node.(type) {
 		case *pg_query.Node_DeclareCursorStmt:
+			// The cursor's query runs when Execute opens the cursor, which
+			// has no access to the Bind values; refuse instead of running it
+			// with its parameters unbound.
+			if params.slots > 0 {
+				c.observeExtendedParseQueryError("0A000", "DECLARE CURSOR with parameters is not supported")
+				return
+			}
 			innerSQL, deparseErr := deparseInnerQuery(s.DeclareCursorStmt.Query)
 			if code, msg, ok := parserRejection(deparseErr); ok {
 				c.observeExtendedParseQueryError(code, msg)
@@ -109,6 +128,8 @@ func (c *clientConn) handleParse(body []byte) {
 				cursorName:     s.DeclareCursorStmt.Portalname,
 				cursorQuery:    transpiledSQL,
 				pinsWorker:     pinsWorker,
+				paramTypes:     paramTypes,
+				numParams:      params.slots,
 			}) {
 				return
 			}
@@ -128,6 +149,8 @@ func (c *clientConn) handleParse(body []byte) {
 				fetchCount:     s.FetchStmt.HowMany,
 				cursorIsMove:   s.FetchStmt.Ismove,
 				pinsWorker:     pinsWorker,
+				paramTypes:     paramTypes,
+				numParams:      params.slots,
 			}) {
 				return
 			}
@@ -141,6 +164,8 @@ func (c *clientConn) handleParse(body []byte) {
 				cursorOp:       cursorOpClose,
 				cursorName:     s.ClosePortalStmt.Portalname,
 				pinsWorker:     pinsWorker,
+				paramTypes:     paramTypes,
+				numParams:      params.slots,
 			}) {
 				return
 			}
@@ -158,8 +183,10 @@ func (c *clientConn) handleParse(body []byte) {
 			cursorOp:       cursorOpPgCursorsQuery,
 			cursorName:     cursorName,
 			pinsWorker:     pinsWorker,
+			paramTypes:     paramTypes,
+			numParams:      params.slots,
 		}
-		if parameterized {
+		if parameterized && ps.numParams == 0 {
 			ps.numParams = 1
 			ps.paramTypes = []int32{25} // text OID
 		}
@@ -177,6 +204,8 @@ func (c *clientConn) handleParse(body []byte) {
 			convertedQuery: query,
 			cursorOp:       cursorOpPgStatActivity,
 			pinsWorker:     pinsWorker,
+			paramTypes:     paramTypes,
+			numParams:      params.slots,
 		}) {
 			return
 		}
@@ -186,14 +215,17 @@ func (c *clientConn) handleParse(body []byte) {
 
 	// Passthrough mode: skip transpilation, store query directly
 	if c.passthrough {
-		// Count $N parameters with a simple regex (pg_query.Parse may fail on DuckDB-native SQL)
-		paramCount := countDollarParams(query)
+		if err := validateExecutionParams(params, query); err != nil {
+			code, msg, _ := paramErrorState(err)
+			c.observeExtendedParseQueryError(code, msg)
+			return
+		}
 		if !c.publishPreparedStmt(stmtName, &preparedStmt{
 			query:           query,
 			transpiledQuery: query, // No transpilation or execution rewrite
 			convertedQuery:  query,
 			paramTypes:      paramTypes,
-			numParams:       paramCount,
+			numParams:       params.slots,
 			pinsWorker:      pinsWorker,
 		}) {
 			return
@@ -202,8 +234,8 @@ func (c *clientConn) handleParse(body []byte) {
 		return
 	}
 
-	// Transpile PostgreSQL SQL to DuckDB-compatible SQL (with placeholder conversion)
-	tr := c.newTranspiler(true) // Enable placeholder conversion for prepared statements
+	// Transpile PostgreSQL SQL to DuckDB-compatible SQL ($n placeholders are kept)
+	tr := c.newTranspiler(true) // Parameter counting for prepared statements
 	result, err := tr.Transpile(query)
 	if err != nil {
 		c.observeExtendedParseQueryError(errorResponseFor(err, "42601", fmt.Sprintf("syntax error: %v", err)))
@@ -239,13 +271,23 @@ func (c *clientConn) handleParse(body []byte) {
 		c.logger().Debug("Fallback to native DuckDB: query not valid PostgreSQL but valid DuckDB.", "query", usersecrets.RedactForLog(query))
 	}
 
+	// Every parameter the engine will see in the SQL actually executed must
+	// be a $n within the statement's slots, including when there are none:
+	// the Flight executor sends a statement bound with zero values as-is.
+	convertedQuery := c.rewriteDirectQuery(result.SQL)
+	if err := validateExecutionParams(params, append([]string{convertedQuery}, result.Statements...)...); err != nil {
+		code, msg, _ := paramErrorState(err)
+		c.observeExtendedParseQueryError(code, msg)
+		return
+	}
+
 	// Replace any existing statement with the same name
 	if !c.publishPreparedStmt(stmtName, &preparedStmt{
-		query:             query,                            // Keep original for logging and Describe
-		transpiledQuery:   result.SQL,                       // Before direct execution rewrites
-		convertedQuery:    c.rewriteDirectQuery(result.SQL), // Transpiled SQL for execution
+		query:             query,          // Keep original for logging and Describe
+		transpiledQuery:   result.SQL,     // Before direct execution rewrites
+		convertedQuery:    convertedQuery, // Transpiled SQL for execution
 		paramTypes:        paramTypes,
-		numParams:         result.ParamCount,
+		numParams:         params.slots,
 		isIgnoredSet:      result.IsIgnoredSet,
 		isNoOp:            result.IsNoOp,
 		noOpTag:           result.NoOpTag,
@@ -294,17 +336,10 @@ func (c *clientConn) handleDescribe(body []byte) {
 		}
 		c.logger().Debug("Describe statement.", "name", name, "query", usersecrets.RedactForLog(ps.query))
 
-		// Send parameter description based on the number of $N placeholders we found
-		// If the client didn't send explicit types, create them
-		paramTypes := ps.paramTypes
-		if len(paramTypes) < ps.numParams {
-			paramTypes = make([]int32, ps.numParams)
-			// Default to text type for unspecified params
-			for i := range paramTypes {
-				paramTypes[i] = 25 // text OID
-			}
-		}
-		c.sendParameterDescription(paramTypes)
+		// One entry per Bind slot: the declared OIDs, with undeclared slots
+		// reported as text (normalized at Parse; sendParameterDescription
+		// maps OID 0 to text).
+		c.sendParameterDescription(normalizedParamTypes(ps.paramTypes, ps.numParams))
 
 		// Handle cursor operations in Describe
 		switch ps.cursorOp {
@@ -448,6 +483,12 @@ func (c *clientConn) handleDescribe(body []byte) {
 		defer probeCleanup()
 		rows, err := c.executor.QueryContext(probeCtx, describeQuery, args...)
 		if err != nil {
+			// A rejected parameter substitution is the statement's real
+			// error, not a reason to describe it as returning no rows.
+			if code, msg, ok := paramErrorState(err); ok {
+				c.sendError("ERROR", code, msg)
+				return
+			}
 			// Can't describe - send NoData
 			c.logger().Debug("Describe failed to get columns.", "error", err)
 			_ = wire.WriteNoData(c.writer)
@@ -609,6 +650,12 @@ func (c *clientConn) handleDescribe(body []byte) {
 		defer probeCleanup()
 		rows, err := c.executor.QueryContext(probeCtx, describeQuery, args...)
 		if err != nil {
+			// A rejected parameter substitution is the statement's real
+			// error, not a reason to describe it as returning no rows.
+			if code, msg, ok := paramErrorState(err); ok {
+				c.sendError("ERROR", code, msg)
+				return
+			}
 			// Can't describe - send NoData
 			_ = wire.WriteNoData(c.writer)
 			return
@@ -1455,6 +1502,21 @@ func (c *clientConn) handleBind(body []byte) {
 	}
 	if numParams < 0 {
 		c.sendError("ERROR", "08P01", "invalid parameter count in Bind message")
+		return
+	}
+	// Exact arity, checked before any value is read or the portal touched: a
+	// surplus or missing value is a protocol violation (as in PostgreSQL),
+	// never something to pad, drop or substitute later. An existing portal of
+	// the same name stays as it was; runExtendedQueryMessage discards the
+	// rest of the pipeline until Sync.
+	if int(numParams) != ps.numParams {
+		c.sendError("ERROR", "08P01", fmt.Sprintf("bind message supplies %d parameters, but prepared statement %q requires %d", numParams, stmtName, ps.numParams))
+		c.setTxError()
+		return
+	}
+	if numParamFormats > 1 && numParamFormats != numParams {
+		c.sendError("ERROR", "08P01", fmt.Sprintf("bind message has %d parameter formats but %d parameters", numParamFormats, numParams))
+		c.setTxError()
 		return
 	}
 	paramValues := make([][]byte, numParams)
