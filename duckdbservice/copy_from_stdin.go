@@ -40,9 +40,35 @@ func IsCopyFromStdinDescriptor(desc *flight.FlightDescriptor) bool {
 	return desc.Path[0] == flightclient.CopyFromStdinDescriptorPath
 }
 
+// substituteCopyFromStdinPlaceholders fills in the worker-local spool path and
+// size. validateCopyFromStdinSQL has already checked that the path placeholder
+// sits inside a single-quoted literal, so the path is escaped for one.
 func substituteCopyFromStdinPlaceholders(copySQL, tmpPath string, bytesWritten int64) string {
-	result := strings.ReplaceAll(copySQL, flightclient.CopyFromStdinPathPlaceholder, tmpPath)
+	result := strings.ReplaceAll(copySQL, flightclient.CopyFromStdinPathPlaceholder, strings.ReplaceAll(tmpPath, "'", "''"))
 	return strings.ReplaceAll(result, flightclient.CopyFromStdinSizePlaceholder, strconv.FormatInt(bytesWritten, 10))
+}
+
+// validateCopyFromStdinSQL checks the statement a COPY upload will run before
+// any byte is spooled. The control plane builds it; the worker validates it
+// independently because it runs directly on the session connection.
+//
+//   - Text/CSV uploads must be one COPY <table> [(<columns>)] FROM '<spool>'
+//     statement that passes the blocked-function gate.
+//   - Native binary uploads must be exactly the INSERT ... SELECT * FROM
+//     read_postgres_binary(...) statement the control plane generates for the
+//     declared column types. read_postgres_binary stays blocked for client
+//     SQL, so the gate cannot be used for this shape.
+func validateCopyFromStdinSQL(copySQL string, binaryDatabaseTypeNames []string) error {
+	var err error
+	if len(binaryDatabaseTypeNames) > 0 {
+		err = server.ValidateCopyFromStdinBinaryTemplate(copySQL, binaryDatabaseTypeNames)
+	} else {
+		err = server.ValidateCopyFromStdinTextTemplate(copySQL)
+	}
+	if err != nil {
+		return status.Errorf(codes.InvalidArgument, "copy-from-stdin: rejected COPY statement: %v", err)
+	}
+	return nil
 }
 
 func copyFromStdinDescriptorRequest(desc *flight.FlightDescriptor) (string, []string, error) {
@@ -194,6 +220,9 @@ func (h *FlightSQLHandler) doCopyFromStdin(
 	if !strings.Contains(copySQL, flightclient.CopyFromStdinPathPlaceholder) {
 		return status.Errorf(codes.InvalidArgument,
 			"copy-from-stdin: COPY SQL missing %q placeholder", flightclient.CopyFromStdinPathPlaceholder)
+	}
+	if err := validateCopyFromStdinSQL(copySQL, binaryDatabaseTypeNames); err != nil {
+		return err
 	}
 
 	spoolDir, err := server.EnsureCopySpoolDir(h.pool.cfg)

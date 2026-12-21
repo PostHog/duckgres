@@ -384,3 +384,141 @@ func TestClientConnBlocksDangerousFunctionsForRootAndPassthrough(t *testing.T) {
 		})
 	}
 }
+
+// Token-boundary shapes the gate must refuse: as DuckDB lexes each one, it
+// calls read_text.
+func TestCheckBlockedFunctionsRejectsTokenBoundaryShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{"E-string in an argument after a comma join", `FROM (SELECT 1) x, read_text('/f' || left(E'\') AS (', 0))`},
+		{"dollar string in an argument after a comma join", `FROM (SELECT 1) x, read_text('/f' || left($$') AS ($$, 0))`},
+		{"comma join with an alias column list", `FROM (SELECT 1) x, read_text('/f') AS (a INT)`},
+		{"comma join aliased materialized", `FROM (SELECT 1) x, read_text('/f') AS materialized(a)`},
+		{"comma join aliased not materialized", `FROM (SELECT 1) x, read_text('/f') AS NOT MATERIALIZED (a)`},
+		{"comma join after a CTE list", `WITH a AS (SELECT 1) FROM a, read_text('/f') AS (b INT)`},
+		{"CTE-shaped header with a literal column list", `WITH a AS (SELECT 1), read_text ('/f') AS (SELECT 2) SELECT 1`},
+		{"WITH ORDINALITY is not a CTE list", `FROM range(3) WITH ORDINALITY AS materialized(a, o), read_text(x) AS (c)`},
+		{"non-ASCII dollar tag", `FROM (SELECT $é$'$é$) x, read_text('/f')`},
+		{"non-ASCII identifier ending in $$", `SELECT 1 AS é$$, (SELECT content FROM read_text('/f')) AS y --$$`},
+		{"non-ASCII identifier before an E-string", `SELECT 1 AS ée'\', (SELECT content FROM read_text('/f')) AS y --'`},
+		{"invalid UTF-8 byte inside an identifier", "SELECT 1 AS x\xffe'\\', (SELECT content FROM read_text('/f')) AS y --'"},
+		{"non-DuckDB-space character glued to a dollar tag", "SELECT 1 AS x\u0085$a$, (SELECT content FROM read_text('/f')) AS y --$a$"},
+		{"unterminated string", `SELECT 'abc`},
+		{"unterminated E-string", `SELECT E'abc\'`},
+		{"unterminated quoted identifier", `SELECT "abc`},
+		{"unterminated dollar string", `SELECT $q$abc`},
+		{"unterminated block comment", `SELECT 1 /* read_text('/f')`},
+		{"unterminated nested block comment", `SELECT 1 /* /* */ read_text('/f')`},
+		{"Unicode-escaped name pg_query cannot parse", `FROM U&"\0072ead_text"('/f')`},
+		{"Unicode-escaped name with UESCAPE pg_query cannot parse", `FROM U&"!0072ead_text" UESCAPE '!' ('/f')`},
+		{"PRAGMA import_database", `PRAGMA import_database('s3://bucket/dir')`},
+		{"CALL import_database", `CALL import_database('s3://bucket/dir')`},
+		{"quoted pragma name", `PRAGMA "import_database"('s3://bucket/dir')`},
+		{"IMPORT DATABASE", `IMPORT DATABASE 's3://bucket/dir'`},
+		{"IMPORT DATABASE in a batch", `SELECT 1; import database 's3://bucket/dir'`},
+		{"IMPORT DATABASE after a comment", `/* x */ IMPORT -- y
+DATABASE 's3://bucket/dir'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := CheckBlockedFunctions(tc.query); err == nil {
+				t.Fatalf("CheckBlockedFunctions(%q) = nil, want a refusal", tc.query)
+			} else if !strings.HasPrefix(err.Error(), "permission denied: ") {
+				t.Fatalf("CheckBlockedFunctions(%q) = %v, want a permission error", tc.query, err)
+			}
+		})
+	}
+}
+
+func TestCheckBlockedFunctionsAllowsLegitimateTokenShapes(t *testing.T) {
+	for _, q := range []string{
+		"SELECT 'café', \"naïve\", 名前 FROM données WHERE ville = 'Zürich'",
+		"SELECT é$$ FROM t",
+		"SELECT $é$ read_text('/f') $é$",
+		"SELECT 'it''s', E'it\\'s', $$it's$$",
+		"SELECT 'multi'\n'line' AS s",
+		"SELECT 1 -- trailing comment at end of input",
+		"SELECT 1 /* nested /* comment */ */",
+		"SELECT 1_000 + 1.5e3 + .5",
+		`SELECT U&'d\0061ta' AS x`,
+		`SELECT * FROM U&"my_table"`,
+		"WITH query (a, b) AS (SELECT 1, 2) SELECT * FROM query",
+		"WITH first_cte AS (SELECT 1), query (x) AS (SELECT 2) SELECT * FROM query",
+		"WITH first_cte AS (SELECT 1), query (x) AS NOT MATERIALIZED (SELECT 2) SELECT * FROM query",
+		"WITH first_cte AS (SELECT 1), query (x) AS MATERIALIZED (SELECT 2) SELECT * FROM query",
+		"WITH first_cte AS (SELECT 1), query (x,) AS (SELECT 2) SELECT * FROM query",
+		`WITH first_cte AS (SELECT 1), "query" ("x") AS (SELECT 2) SELECT * FROM "query"`,
+		"WITH RECURSIVE query(a) USING KEY (a) AS (SELECT 1 UNION SELECT a + 1 FROM query WHERE a < 3) SELECT * FROM query",
+		"SELECT * FROM (WITH a AS (SELECT 1), read_text (x) AS (SELECT 2) SELECT * FROM read_text) s",
+		"INSERT INTO t WITH a AS (SELECT 1), query (x) AS (SELECT 2) SELECT * FROM query",
+		"CREATE VIEW query (a) AS SELECT 1",
+		"SELECT CAST(x AS TIMESTAMP WITH TIME ZONE) FROM t",
+		"FROM range(3) WITH ORDINALITY AS t(a, o)",
+		"COPY t TO STDOUT",
+		"COPY (SELECT 1) TO STDOUT (FORMAT csv)",
+		"COPY t FROM STDIN (FORMAT binary)",
+		"COPY (SELECT 1) TO 's3://bucket/out.parquet' (FORMAT parquet)",
+		"EXPORT DATABASE 's3://bucket/export' (FORMAT parquet)",
+		"SELECT 1 AS import, 2 AS copy",
+	} {
+		if err := CheckBlockedFunctions(q); err != nil {
+			t.Errorf("CheckBlockedFunctions(%q) = %v, want nil", q, err)
+		}
+	}
+}
+
+func TestTokenizeSQLMatchesEngineBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{`a.b("c")`, []string{"a", ".", "b", "(", `"c"`, ")"}},
+		{`é$$ x`, []string{"é$$", "x"}},
+		{`$é$ x $é$ y`, []string{"$é$ x $é$", "y"}},
+		{`1_000e'\''`, []string{"1_000", `e'\''`}},
+		{`1e5x`, []string{"1e5", "x"}},
+		{`1..2`, []string{"1", ".", ".2"}},
+		{"'a' -- c\n 'b' x", []string{"'a' -- c\n 'b'", "x"}},
+		{"'a' 'b'", []string{"'a'", "'b'"}},
+		{"E'\\'' x", []string{"E'\\''", "x"}},
+		{`U&"x" UESCAPE '!'`, []string{`U&"x"`, "UESCAPE", "'!'"}},
+		{"$1 ?2 $a", []string{"$1", "?2", "$", "a"}},
+		{"x /* a /* b */ c */ y -- z", []string{"x", "y"}},
+	} {
+		toks, err := tokenizeSQL(tc.query)
+		if err != nil {
+			t.Errorf("tokenizeSQL(%q): %v", tc.query, err)
+			continue
+		}
+		var got []string
+		for _, tok := range toks {
+			got = append(got, tc.query[tok.start:tok.end])
+		}
+		if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+			t.Errorf("tokenizeSQL(%q) = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+}
+
+// duckdbParserView ports DuckDB's Unicode-space stripping, which skips what it
+// believes is quoted or commented and repeats until nothing changes.
+func TestDuckDBParserView(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"SELECT\u00a01", "SELECT 1"},
+		{"SELECT '\u00a0'\u3000x", "SELECT '\u00a0' x"},
+		{"SELECT \"\u2003\"\u2003x", "SELECT \"\u2003\" x"},
+		{"SELECT 1 --\u00a0\n\u00a0x", "SELECT 1 --\u00a0\n x"},
+		{"SELECT /*\u00a0*/ 1", "SELECT /* */ 1"},
+		{"SELECT x\u0085y", "SELECT x\u0085y"},
+		// The closing tag's last '$' is read again as a new tag start, so the
+		// space after it is taken for part of a tag and kept.
+		{"SELECT $a$\u00a0$a$\u00a0x", "SELECT $a$\u00a0$a$\u00a0x"},
+		{"SELECT $a$\u00a0$a$ \u00a0x", "SELECT $a$\u00a0$a$  x"},
+		{"x\u00a0", "x\u00a0"},
+	} {
+		if got := duckdbParserView(tc.in); got != tc.want {
+			t.Errorf("duckdbParserView(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

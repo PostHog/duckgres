@@ -182,4 +182,8 @@ func TestActivateTenantCarriesPostgresFederation(t *testing.T) {
 	if err := pool.checkExpectedFederation([]pgfederation.Expected{{Name: "db", Fingerprint: "fp2"}}); err == nil {
 		t.Fatal("a different fingerprint must be stale")
 	}
+	// A failed attach is not a catalog postgres_query may name.
+	if names := pool.queryableFederatedCatalogNames(); len(names) != 0 {
+		t.Fatalf("queryableFederatedCatalogNames = %v, want none", names)
+	}
 }

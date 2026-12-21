@@ -77,7 +77,9 @@ func listPostgresCatalogs(db *sql.DB) (map[string]struct{}, error) {
 	return out, rows.Err()
 }
 
-// federatedCatalogNames returns the names of the worker's federated catalogs.
+// federatedCatalogNames returns the names of the worker's federated catalogs:
+// every catalog activation tried to attach, attached or not. Session cleanup
+// uses it to keep those names (detachUserCatalogs).
 func (p *SessionPool) federatedCatalogNames() []string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -85,6 +87,25 @@ func (p *SessionPool) federatedCatalogNames() []string {
 		return nil
 	}
 	return p.federation.names
+}
+
+// queryableFederatedCatalogNames returns the federated catalogs that
+// postgres_query may name on this worker: only those activation actually
+// attached (read-only, before the lockdown). A catalog whose attach failed is
+// not authorized.
+func (p *SessionPool) queryableFederatedCatalogNames() []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.federation == nil {
+		return nil
+	}
+	var out []string
+	for _, name := range p.federation.names {
+		if _, ok := p.federation.attached[strings.ToLower(name)]; ok {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // checkExpectedFederation compares the catalogs a new session's user relies on
