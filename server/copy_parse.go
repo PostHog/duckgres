@@ -6,8 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
-
+	"github.com/posthog/duckgres/internal/pgparse"
 	"github.com/posthog/duckgres/server/flightclient"
 )
 
@@ -247,11 +246,20 @@ func copyOptionsAreBinary(toks []sqlToken) bool {
 // crossCheckCopyStatement compares the token parse with pg_query's CopyStmt
 // when the statement parses as PostgreSQL. DuckDB-only spellings (FORMAT
 // options pg_query rejects, QUALIFY, struct literals, ...) do not parse and
-// rely on the token parse alone. A statement that parses as something other
+// rely on the token parse alone. A parser rejection is returned as is so
+// callers report its SQLSTATE. A statement that parses as something other
 // than one COPY of the same relation, columns and direction is refused.
 func crossCheckCopyStatement(view string, stmt *clientCopyStatement, tableToks, columnToks []sqlToken) error {
-	tree, err := pg_query.Parse(view)
-	if err != nil || tree == nil {
+	tree, err := pgparse.Parse(view)
+	if err != nil {
+		// A parser rejection (54001/42601) fails the COPY with its own
+		// SQLSTATE; it is never treated as a DuckDB-only spelling.
+		if pgparse.IsTerminal(err) {
+			return err
+		}
+		return nil
+	}
+	if tree == nil {
 		return nil
 	}
 	mismatch := errors.New("COPY statement could not be validated")

@@ -6,16 +6,27 @@ import (
 
 type execFallbackRunner func(string) (ExecResult, error)
 
+// execCompatibilityFallback retries a failed statement in a converted form
+// (ALTER/DROP TABLE on a view). A parser rejection while converting ends the
+// retry with that error (handled=true) instead of the original failure.
 func (c *clientConn) execCompatibilityFallback(query string, execErr error, exec execFallbackRunner) (ExecResult, bool, error) {
 	if isAlterTableNotTableError(execErr) {
-		if alteredQuery, ok := transpiler.ConvertAlterTableToAlterView(query); ok {
+		alteredQuery, ok, err := transpiler.ConvertAlterTableToAlterView(query)
+		if err != nil {
+			return nil, true, err
+		}
+		if ok {
 			result, err := exec(alteredQuery)
 			return result, true, err
 		}
 	}
 
 	if isDropTableOnViewError(execErr) {
-		if alteredQuery, ok := transpiler.ConvertDropTableToDropView(query); ok {
+		alteredQuery, ok, err := transpiler.ConvertDropTableToDropView(query)
+		if err != nil {
+			return nil, true, err
+		}
+		if ok {
 			result, err := exec(alteredQuery)
 			return result, true, err
 		}

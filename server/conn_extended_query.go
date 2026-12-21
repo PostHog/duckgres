@@ -9,7 +9,8 @@ import (
 	"strings"
 	"time"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
+	"github.com/posthog/duckgres/internal/pgparse"
 	"github.com/posthog/duckgres/server/observe"
 	"github.com/posthog/duckgres/server/usersecrets"
 	"github.com/posthog/duckgres/server/wire"
@@ -40,15 +41,15 @@ func (c *clientConn) handleParse(body []byte) {
 		return
 	}
 	if err := CheckBlockedFunctionsAllowing(query, c.federatedCatalogs()); err != nil {
-		c.observeExtendedParseQueryError("42501", err.Error())
+		c.observeExtendedParseQueryError(errorCodeOr(err, "42501"), err.Error())
 		return
 	}
 	if err := c.queryAccessPolicy.Authorize(query); err != nil {
-		c.observeExtendedParseQueryError("42501", err.Error())
+		c.observeExtendedParseQueryError(errorCodeOr(err, "42501"), err.Error())
 		return
 	}
 	if err := c.checkClientHTTPProxyOverride(query); err != nil {
-		c.observeExtendedParseQueryError("42501", err.Error())
+		c.observeExtendedParseQueryError(errorCodeOr(err, "42501"), err.Error())
 		return
 	}
 	// Read number of parameter types
@@ -70,7 +71,12 @@ func (c *clientConn) handleParse(body []byte) {
 	// Detect cursor operations before passthrough or transpilation.
 	// DuckDB doesn't support DECLARE/FETCH/CLOSE natively, so cursor
 	// emulation is needed for all users including passthrough.
-	cursorTree, cursorParseErr := pg_query.Parse(query)
+	cursorTree, cursorParseErr := pgparse.Parse(query)
+	if code, msg, ok := parserRejection(cursorParseErr); ok {
+		// Rejected before anything is registered; Sync ends the error.
+		c.observeExtendedParseQueryError(code, msg)
+		return
+	}
 	// Exploratory tier: classify once, here, off the tree just parsed —
 	// Describe and Execute escalate off the small worker before a pinning
 	// statement reaches the executor, without re-parsing per Execute.
@@ -78,11 +84,19 @@ func (c *clientConn) handleParse(body []byte) {
 	if cursorParseErr == nil && len(cursorTree.Stmts) == 1 {
 		switch s := cursorTree.Stmts[0].Stmt.Node.(type) {
 		case *pg_query.Node_DeclareCursorStmt:
-			innerSQL := deparseInnerQuery(s.DeclareCursorStmt.Query)
+			innerSQL, deparseErr := deparseInnerQuery(s.DeclareCursorStmt.Query)
+			if code, msg, ok := parserRejection(deparseErr); ok {
+				c.observeExtendedParseQueryError(code, msg)
+				return
+			}
 			transpiledSQL := innerSQL
 			if !c.passthrough && innerSQL != "" {
 				tr := c.newTranspiler(true)
 				innerResult, innerErr := tr.Transpile(innerSQL)
+				if code, msg, ok := parserRejection(innerErr); ok {
+					c.observeExtendedParseQueryError(code, msg)
+					return
+				}
 				if innerErr == nil && !innerResult.FallbackToNative {
 					transpiledSQL = innerResult.SQL
 				}
@@ -185,7 +199,7 @@ func (c *clientConn) handleParse(body []byte) {
 	tr := c.newTranspiler(true) // Enable placeholder conversion for prepared statements
 	result, err := tr.Transpile(query)
 	if err != nil {
-		c.observeExtendedParseQueryError("42601", fmt.Sprintf("syntax error: %v", err))
+		c.observeExtendedParseQueryError(errorResponseFor(err, "42601", fmt.Sprintf("syntax error: %v", err)))
 		return
 	}
 
@@ -196,7 +210,7 @@ func (c *clientConn) handleParse(body []byte) {
 	}
 	// Recheck after transpiling, which decodes U& escapes.
 	if err := c.checkClientHTTPProxyOverride(result.SQL); err != nil {
-		c.observeExtendedParseQueryError("42501", err.Error())
+		c.observeExtendedParseQueryError(errorCodeOr(err, "42501"), err.Error())
 		return
 	}
 

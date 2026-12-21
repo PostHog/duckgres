@@ -3,7 +3,7 @@ package transform
 import (
 	"strings"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
 )
 
 // FuncAliasTransform adds column aliases to function calls that PostgreSQL

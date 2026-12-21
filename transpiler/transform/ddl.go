@@ -3,7 +3,8 @@ package transform
 import (
 	"strings"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
+	"github.com/posthog/duckgres/internal/pgparse"
 	"github.com/posthog/duckgres/transpiler/backend"
 )
 
@@ -432,7 +433,7 @@ func (t *DDLTransform) transformAlterTableStmt(stmt *pg_query.AlterTableStmt, re
 				},
 			}},
 		}
-		deparsed, err := pg_query.Deparse(singleTree)
+		deparsed, err := pgparse.Deparse(singleTree)
 		if err != nil {
 			return false, err
 		}

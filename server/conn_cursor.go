@@ -8,22 +8,25 @@ import (
 	"strings"
 	"time"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
+	"github.com/posthog/duckgres/internal/pgparse"
 	"github.com/posthog/duckgres/server/wire"
 )
 
 // --- Server-side cursor emulation ---
 
 // deparseInnerQuery deparses a pg_query Node back to SQL text.
-func deparseInnerQuery(node *pg_query.Node) string {
+func deparseInnerQuery(node *pg_query.Node) (string, error) {
 	tree := &pg_query.ParseResult{
 		Stmts: []*pg_query.RawStmt{{Stmt: node}},
 	}
-	sql, err := pg_query.Deparse(tree)
-	if err != nil {
-		return ""
-	}
-	return sql
+	return pgparse.Deparse(tree)
+}
+
+// cursorQueryError is the SQLSTATE and message for a DECLARE whose query
+// could not be deparsed or transpiled.
+func cursorQueryError(err error, fallbackMessage string) (string, string) {
+	return errorResponseFor(err, "42601", fallbackMessage)
 }
 
 // openCursor executes the cursor's stored query and caches the result set metadata.
@@ -236,10 +239,11 @@ func (c *clientConn) sendPgCursorsRowDescriptionWithFormats(formatCodes []int16)
 // handleDeclareCursor handles DECLARE cursor in the Simple Query protocol.
 func (c *clientConn) handleDeclareCursor(query string, stmt *pg_query.DeclareCursorStmt) error {
 	start := time.Now()
-	innerSQL := deparseInnerQuery(stmt.Query)
-	if innerSQL == "" {
-		c.sendError("ERROR", "42601", "could not deparse cursor query")
-		c.logQuery(start, query, query, "DECLARE", 0, 0, "42601", "could not deparse cursor query", "simple")
+	innerSQL, err := deparseInnerQuery(stmt.Query)
+	if err != nil || innerSQL == "" {
+		code, errMsg := cursorQueryError(err, "could not deparse cursor query")
+		c.sendError("ERROR", code, errMsg)
+		c.logQuery(start, query, query, "DECLARE", 0, 0, code, errMsg, "simple")
 		_ = c.writeReadyForQuery(c.txStatus)
 		_ = c.flushWriter()
 		return nil
@@ -251,9 +255,9 @@ func (c *clientConn) handleDeclareCursor(query string, stmt *pg_query.DeclareCur
 		tr := c.newTranspiler(false)
 		result, err := tr.Transpile(innerSQL)
 		if err != nil {
-			errMsg := fmt.Sprintf("syntax error in cursor query: %v", err)
-			c.sendError("ERROR", "42601", errMsg)
-			c.logQuery(start, query, query, "DECLARE", 0, 0, "42601", errMsg, "simple")
+			code, errMsg := cursorQueryError(err, fmt.Sprintf("syntax error in cursor query: %v", err))
+			c.sendError("ERROR", code, errMsg)
+			c.logQuery(start, query, query, "DECLARE", 0, 0, code, errMsg, "simple")
 			_ = c.writeReadyForQuery(c.txStatus)
 			_ = c.flushWriter()
 			return nil

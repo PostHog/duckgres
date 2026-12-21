@@ -5,7 +5,8 @@ import (
 	"math/rand"
 	"strings"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
+	"github.com/posthog/duckgres/internal/pgparse"
 )
 
 const maxIdentifierLength = 63 // PostgreSQL/DuckDB identifier limit
@@ -401,7 +402,7 @@ func (t *WritableCTETransform) generateReturningSelect(
 // would be stale). RETURNING * is exempt (see returningRefsColumn). Returns false
 // when there is no RETURNING list or it reads only unmodified columns.
 func updateReturningReadsModifiedColumn(u *pg_query.UpdateStmt) bool {
-	if u == nil || len(u.ReturningList) == 0 {
+	if u == nil || len(u.GetReturningClause().GetExprs()) == 0 {
 		return false
 	}
 	setCols := map[string]bool{}
@@ -413,7 +414,7 @@ func updateReturningReadsModifiedColumn(u *pg_query.UpdateStmt) bool {
 	if len(setCols) == 0 {
 		return false
 	}
-	for _, ret := range u.ReturningList {
+	for _, ret := range u.GetReturningClause().GetExprs() {
 		if returningRefsColumn(ret, setCols) {
 			return true
 		}
@@ -461,11 +462,11 @@ func (t *WritableCTETransform) updateToSelect(
 
 	// Build SELECT columns from RETURNING clause
 	selectCols := "*"
-	if len(update.ReturningList) > 0 {
+	if len(update.GetReturningClause().GetExprs()) > 0 {
 		// Deparse the RETURNING list
 		var cols []string
-		for _, ret := range update.ReturningList {
-			colSQL, err := pg_query.Deparse(&pg_query.ParseResult{
+		for _, ret := range update.GetReturningClause().GetExprs() {
+			colSQL, err := pgparse.Deparse(&pg_query.ParseResult{
 				Stmts: []*pg_query.RawStmt{{
 					Stmt: &pg_query.Node{
 						Node: &pg_query.Node_SelectStmt{
@@ -476,6 +477,10 @@ func (t *WritableCTETransform) updateToSelect(
 					},
 				}},
 			})
+			if pgparse.IsTerminal(err) {
+				// Never substitute * for a column the parser refused.
+				return "", err
+			}
 			if err != nil {
 				cols = append(cols, "*")
 			} else {
@@ -531,10 +536,10 @@ func (t *WritableCTETransform) deleteToSelect(
 
 	// Build SELECT columns from RETURNING clause
 	selectCols := "*"
-	if len(del.ReturningList) > 0 {
+	if len(del.GetReturningClause().GetExprs()) > 0 {
 		var cols []string
-		for _, ret := range del.ReturningList {
-			colSQL, err := pg_query.Deparse(&pg_query.ParseResult{
+		for _, ret := range del.GetReturningClause().GetExprs() {
+			colSQL, err := pgparse.Deparse(&pg_query.ParseResult{
 				Stmts: []*pg_query.RawStmt{{
 					Stmt: &pg_query.Node{
 						Node: &pg_query.Node_SelectStmt{
@@ -545,6 +550,10 @@ func (t *WritableCTETransform) deleteToSelect(
 					},
 				}},
 			})
+			if pgparse.IsTerminal(err) {
+				// Never substitute * for a column the parser refused.
+				return "", err
+			}
 			if err != nil {
 				cols = append(cols, "*")
 			} else {
@@ -659,7 +668,7 @@ func (t *WritableCTETransform) deparseNode(node *pg_query.Node, tempTableNames m
 	case *pg_query.Node_SelectStmt, *pg_query.Node_InsertStmt,
 		*pg_query.Node_UpdateStmt, *pg_query.Node_DeleteStmt:
 		// Statement-level nodes can be deparsed directly
-		return pg_query.Deparse(&pg_query.ParseResult{
+		return pgparse.Deparse(&pg_query.ParseResult{
 			Stmts: []*pg_query.RawStmt{{
 				Stmt: node,
 			}},
@@ -690,7 +699,7 @@ func (t *WritableCTETransform) deparseExpression(node *pg_query.Node) (string, e
 		},
 	}
 
-	result, err := pg_query.Deparse(&pg_query.ParseResult{
+	result, err := pgparse.Deparse(&pg_query.ParseResult{
 		Stmts: []*pg_query.RawStmt{{
 			Stmt: &pg_query.Node{
 				Node: &pg_query.Node_SelectStmt{
@@ -713,7 +722,7 @@ func (t *WritableCTETransform) deparseAndRewriteRefs(node *pg_query.Node, tempTa
 	t.rewriteRangeVars(node, tempTableNames)
 
 	// Deparse
-	return pg_query.Deparse(&pg_query.ParseResult{
+	return pgparse.Deparse(&pg_query.ParseResult{
 		Stmts: []*pg_query.RawStmt{{
 			Stmt: node,
 		}},
@@ -913,7 +922,7 @@ func (t *WritableCTETransform) deparseFinalStatement(stmt *pg_query.RawStmt, tem
 		}
 	}
 
-	return pg_query.Deparse(&pg_query.ParseResult{
+	return pgparse.Deparse(&pg_query.ParseResult{
 		Stmts: []*pg_query.RawStmt{stmt},
 	})
 }

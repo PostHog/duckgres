@@ -4,7 +4,7 @@ import (
 	"regexp"
 	"strings"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	"github.com/posthog/duckgres/internal/pgparse"
 	"github.com/posthog/duckgres/transpiler/transform"
 )
 
@@ -25,7 +25,10 @@ func RewriteBooleanPredicates(sql string) (string, bool, error) {
 		return sql, false, nil
 	}
 
-	tree, err := pg_query.Parse(sql)
+	tree, err := pgparse.Parse(sql)
+	if pgparse.IsTerminal(err) {
+		return sql, false, err
+	}
 	if err != nil {
 		return sql, false, nil
 	}
@@ -36,7 +39,10 @@ func RewriteBooleanPredicates(sql string) (string, bool, error) {
 		return sql, false, err
 	}
 
-	rewritten, err := pg_query.Deparse(tree)
+	rewritten, err := pgparse.Deparse(tree)
+	if pgparse.IsTerminal(err) {
+		return sql, false, err
+	}
 	if err != nil {
 		return sql, false, nil
 	}

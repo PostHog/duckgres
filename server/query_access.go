@@ -5,7 +5,8 @@ import (
 	"sort"
 	"strings"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
+	"github.com/posthog/duckgres/internal/pgparse"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
@@ -140,8 +141,11 @@ func (p *QueryAccessPolicy) Authorize(query string) error {
 		allowedSchemas:   normalizedSet(p.AllowedSchemas),
 		allowedRelations: normalizedSet(p.AllowedRelations),
 	}
-	tree, err := pg_query.Parse(query)
+	tree, err := pgparse.Parse(query)
 	if err != nil {
+		if pgparse.IsTerminal(err) {
+			return err // keeps its own SQLSTATE (54001)
+		}
 		return &QueryAccessError{Reason: az.unparsedReason()}
 	}
 

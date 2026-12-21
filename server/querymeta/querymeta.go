@@ -18,7 +18,8 @@ import (
 	"sort"
 	"strings"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
+	"github.com/posthog/duckgres/internal/pgparse"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
@@ -166,7 +167,7 @@ type extractor struct {
 // to a lexical classification that is deliberately coarse, and the result is
 // marked incomplete so no caller mistakes it for a full picture.
 func Extract(sql string) Metadata {
-	tree, err := pg_query.Parse(sql)
+	tree, err := pgparse.Parse(sql)
 	if err != nil {
 		return lexicalFallback(sql, "parse_failed")
 	}
@@ -298,7 +299,7 @@ func (e *extractor) statement(node *pg_query.Node, cte map[string]struct{}) {
 			e.addKind(AccessRead)
 			e.read(stmt.InsertStmt.SelectStmt, scope)
 		}
-		e.readNodes(scope, stmt.InsertStmt.ReturningList...)
+		e.readNodes(scope, stmt.InsertStmt.GetReturningClause().GetExprs()...)
 		if clause := stmt.InsertStmt.OnConflictClause; clause != nil {
 			e.readNodes(scope, clause.TargetList...)
 			e.read(clause.WhereClause, scope)
@@ -317,7 +318,7 @@ func (e *extractor) statement(node *pg_query.Node, cte map[string]struct{}) {
 		}
 		e.readNodes(scope, stmt.UpdateStmt.FromClause...)
 		e.read(stmt.UpdateStmt.WhereClause, scope)
-		e.readNodes(scope, stmt.UpdateStmt.ReturningList...)
+		e.readNodes(scope, stmt.UpdateStmt.GetReturningClause().GetExprs()...)
 
 	case *pg_query.Node_DeleteStmt:
 		e.setKind(KindDelete)
@@ -326,7 +327,7 @@ func (e *extractor) statement(node *pg_query.Node, cte map[string]struct{}) {
 		e.writeRelation(stmt.DeleteStmt.Relation, scope)
 		e.readNodes(scope, stmt.DeleteStmt.UsingClause...)
 		e.read(stmt.DeleteStmt.WhereClause, scope)
-		e.readNodes(scope, stmt.DeleteStmt.ReturningList...)
+		e.readNodes(scope, stmt.DeleteStmt.GetReturningClause().GetExprs()...)
 
 	case *pg_query.Node_MergeStmt:
 		e.setKind(KindOther)

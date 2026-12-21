@@ -6,7 +6,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
+	"github.com/posthog/duckgres/internal/pgparse"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
@@ -136,8 +137,17 @@ func CheckBlockedFunctionsAllowing(query string, federatedCatalogs []string) err
 		texts = append(texts, wideView)
 	}
 	for _, text := range texts {
-		tree, err := pg_query.Parse(text)
-		if err != nil || tree == nil {
+		tree, err := pgparse.Parse(text)
+		if err != nil {
+			// A statement the parser refuses as too complex is refused here
+			// too (54001), never handed on unchecked. Any other parse failure
+			// is a DuckDB-only spelling, already covered by the token scan.
+			if pgparse.IsTerminal(err) {
+				return err
+			}
+			continue
+		}
+		if tree == nil {
 			continue
 		}
 		parsed = true

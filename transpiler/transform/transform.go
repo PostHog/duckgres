@@ -1,7 +1,7 @@
 package transform
 
 import (
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
 )
 
 // Result holds transpilation metadata that transforms can modify.
@@ -381,7 +381,7 @@ func walkInsertStmt(stmt *pg_query.InsertStmt, fn func(*pg_query.Node) bool) {
 		walkNode(col, fn)
 	}
 	walkNode(stmt.SelectStmt, fn)
-	for _, target := range stmt.ReturningList {
+	for _, target := range stmt.GetReturningClause().GetExprs() {
 		walkNode(target, fn)
 	}
 }
@@ -401,7 +401,7 @@ func walkUpdateStmt(stmt *pg_query.UpdateStmt, fn func(*pg_query.Node) bool) {
 	for _, from := range stmt.FromClause {
 		walkNode(from, fn)
 	}
-	for _, target := range stmt.ReturningList {
+	for _, target := range stmt.GetReturningClause().GetExprs() {
 		walkNode(target, fn)
 	}
 }
@@ -415,7 +415,7 @@ func walkDeleteStmt(stmt *pg_query.DeleteStmt, fn func(*pg_query.Node) bool) {
 		walkNode(&pg_query.Node{Node: &pg_query.Node_RangeVar{RangeVar: stmt.Relation}}, fn)
 	}
 	walkNode(stmt.WhereClause, fn)
-	for _, target := range stmt.ReturningList {
+	for _, target := range stmt.GetReturningClause().GetExprs() {
 		walkNode(target, fn)
 	}
 }

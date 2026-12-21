@@ -4,7 +4,7 @@ import (
 	"errors"
 	"regexp"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	"github.com/posthog/duckgres/internal/pgparse"
 )
 
 // httpProxyReferencePattern matches DuckDB's HTTP proxy settings
@@ -29,17 +29,30 @@ var errHTTPProxyOverride = errors.New("permission denied: the HTTP proxy setting
 // setting, literally or through Unicode escapes. The worker also uses it to
 // skip replaying stored secrets that set a proxy.
 func ReferencesHTTPProxySetting(query string) bool {
+	refs, _ := referencesHTTPProxySetting(query)
+	return refs
+}
+
+// referencesHTTPProxySetting is ReferencesHTTPProxySetting that also returns
+// the parser rejection, if that is why the statement could not be checked.
+func referencesHTTPProxySetting(query string) (bool, error) {
 	if httpProxyReferencePattern.MatchString(query) {
-		return true
+		return true, nil
 	}
 	if !unicodeEscapePattern.MatchString(query) {
-		return false
+		return false, nil
 	}
 	// An escape pg_query cannot parse (SET GLOBAL, PRAGMA, CREATE SECRET) is
 	// refused rather than trusting DuckDB to reject U& syntax
 	// (TestDuckDBRejectsUnicodeEscapes).
-	tree, err := pg_query.ParseToJSON(query)
-	return err != nil || httpProxyReferencePattern.MatchString(tree)
+	tree, err := pgparse.ParseToJSON(query)
+	if err != nil {
+		if pgparse.IsTerminal(err) {
+			return true, err
+		}
+		return true, nil
+	}
+	return httpProxyReferencePattern.MatchString(tree), nil
 }
 
 // checkClientHTTPProxyOverride runs where client SQL enters (simple Query,
@@ -49,7 +62,12 @@ func (c *clientConn) checkClientHTTPProxyOverride(query string) error {
 	if c.server == nil || !c.server.cfg.BlockClientHTTPProxyChanges {
 		return nil
 	}
-	if ReferencesHTTPProxySetting(query) {
+	refs, err := referencesHTTPProxySetting(query)
+	if err != nil {
+		// Still a refusal, reported with the parser rejection's SQLSTATE.
+		return err
+	}
+	if refs {
 		return errHTTPProxyOverride
 	}
 	return nil

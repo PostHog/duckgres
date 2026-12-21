@@ -1,7 +1,7 @@
 package transform
 
 import (
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
 )
 
 // PlaceholderTransform converts PostgreSQL $1, $2 placeholders to ? for database/sql.
@@ -61,7 +61,7 @@ func (t *PlaceholderTransform) walkAndCount(node *pg_query.Node, paramCount *int
 				t.walkAndCount(col, paramCount, changed)
 			}
 			t.walkAndCount(n.InsertStmt.SelectStmt, paramCount, changed)
-			for _, target := range n.InsertStmt.ReturningList {
+			for _, target := range n.InsertStmt.GetReturningClause().GetExprs() {
 				t.walkAndCount(target, paramCount, changed)
 			}
 		}
@@ -75,7 +75,7 @@ func (t *PlaceholderTransform) walkAndCount(node *pg_query.Node, paramCount *int
 			for _, from := range n.UpdateStmt.FromClause {
 				t.walkAndCount(from, paramCount, changed)
 			}
-			for _, target := range n.UpdateStmt.ReturningList {
+			for _, target := range n.UpdateStmt.GetReturningClause().GetExprs() {
 				t.walkAndCount(target, paramCount, changed)
 			}
 		}
@@ -83,7 +83,7 @@ func (t *PlaceholderTransform) walkAndCount(node *pg_query.Node, paramCount *int
 	case *pg_query.Node_DeleteStmt:
 		if n.DeleteStmt != nil {
 			t.walkAndCount(n.DeleteStmt.WhereClause, paramCount, changed)
-			for _, target := range n.DeleteStmt.ReturningList {
+			for _, target := range n.DeleteStmt.GetReturningClause().GetExprs() {
 				t.walkAndCount(target, paramCount, changed)
 			}
 		}

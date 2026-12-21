@@ -1,7 +1,8 @@
 package server
 
 import (
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
+	"github.com/posthog/duckgres/internal/pgparse"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
@@ -22,7 +23,7 @@ const (
 )
 
 func classifyStatementTier(sql string) statementTier {
-	tree, err := pg_query.Parse(sql)
+	tree, err := pgparse.Parse(sql)
 	return classifyParsedTier(tree, err)
 }
 
