@@ -2,10 +2,10 @@
 
 ## Purpose
 
-Replay the dev Duckgres PGWire scenario suite against:
+Replay the dev Duckgres PGWire scenario suite against a dev Duckgres endpoint:
 
 ```bash
-psql "host=perfdev.dw.dev.postwh.com port=5432 dbname=perfdev user=bill sslmode=require"
+psql "host=<duckgres-host> port=5432 dbname=<database> user=<user> sslmode=require"
 ```
 
 The runbook covers:
@@ -31,16 +31,24 @@ aws
 Required access:
 
 ```bash
-export AWS_PROFILE=<managed warehouse prod us profile>
-export PGPASSWORD='<bill-password>'
-export DSN="host=perfdev.dw.dev.postwh.com port=5432 dbname=perfdev user=bill sslmode=require"
+export DSN="host=<duckgres-host> port=5432 dbname=<database> user=<user> sslmode=require"
+export PGPASSWORD='<password>'
 ```
+
+Optional:
+
+```bash
+export AWS_PROFILE=<dev AWS profile>        # used for the AWS identity preflight
+export KUBE_CONTEXT=<dev kubectl context>   # enables Loki port-forward and log capture
+```
+
+Both scripts exit before creating any artifacts if `DSN` or `PGPASSWORD` is missing or empty. `DSN` must be a libpq keyword/value string and must not contain `password=`; the password is read only from `PGPASSWORD`. When `KUBE_CONTEXT` is unset, the scripts skip the Loki port-forward and Loki queries.
 
 Kubernetes context and Loki service:
 
 ```bash
-kubectl --context posthog-mw-dev -n monitoring get svc loki-logs-read
-kubectl --context posthog-mw-dev -n monitoring port-forward svc/loki-logs-read 3100:3100
+kubectl --context "$KUBE_CONTEXT" -n monitoring get svc loki-logs-read
+kubectl --context "$KUBE_CONTEXT" -n monitoring port-forward svc/loki-logs-read 3100:3100
 curl -sS http://127.0.0.1:3100/ready
 ```
 
@@ -50,7 +58,7 @@ Known working Loki selectors:
 {namespace="duckgres"}
 {namespace="duckgres", app="duckgres"}
 {namespace="duckgres", app="duckgres-worker"}
-{namespace="duckgres"} |= "user=bill"
+{namespace="duckgres"} |= "user=<user>"
 {namespace="duckgres"} |= "<RUN_ID>"
 ```
 
@@ -67,9 +75,9 @@ Run before any scenario:
 
 ```bash
 aws sts get-caller-identity
-nc -vz perfdev.dw.dev.postwh.com 5432
+nc -vz <duckgres-host> 5432
 psql "$DSN" -v ON_ERROR_STOP=1 -c "SELECT 1" -c "SELECT current_database(), current_user"
-kubectl --context posthog-mw-dev -n monitoring get svc loki-logs-read
+kubectl --context "$KUBE_CONTEXT" -n monitoring get svc loki-logs-read
 ```
 
 ## Replay 1: Short Query Scenario Suite
@@ -107,7 +115,7 @@ Coverage:
 - 20 held idle sessions.
 - Wrong-password and wrong-database checks.
 - Final schema cleanup.
-- Loki captures for run marker, `user=bill`, and pressure/error terms.
+- Loki captures for run marker, `user=<user>` from `DSN`, and pressure/error terms (when `KUBE_CONTEXT` is set).
 
 Primary outputs:
 
