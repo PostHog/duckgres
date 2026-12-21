@@ -322,7 +322,8 @@ func (c *clientConn) handleCopy(query, upperQuery string) error {
 
 	stmt, err := parseClientCopyStatement(query)
 	if err != nil {
-		return c.rejectCopy(start, query, "42601", fmt.Sprintf("invalid COPY statement: %v", err))
+		code, msg := errorResponseFor(err, "42601", fmt.Sprintf("invalid COPY statement: %v", err))
+		return c.rejectCopy(start, query, code, msg)
 	}
 	switch stmt.kind {
 	case copyKindToStdout:
@@ -386,7 +387,8 @@ func (c *clientConn) handleCopyOut(query, upperQuery string) error {
 		if err != nil {
 			errMsg += ": " + err.Error()
 		}
-		return c.rejectCopy(start, query, "42601", errMsg)
+		code, msg := errorResponseFor(err, "42601", errMsg)
+		return c.rejectCopy(start, query, code, msg)
 	}
 	copyOpts := copyToOptionsFor(stmt)
 
@@ -397,7 +399,8 @@ func (c *clientConn) handleCopyOut(query, upperQuery string) error {
 
 	// The rewritten SELECT is what runs, so it passes the gate itself.
 	if err := CheckBlockedFunctionsAllowing(selectQuery, c.federatedCatalogs()); err != nil {
-		return c.rejectCopy(start, query, "42501", err.Error())
+		code, msg := errorResponseFor(err, "42501", err.Error())
+		return c.rejectCopy(start, query, code, msg)
 	}
 
 	// Transpile the inner SELECT to handle schema mappings (e.g., public -> main)
@@ -406,13 +409,24 @@ func (c *clientConn) handleCopyOut(query, upperQuery string) error {
 	// Skip for passthrough users who send DuckDB-native SQL.
 	if !c.passthrough {
 		tr := c.newTranspiler(false)
-		if result, err := tr.Transpile(selectQuery); err == nil && !result.FallbackToNative {
+		result, err := tr.Transpile(selectQuery)
+		if code, msg, ok := parserRejection(err); ok {
+			// Never fall back to running the untranspiled query.
+			c.sendError("ERROR", code, msg)
+			c.setTxError()
+			c.logQuery(start, query, query, "COPY", 0, 0, code, msg, "simple")
+			_ = c.writeReadyForQuery(c.txStatus)
+			_ = c.flushWriter()
+			return nil
+		}
+		if err == nil && !result.FallbackToNative {
 			selectQuery = result.SQL
 		}
 	}
 	if selectQuery != originalSelectQuery {
 		if err := CheckBlockedFunctionsAllowing(selectQuery, c.federatedCatalogs()); err != nil {
-			return c.rejectCopy(start, query, "42501", err.Error())
+			code, msg := errorResponseFor(err, "42501", err.Error())
+			return c.rejectCopy(start, query, code, msg)
 		}
 	}
 
@@ -733,7 +747,8 @@ func (c *clientConn) handleCopyIn(query, upperQuery string) error {
 	// go into the schema probe, the COPY template and the fallback INSERTs.
 	opts, err := ParseCopyFromOptions(query)
 	if err != nil {
-		return c.rejectCopy(copyStartTime, query, "42601", fmt.Sprintf("Invalid COPY FROM STDIN syntax: %v", err))
+		code, msg := errorResponseFor(err, "42601", fmt.Sprintf("Invalid COPY FROM STDIN syntax: %v", err))
+		return c.rejectCopy(copyStartTime, query, code, msg)
 	}
 
 	tableName := opts.TableName

@@ -3,12 +3,12 @@ package transform
 import (
 	"testing"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
 )
 
 func transpileCTE(t *testing.T, sql string) *Result {
 	t.Helper()
-	tree, err := pg_query.Parse(sql)
+	tree, err := pg_query.Parse(sql, pg_query.ParseDefault)
 	if err != nil {
 		t.Fatalf("Parse(%q): %v", sql, err)
 	}

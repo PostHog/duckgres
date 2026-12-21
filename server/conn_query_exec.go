@@ -8,7 +8,8 @@ import (
 	"strings"
 	"time"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
+	"github.com/posthog/duckgres/internal/pgparse"
 	"github.com/posthog/duckgres/server/observe"
 	"github.com/posthog/duckgres/server/usersecrets"
 	"github.com/posthog/duckgres/server/wire"
@@ -526,9 +527,9 @@ func (c *clientConn) handleMultiStatementQuery(query string) error {
 	// transpiler/longident.go). executeSingleStatement transpiles each
 	// statement again, which re-applies the same protection.
 	parseSQL, longIdents := transpiler.ProtectLongIdentifiers(query)
-	tree, err := pg_query.Parse(parseSQL)
+	tree, err := pgparse.Parse(parseSQL)
 	if err != nil {
-		c.sendError("ERROR", "42601", fmt.Sprintf("syntax error: %v", err))
+		c.sendErrorFor(err, "42601", fmt.Sprintf("syntax error: %v", err))
 		_ = c.writeReadyForQuery(c.txStatus)
 		_ = c.flushWriter()
 		return nil
@@ -540,9 +541,10 @@ func (c *clientConn) handleMultiStatementQuery(query string) error {
 		singleTree := &pg_query.ParseResult{
 			Stmts: []*pg_query.RawStmt{stmt},
 		}
-		singleSQL, err := pg_query.Deparse(singleTree)
+		singleSQL, err := pgparse.Deparse(singleTree)
 		if err != nil {
-			c.sendError("ERROR", "42601", fmt.Sprintf("syntax error: %v", err))
+			// Stops the batch; the statements before it have run, none after.
+			c.sendErrorFor(err, "42601", fmt.Sprintf("syntax error: %v", err))
 			break
 		}
 		singleSQL = transpiler.RestoreLongIdentifiers(singleSQL, longIdents)
@@ -581,12 +583,16 @@ func (c *clientConn) executeSingleStatement(query string) (errSent bool, fatalEr
 
 	// Recheck each deparsed (escape-decoded) statement of a batch.
 	if err := c.checkClientHTTPProxyOverride(query); err != nil {
-		c.sendError("ERROR", "42501", err.Error())
+		c.sendError("ERROR", errorCodeOr(err, "42501"), err.Error())
 		return true, nil
 	}
 
 	// Check for cursor operations before transpilation
-	tree, parseErr := pg_query.Parse(query)
+	tree, parseErr := pgparse.Parse(query)
+	if code, msg, ok := parserRejection(parseErr); ok {
+		c.sendError("ERROR", code, msg)
+		return true, nil
+	}
 	if parseErr == nil && len(tree.Stmts) == 1 {
 		switch s := tree.Stmts[0].Stmt.Node.(type) {
 		case *pg_query.Node_DeclareCursorStmt:
@@ -599,9 +605,9 @@ func (c *clientConn) executeSingleStatement(query string) (errSent bool, fatalEr
 			if err := c.escalateForPinningStatement(query); err != nil {
 				return false, err
 			}
-			innerSQL := deparseInnerQuery(s.DeclareCursorStmt.Query)
-			if innerSQL == "" {
-				c.sendError("ERROR", "42601", "could not deparse cursor query")
+			innerSQL, err := deparseInnerQuery(s.DeclareCursorStmt.Query)
+			if err != nil || innerSQL == "" {
+				c.sendErrorFor(err, "42601", "could not deparse cursor query")
 				return true, nil
 			}
 			transpiledSQL := innerSQL
@@ -609,7 +615,7 @@ func (c *clientConn) executeSingleStatement(query string) (errSent bool, fatalEr
 				tr := c.newTranspiler(false)
 				result, err := tr.Transpile(innerSQL)
 				if err != nil {
-					c.sendError("ERROR", "42601", fmt.Sprintf("syntax error in cursor query: %v", err))
+					c.sendErrorFor(err, "42601", fmt.Sprintf("syntax error in cursor query: %v", err))
 					return true, nil
 				}
 				transpiledSQL = result.SQL
@@ -738,7 +744,7 @@ func (c *clientConn) executeSingleStatement(query string) (errSent bool, fatalEr
 	tr := c.newTranspiler(false)
 	result, err := tr.Transpile(query)
 	if err != nil {
-		c.sendError("ERROR", "42601", fmt.Sprintf("syntax error: %v", err))
+		c.sendErrorFor(err, "42601", fmt.Sprintf("syntax error: %v", err))
 		return true, nil
 	}
 

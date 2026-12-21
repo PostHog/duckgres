@@ -3005,7 +3005,10 @@ func TestConvertAlterTableToAlterView(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, ok := ConvertAlterTableToAlterView(tt.input)
+			result, ok, err := ConvertAlterTableToAlterView(tt.input)
+			if err != nil {
+				t.Fatalf("ConvertAlterTableToAlterView(%q): %v", tt.input, err)
+			}
 			if ok != tt.wantOK {
 				t.Errorf("ConvertAlterTableToAlterView(%q) ok = %v, want %v", tt.input, ok, tt.wantOK)
 			}
@@ -3083,7 +3086,10 @@ func TestConvertDropTableToDropView(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, ok := ConvertDropTableToDropView(tt.input)
+			result, ok, err := ConvertDropTableToDropView(tt.input)
+			if err != nil {
+				t.Fatalf("ConvertDropTableToDropView(%q): %v", tt.input, err)
+			}
 			if ok != tt.wantOK {
 				t.Errorf("ConvertDropTableToDropView(%q) ok = %v, want %v", tt.input, ok, tt.wantOK)
 			}

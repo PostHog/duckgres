@@ -1808,6 +1808,38 @@ SELECT 41 + 1;" 2>&1)" || fail "$1 session-survival script failed: $out"
     fail "$1 session did not survive a refused SET http_proxy: $out"
 }
 
+# ---- parser limits ---------------------------------------------------------
+# Every client statement goes through internal/pgparse, which bounds how deeply
+# a statement may nest and checks a tree before turning it back into SQL. A
+# statement nested beyond the limit is refused with 54001 (statement too
+# complex), and one the deparser cannot represent (a prepared transaction with
+# an empty identifier, split out of a multi-statement batch) with 42601. Both
+# are ordinary errors: the same session keeps working afterwards, on the simple
+# and the extended protocol. `\;` makes psql send the batch as ONE Query
+# message, so the control plane splits and deparses it.
+parser_limits() { # org password
+  log "parser limits on $1"
+  deep="$(awk 'BEGIN { s = "SELECT 1"; for (i = 0; i < 12000; i++) s = s " IN (1)"; print s }')"
+  out="$(pg_script "$1" "$2" ducklake "\\set ON_ERROR_STOP 0
+$deep;
+\\echo parser_limits_simple=:SQLSTATE
+$deep \\bind \\g
+\\echo parser_limits_extended=:SQLSTATE
+SELECT 1 \\; PREPARE TRANSACTION '';
+\\echo parser_limits_batch=:SQLSTATE
+SELECT 41 + 1;" 2>&1)" || fail "$1 parser limits script failed: $(printf %s "$out" | tail -c 400)"
+  for want in parser_limits_simple=54001 parser_limits_extended=54001 parser_limits_batch=42601; do
+    printf '%s\n' "$out" | grep -qx "$want" || \
+      fail "$1 parser limits: want $want; got: $(printf %s "$out" | tr '\n' ' ' | tail -c 400)"
+  done
+  case "$out" in
+    *"statement is too complex"*) ;;
+    *) fail "$1 parser limits: deep statement was not refused as too complex: $(printf %s "$out" | tail -c 400)" ;;
+  esac
+  [ "$(printf '%s\n' "$out" | tail -1)" = "42" ] || \
+    fail "$1 session did not survive refused statements: $(printf %s "$out" | tail -c 400)"
+}
+
 # ---- catalog read/write ---------------------------------------------------
 rw_ducklake() { # org password
   log "DuckLake R/W on $1"
@@ -5020,6 +5052,7 @@ lane_cnpg() { # full wire/catalog/concurrency/sizing coverage on the cnpg org
   extension_lockdown     "$CNPG" "$cnpg_pw"   # forks loaded above, then gates closed
   runtime_lockdown       "$CNPG" "$cnpg_pw"   # lock_configuration, external access, blocked functions
   http_proxy_guard       "$CNPG" "$cnpg_pw"   # clients cannot clear/replace the worker's HTTP proxy
+  parser_limits          "$CNPG" "$cnpg_pw"   # over-deep / non-deparsable statements are refused; session survives
   assert_worker_pod      "$CNPG" "$cnpg_pw"  # reacquires a live DuckLake worker if one just retired
   concurrent_connections "$CNPG" "$cnpg_pw"
   concurrent_writers     "$CNPG" "$cnpg_pw"

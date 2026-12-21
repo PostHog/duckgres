@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
 )
 
 // TestNewTranspilerRewritesLogicalCatalogAlias pins the connection-level wiring
@@ -128,7 +128,7 @@ func TestUseStatementIsNeverSplitOutOfASimpleQueryBatch(t *testing.T) {
 	}
 
 	// The reason it is left alone: the batch never splits upstream.
-	if _, err := pg_query.Parse("USE " + alias + "; SELECT v FROM events;"); err == nil {
+	if _, err := pg_query.Parse("USE "+alias+"; SELECT v FROM events;", pg_query.ParseDefault); err == nil {
 		t.Fatal("pg_query now parses a USE-led batch; handleQuery would split it and this limitation is gone — " +
 			"re-check the e2e assertion and delete this test")
 	}

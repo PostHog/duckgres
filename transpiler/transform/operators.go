@@ -3,7 +3,7 @@ package transform
 import (
 	"strings"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -252,7 +252,7 @@ func (t *OperatorTransform) transformInsertStmt(stmt *pg_query.InsertStmt) bool 
 		}
 	}
 
-	if t.transformReturningList(stmt.ReturningList) {
+	if t.transformReturningList(stmt.GetReturningClause().GetExprs()) {
 		changed = true
 	}
 
@@ -291,7 +291,7 @@ func (t *OperatorTransform) transformUpdateStmt(stmt *pg_query.UpdateStmt) bool 
 		}
 	}
 
-	if t.transformReturningList(stmt.ReturningList) {
+	if t.transformReturningList(stmt.GetReturningClause().GetExprs()) {
 		changed = true
 	}
 
@@ -320,7 +320,7 @@ func (t *OperatorTransform) transformDeleteStmt(stmt *pg_query.DeleteStmt) bool 
 		}
 	}
 
-	if t.transformReturningList(stmt.ReturningList) {
+	if t.transformReturningList(stmt.GetReturningClause().GetExprs()) {
 		changed = true
 	}
 

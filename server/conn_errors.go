@@ -132,6 +132,10 @@ func classifyErrorCode(err error) string {
 	if isDuckLakeTransactionConflict(err) {
 		return "40001" // serialization_failure — client should retry
 	}
+	// A parser rejection, in process or relayed by a worker over Flight.
+	if code, ok := parserRejectionSQLState(err); ok {
+		return code
+	}
 
 	// Workers reach the control plane over Arrow Flight SQL, so DuckDB errors
 	// arrive wrapped as "flight execute update: rpc error: code = X desc = <msg>".
@@ -318,6 +322,12 @@ var userErrorSQLSTATEClasses = map[string]struct{}{
 }
 
 func isUserQueryErrorCode(code string) bool {
+	// statement_too_complex: the statement nests deeper than the parser
+	// accepts. Only this code; the rest of class 54 (program limits) and
+	// class 53 (resources) stay system errors.
+	if code == "54001" {
+		return true
+	}
 	if len(code) < 2 {
 		return false
 	}

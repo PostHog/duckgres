@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
 )
 
 func TestOnConflictTransform_Name(t *testing.T) {
@@ -34,7 +34,7 @@ func TestOnConflictTransform_NonDuckLakeMode(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tree, err := pg_query.Parse(tt.input)
+			tree, err := pg_query.Parse(tt.input, pg_query.ParseDefault)
 			if err != nil {
 				t.Fatalf("Parse error: %v", err)
 			}
@@ -144,7 +144,7 @@ func TestOnConflictTransform_DuckLakeMode_DoUpdate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tree, err := pg_query.Parse(tt.input)
+			tree, err := pg_query.Parse(tt.input, pg_query.ParseDefault)
 			if err != nil {
 				t.Fatalf("Parse error: %v", err)
 			}
@@ -225,7 +225,7 @@ func TestOnConflictTransform_DuckLakeMode_DoNothing(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tree, err := pg_query.Parse(tt.input)
+			tree, err := pg_query.Parse(tt.input, pg_query.ParseDefault)
 			if err != nil {
 				t.Fatalf("Parse error: %v", err)
 			}
@@ -287,7 +287,7 @@ func TestOnConflictTransform_NoTransformCases(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tree, err := pg_query.Parse(tt.input)
+			tree, err := pg_query.Parse(tt.input, pg_query.ParseDefault)
 			if err != nil {
 				t.Fatalf("Parse error: %v", err)
 			}
@@ -332,7 +332,7 @@ func TestOnConflictTransform_PreservesTableName(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tree, err := pg_query.Parse(tt.input)
+			tree, err := pg_query.Parse(tt.input, pg_query.ParseDefault)
 			if err != nil {
 				t.Fatalf("Parse error: %v", err)
 			}
@@ -361,7 +361,7 @@ func TestOnConflictTransform_MergeWhenClauses(t *testing.T) {
 
 	t.Run("DO UPDATE has both WHEN clauses", func(t *testing.T) {
 		input := "INSERT INTO users (id, name) VALUES (1, 'test') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name"
-		tree, err := pg_query.Parse(input)
+		tree, err := pg_query.Parse(input, pg_query.ParseDefault)
 		if err != nil {
 			t.Fatalf("Parse error: %v", err)
 		}
@@ -404,7 +404,7 @@ func TestOnConflictTransform_MergeWhenClauses(t *testing.T) {
 
 	t.Run("DO NOTHING has only NOT MATCHED clause", func(t *testing.T) {
 		input := "INSERT INTO users (id, name) VALUES (1, 'test') ON CONFLICT (id) DO NOTHING"
-		tree, err := pg_query.Parse(input)
+		tree, err := pg_query.Parse(input, pg_query.ParseDefault)
 		if err != nil {
 			t.Fatalf("Parse error: %v", err)
 		}
@@ -442,7 +442,7 @@ func TestOnConflictTransform_SourceSubquery(t *testing.T) {
 
 	t.Run("single row creates simple SELECT", func(t *testing.T) {
 		input := "INSERT INTO users (id, name) VALUES (1, 'test') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name"
-		tree, err := pg_query.Parse(input)
+		tree, err := pg_query.Parse(input, pg_query.ParseDefault)
 		if err != nil {
 			t.Fatalf("Parse error: %v", err)
 		}
@@ -466,7 +466,7 @@ func TestOnConflictTransform_SourceSubquery(t *testing.T) {
 
 	t.Run("multiple rows creates UNION ALL", func(t *testing.T) {
 		input := "INSERT INTO users (id, name) VALUES (1, 'first'), (2, 'second') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name"
-		tree, err := pg_query.Parse(input)
+		tree, err := pg_query.Parse(input, pg_query.ParseDefault)
 		if err != nil {
 			t.Fatalf("Parse error: %v", err)
 		}
@@ -486,7 +486,7 @@ func TestOnConflictTransform_SourceSubquery(t *testing.T) {
 
 	t.Run("three rows creates nested UNION ALL", func(t *testing.T) {
 		input := "INSERT INTO users (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name"
-		tree, err := pg_query.Parse(input)
+		tree, err := pg_query.Parse(input, pg_query.ParseDefault)
 		if err != nil {
 			t.Fatalf("Parse error: %v", err)
 		}
@@ -512,7 +512,7 @@ func TestOnConflictTransform_JoinCondition(t *testing.T) {
 
 	t.Run("single column join", func(t *testing.T) {
 		input := "INSERT INTO users (id, name) VALUES (1, 'test') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name"
-		tree, err := pg_query.Parse(input)
+		tree, err := pg_query.Parse(input, pg_query.ParseDefault)
 		if err != nil {
 			t.Fatalf("Parse error: %v", err)
 		}
@@ -536,7 +536,7 @@ func TestOnConflictTransform_JoinCondition(t *testing.T) {
 
 	t.Run("two column join", func(t *testing.T) {
 		input := "INSERT INTO events (org_id, event_id, data) VALUES (1, 100, 'x') ON CONFLICT (org_id, event_id) DO UPDATE SET data = EXCLUDED.data"
-		tree, err := pg_query.Parse(input)
+		tree, err := pg_query.Parse(input, pg_query.ParseDefault)
 		if err != nil {
 			t.Fatalf("Parse error: %v", err)
 		}
@@ -562,7 +562,7 @@ func TestOnConflictTransform_JoinCondition(t *testing.T) {
 
 	t.Run("three column join", func(t *testing.T) {
 		input := "INSERT INTO data (a, b, c, val) VALUES (1, 2, 3, 'x') ON CONFLICT (a, b, c) DO UPDATE SET val = EXCLUDED.val"
-		tree, err := pg_query.Parse(input)
+		tree, err := pg_query.Parse(input, pg_query.ParseDefault)
 		if err != nil {
 			t.Fatalf("Parse error: %v", err)
 		}
@@ -587,7 +587,7 @@ func TestOnConflictTransform_ExcludedAlias(t *testing.T) {
 	tr := NewOnConflictTransformWithConfig(true)
 
 	input := "INSERT INTO users (id, name, email) VALUES (1, 'test', 'test@example.com') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, email = EXCLUDED.email"
-	tree, err := pg_query.Parse(input)
+	tree, err := pg_query.Parse(input, pg_query.ParseDefault)
 	if err != nil {
 		t.Fatalf("Parse error: %v", err)
 	}
@@ -623,7 +623,7 @@ func TestOnConflictTransform_InsertClauseValues(t *testing.T) {
 	tr := NewOnConflictTransformWithConfig(true)
 
 	input := "INSERT INTO users (id, name, email) VALUES (1, 'test', 'test@example.com') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name"
-	tree, err := pg_query.Parse(input)
+	tree, err := pg_query.Parse(input, pg_query.ParseDefault)
 	if err != nil {
 		t.Fatalf("Parse error: %v", err)
 	}
@@ -679,7 +679,7 @@ func TestOnConflictTransform_DataTypes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tree, err := pg_query.Parse(tt.input)
+			tree, err := pg_query.Parse(tt.input, pg_query.ParseDefault)
 			if err != nil {
 				t.Fatalf("Parse error: %v", err)
 			}
@@ -713,7 +713,7 @@ func TestOnConflictTransform_FivetranPattern(t *testing.T) {
 			"currency" = "excluded"."currency",
 			"_fivetran_synced" = "excluded"."_fivetran_synced"`
 
-	tree, err := pg_query.Parse(input)
+	tree, err := pg_query.Parse(input, pg_query.ParseDefault)
 	if err != nil {
 		t.Fatalf("Parse error: %v", err)
 	}
@@ -767,7 +767,7 @@ func TestOnConflictTransform_InsertSelectDoNothing(t *testing.T) {
 
 	input := `INSERT INTO target (id, data) SELECT id, data FROM source ON CONFLICT (id) DO NOTHING`
 
-	tree, err := pg_query.Parse(input)
+	tree, err := pg_query.Parse(input, pg_query.ParseDefault)
 	if err != nil {
 		t.Fatalf("Parse error: %v", err)
 	}

@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
 	"github.com/posthog/duckgres/transpiler/backend"
 )
 
@@ -15,7 +15,7 @@ func lakeDDLPolicy() backend.DDLPolicy {
 
 func runDDL(t *testing.T, policy backend.DDLPolicy, sql string) (*Result, string) {
 	t.Helper()
-	tree, err := pg_query.Parse(sql)
+	tree, err := pg_query.Parse(sql, pg_query.ParseDefault)
 	if err != nil {
 		t.Fatalf("Parse(%q) error: %v", sql, err)
 	}

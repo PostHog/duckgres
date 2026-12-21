@@ -17,8 +17,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
 	"github.com/posthog/duckgres/internal/analytics"
+	"github.com/posthog/duckgres/internal/pgparse"
 	"github.com/posthog/duckgres/server/auth"
 	"github.com/posthog/duckgres/server/observe"
 	"github.com/posthog/duckgres/server/sessionmeta"
@@ -1480,19 +1481,19 @@ func (c *clientConn) handleQuery(body []byte) (retErr error) {
 		return nil
 	}
 	if err := CheckBlockedFunctionsAllowing(query, c.federatedCatalogs()); err != nil {
-		c.sendError("ERROR", "42501", err.Error())
+		c.sendError("ERROR", errorCodeOr(err, "42501"), err.Error())
 		_ = c.writeReadyForQuery(c.txStatus)
 		_ = c.flushWriter()
 		return nil
 	}
 	if err := c.queryAccessPolicy.Authorize(query); err != nil {
-		c.sendError("ERROR", "42501", err.Error())
+		c.sendError("ERROR", errorCodeOr(err, "42501"), err.Error())
 		_ = c.writeReadyForQuery(c.txStatus)
 		_ = c.flushWriter()
 		return nil
 	}
 	if err := c.checkClientHTTPProxyOverride(query); err != nil {
-		c.sendError("ERROR", "42501", err.Error())
+		c.sendError("ERROR", errorCodeOr(err, "42501"), err.Error())
 		_ = c.writeReadyForQuery(c.txStatus)
 		_ = c.flushWriter()
 		return nil
@@ -1542,7 +1543,13 @@ func (c *clientConn) handleQuery(body []byte) (retErr error) {
 	// or transpilation. DuckDB doesn't support these natively, so cursor
 	// emulation is needed for all users including passthrough.
 	{
-		tree, parseErr := pg_query.Parse(query)
+		tree, parseErr := pgparse.Parse(query)
+		if code, msg, ok := parserRejection(parseErr); ok {
+			c.sendError("ERROR", code, msg)
+			_ = c.writeReadyForQuery(c.txStatus)
+			_ = c.flushWriter()
+			return nil
+		}
 		if parseErr == nil && len(tree.Stmts) == 1 {
 			switch s := tree.Stmts[0].Stmt.Node.(type) {
 			case *pg_query.Node_DeclareCursorStmt:
@@ -1641,7 +1648,13 @@ func (c *clientConn) handleQuery(body []byte) (retErr error) {
 	// Check for multi-statement query (PostgreSQL simple query protocol supports
 	// multiple semicolon-separated statements in a single Q message).
 	// Each statement gets its own results, with a single ReadyForQuery at the end.
-	tree, parseErr := pg_query.Parse(query)
+	tree, parseErr := pgparse.Parse(query)
+	if code, msg, ok := parserRejection(parseErr); ok {
+		c.sendError("ERROR", code, msg)
+		_ = c.writeReadyForQuery(c.txStatus)
+		_ = c.flushWriter()
+		return nil
+	}
 	if parseErr == nil && len(tree.Stmts) > 1 {
 		return c.handleMultiStatementQuery(query)
 	}
@@ -1653,14 +1666,15 @@ func (c *clientConn) handleQuery(body []byte) (retErr error) {
 	transpileSpan.End()
 	if err != nil {
 		// Transform error - send error to client
-		c.sendError("ERROR", "42601", fmt.Sprintf("syntax error: %v", err))
+		code, msg := errorResponseFor(err, "42601", fmt.Sprintf("syntax error: %v", err))
+		c.sendError("ERROR", code, msg)
 		_ = c.writeReadyForQuery(c.txStatus)
 		_ = c.flushWriter()
 		return nil
 	}
 	// Recheck after transpiling, which decodes U& escapes.
 	if err := c.checkClientHTTPProxyOverride(result.SQL); err != nil {
-		c.sendError("ERROR", "42501", err.Error())
+		c.sendError("ERROR", errorCodeOr(err, "42501"), err.Error())
 		_ = c.writeReadyForQuery(c.txStatus)
 		_ = c.flushWriter()
 		return nil

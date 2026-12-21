@@ -6,7 +6,7 @@ import (
 	"log/slog"
 	"strings"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	"github.com/posthog/duckgres/internal/pgparse"
 
 	"github.com/posthog/duckgres/server/usersecrets"
 )
@@ -44,7 +44,7 @@ type federationSecretCandidate struct {
 // at most one per secret name. The Postgres lexer splits the batch. DuckDB's
 // lexer derives from it, so text inside a literal never counts as a statement.
 func federationSecretCandidates(query string) []federationSecretCandidate {
-	segments, err := pg_query.SplitWithScanner(query, true)
+	segments, err := pgparse.SplitWithScanner(query, true)
 	if err != nil {
 		return nil
 	}

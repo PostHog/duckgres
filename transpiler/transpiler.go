@@ -6,7 +6,8 @@ import (
 	"strconv"
 	"strings"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
+	"github.com/posthog/duckgres/internal/pgparse"
 	"github.com/posthog/duckgres/transpiler/backend"
 	"github.com/posthog/duckgres/transpiler/transform"
 )
@@ -231,7 +232,11 @@ func (t *Transpiler) transpileWithFlags(sql string, flags TransformFlags) (*Resu
 	parseSQL, longIdents := protectLongIdentifiers(sql)
 
 	// Parse the SQL into an AST
-	tree, err := pg_query.Parse(parseSQL)
+	tree, err := pgparse.Parse(parseSQL)
+	if pgparse.IsTerminal(err) {
+		// Too complex for the parser: refused outright, never handed to DuckDB.
+		return nil, err
+	}
 	if err != nil {
 		// PostgreSQL parsing failed - signal that we should try native DuckDB execution
 		// Count parameters using regex since we can't use the AST
@@ -327,7 +332,7 @@ func (t *Transpiler) transpileWithFlags(sql string, flags TransformFlags) (*Resu
 	}
 
 	// Deparse the modified AST back to SQL
-	deparsed, err := pg_query.Deparse(tree)
+	deparsed, err := pgparse.Deparse(tree)
 	if err != nil {
 		return nil, err
 	}
@@ -813,7 +818,7 @@ func CountParameters(sql string) (int, error) {
 		return 0, nil
 	}
 
-	tree, err := pg_query.Parse(sql)
+	tree, err := pgparse.Parse(sql)
 	if err != nil {
 		return 0, err
 	}
@@ -1056,71 +1061,85 @@ func stripPgCatalogFromTypeName(tn *pg_query.TypeName) {
 // to ALTER VIEW RENAME. This is used to retry failed ALTER TABLE commands
 // when DuckDB reports that the target is a view, not a table.
 // Returns the transformed SQL and true if successful, or the original SQL
-// and false if the input is not an ALTER TABLE RENAME statement.
-func ConvertAlterTableToAlterView(sql string) (string, bool) {
-	tree, err := pg_query.Parse(sql)
+// and false if the input is not an ALTER TABLE RENAME statement. A parser
+// rejection (pgparse.IsTerminal) is returned as the error.
+func ConvertAlterTableToAlterView(sql string) (string, bool, error) {
+	tree, err := pgparse.Parse(sql)
+	if pgparse.IsTerminal(err) {
+		return sql, false, err
+	}
 	if err != nil || len(tree.Stmts) == 0 {
-		return sql, false
+		return sql, false, nil
 	}
 
 	stmt := tree.Stmts[0].Stmt
 	if stmt == nil {
-		return sql, false
+		return sql, false, nil
 	}
 
 	renameStmt, ok := stmt.Node.(*pg_query.Node_RenameStmt)
 	if !ok || renameStmt.RenameStmt == nil {
-		return sql, false
+		return sql, false, nil
 	}
 
 	// Only transform if it's an ALTER TABLE RENAME (renameType == OBJECT_TABLE)
 	if renameStmt.RenameStmt.RenameType != pg_query.ObjectType_OBJECT_TABLE {
-		return sql, false
+		return sql, false, nil
 	}
 
 	// Change to ALTER VIEW
 	renameStmt.RenameStmt.RenameType = pg_query.ObjectType_OBJECT_VIEW
 	renameStmt.RenameStmt.RelationType = pg_query.ObjectType_OBJECT_VIEW
 
-	result, err := pg_query.Deparse(tree)
-	if err != nil {
-		return sql, false
+	result, err := pgparse.Deparse(tree)
+	if pgparse.IsTerminal(err) {
+		return sql, false, err
 	}
-	return result, true
+	if err != nil {
+		return sql, false, nil
+	}
+	return result, true, nil
 }
 
 // ConvertDropTableToDropView transforms a DROP TABLE [IF EXISTS] statement
 // to DROP VIEW [IF EXISTS]. This is used to retry failed DROP TABLE commands
 // when DuckDB reports that the target is a view, not a table.
 // Returns the transformed SQL and true if successful, or the original SQL
-// and false if the input is not a DROP TABLE statement.
-func ConvertDropTableToDropView(sql string) (string, bool) {
-	tree, err := pg_query.Parse(sql)
+// and false if the input is not a DROP TABLE statement. A parser rejection
+// (pgparse.IsTerminal) is returned as the error.
+func ConvertDropTableToDropView(sql string) (string, bool, error) {
+	tree, err := pgparse.Parse(sql)
+	if pgparse.IsTerminal(err) {
+		return sql, false, err
+	}
 	if err != nil || len(tree.Stmts) == 0 {
-		return sql, false
+		return sql, false, nil
 	}
 
 	stmt := tree.Stmts[0].Stmt
 	if stmt == nil {
-		return sql, false
+		return sql, false, nil
 	}
 
 	dropStmt, ok := stmt.Node.(*pg_query.Node_DropStmt)
 	if !ok || dropStmt.DropStmt == nil {
-		return sql, false
+		return sql, false, nil
 	}
 
 	// Only transform if it's a DROP TABLE
 	if dropStmt.DropStmt.RemoveType != pg_query.ObjectType_OBJECT_TABLE {
-		return sql, false
+		return sql, false, nil
 	}
 
 	// Change to DROP VIEW
 	dropStmt.DropStmt.RemoveType = pg_query.ObjectType_OBJECT_VIEW
 
-	result, err := pg_query.Deparse(tree)
-	if err != nil {
-		return sql, false
+	result, err := pgparse.Deparse(tree)
+	if pgparse.IsTerminal(err) {
+		return sql, false, err
 	}
-	return result, true
+	if err != nil {
+		return sql, false, nil
+	}
+	return result, true, nil
 }

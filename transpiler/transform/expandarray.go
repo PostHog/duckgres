@@ -4,7 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
+	"github.com/posthog/duckgres/internal/pgparse"
 )
 
 // ExpandArrayTransform handles PostgreSQL's _pg_expandarray function.
@@ -19,6 +20,9 @@ import (
 //   LATERAL (SELECT unnest(arr) AS x, generate_subscripts(arr, 1) AS n) AS _pg_exp_N
 type ExpandArrayTransform struct {
 	lateralCounter int
+	// err is the first parser rejection (pgparse.IsTerminal) met while
+	// deparsing or re-parsing an array expression; Transform returns it.
+	err error
 }
 
 func NewExpandArrayTransform() *ExpandArrayTransform {
@@ -32,6 +36,7 @@ func (t *ExpandArrayTransform) Name() string {
 func (t *ExpandArrayTransform) Transform(tree *pg_query.ParseResult, result *Result) (bool, error) {
 	changed := false
 	t.lateralCounter = 0
+	t.err = nil
 
 	for _, stmt := range tree.Stmts {
 		if stmt.Stmt == nil {
@@ -45,7 +50,18 @@ func (t *ExpandArrayTransform) Transform(tree *pg_query.ParseResult, result *Res
 		}
 	}
 
+	if t.err != nil {
+		return false, t.err
+	}
 	return changed, nil
+}
+
+// noteParserRejection keeps the first parser rejection for Transform to
+// return; other errors keep their historical best-effort handling.
+func (t *ExpandArrayTransform) noteParserRejection(err error) {
+	if t.err == nil && pgparse.IsTerminal(err) {
+		t.err = err
+	}
 }
 
 func (t *ExpandArrayTransform) transformSelectStmt(stmt *pg_query.SelectStmt) bool {
@@ -500,8 +516,9 @@ func (t *ExpandArrayTransform) deparseNode(node *pg_query.Node) string {
 		},
 	}
 
-	sql, err := pg_query.Deparse(tree)
+	sql, err := pgparse.Deparse(tree)
 	if err != nil {
+		t.noteParserRejection(err)
 		return ""
 	}
 
@@ -520,8 +537,9 @@ func (t *ExpandArrayTransform) createLateralJoin(alias string, arrayExpr string)
 	// Build the LATERAL subquery SQL and parse it
 	lateralSQL := fmt.Sprintf("SELECT * FROM (SELECT unnest(%s) AS x, generate_subscripts(%s, 1) AS n) AS %s", arrayExpr, arrayExpr, alias)
 
-	tree, err := pg_query.Parse(lateralSQL)
+	tree, err := pgparse.Parse(lateralSQL)
 	if err != nil {
+		t.noteParserRejection(err)
 		return nil
 	}
 

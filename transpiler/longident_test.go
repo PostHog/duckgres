@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	pg_query "github.com/pganalyze/pg_query_go/v6"
+	pg_query "github.com/pganalyze/pg_query_go/v18"
 )
 
 // longName is 65 bytes - the exact production case that triggered the bug:
@@ -22,7 +22,7 @@ func init() {
 func roundTrip(t *testing.T, sql string) string {
 	t.Helper()
 	protected, repls := protectLongIdentifiers(sql)
-	tree, err := pg_query.Parse(protected)
+	tree, err := pg_query.Parse(protected, pg_query.ParseDefault)
 	if err != nil {
 		t.Fatalf("parse %q: %v", protected, err)
 	}
@@ -195,7 +195,7 @@ func TestWritableCTELongNameProducesValidSQL(t *testing.T) {
 		t.Fatalf("expected a multi-statement rewrite; got SQL: %s", res.SQL)
 	}
 	for i, s := range res.Statements {
-		if _, perr := pg_query.Parse(s); perr != nil {
+		if _, perr := pg_query.Parse(s, pg_query.ParseDefault); perr != nil {
 			t.Errorf("statement %d is invalid SQL: %v\n  %s", i, perr, s)
 		}
 	}
