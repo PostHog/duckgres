@@ -623,8 +623,11 @@ func (c *clientConn) executeSingleStatement(query string) (errSent bool, fatalEr
 					transpiledSQL = innerSQL
 				}
 			}
-			c.closeCursor(s.DeclareCursorStmt.Portalname)
-			c.cursors[s.DeclareCursorStmt.Portalname] = &cursorState{query: transpiledSQL}
+			if err := c.storeCursor(s.DeclareCursorStmt.Portalname, &cursorState{query: transpiledSQL}); err != nil {
+				c.sendProtocolLimitError(err)
+				c.setTxError()
+				return true, nil
+			}
 			_ = c.writeCommandComplete("DECLARE CURSOR")
 			return false, nil
 
@@ -640,11 +643,8 @@ func (c *clientConn) executeSingleStatement(query string) (errSent bool, fatalEr
 			}
 			if cursor.rows == nil {
 				if err := c.openCursor(cursor); err != nil {
-					if c.isCallerCancellation(err) {
-						c.sendError("ERROR", "57014", c.cancellationMessage(err))
-					} else {
-						c.sendError("ERROR", "42000", err.Error())
-					}
+					errCode, errMsg := c.cursorOpenErrorFields(err)
+					c.sendError("ERROR", errCode, errMsg)
 					c.setTxError()
 					return true, nil
 				}
@@ -665,6 +665,7 @@ func (c *clientConn) executeSingleStatement(query string) (errSent bool, fatalEr
 					_ = cursor.rows.Scan(valuePtrs...)
 					moveCount++
 				}
+				c.finishCursorRead(cursor, moveCount, howMany)
 				_ = c.writeCommandComplete(fmt.Sprintf("MOVE %d", moveCount))
 				return false, nil
 			}
@@ -697,6 +698,7 @@ func (c *clientConn) executeSingleStatement(query string) (errSent bool, fatalEr
 				c.setTxError()
 				return true, nil
 			}
+			c.finishCursorRead(cursor, rowCount, howMany)
 			_ = c.writeCommandComplete(fmt.Sprintf("FETCH %d", rowCount))
 			return false, nil
 

@@ -43,6 +43,7 @@ const (
 	workerOperationCopyFromStdinNative   workerStatementOperation = "copy_from_stdin_native"
 	workerOperationCopyFromStdinStream   workerStatementOperation = "copy_from_stdin_stream"
 	workerOperationCopyFallbackBatch     workerStatementOperation = "copy_fallback_batch"
+	workerOperationCopyFallbackTx        workerStatementOperation = "copy_fallback_transaction"
 )
 
 // workerStatement describes one physical statement. query is set only for

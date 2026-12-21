@@ -65,6 +65,8 @@ func fieldNameToFlagName(name string) string {
 		{"IdleTimeout", "idle-timeout"},
 		{"SessionInitTimeout", "session-init-timeout"},
 		{"StatementTimeout", "statement-timeout"},
+		{"ProtocolMemoryBudget", "protocol-memory-budget"},
+		{"MaxWireMessageSize", "max-wire-message-size"},
 		{"MemoryLimit", "memory-limit"},
 		{"MemoryBudget", "memory-budget"},
 		{"MemoryRebalance", "memory-rebalance"},

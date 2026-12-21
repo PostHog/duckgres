@@ -465,6 +465,8 @@ Run with config file:
 | `DUCKGRES_PROCESS_ISOLATION` | Enable process isolation (`1` or `true`) | `false` |
 | `DUCKGRES_PROCESS_RETIRE_ON_SESSION_END` | Retire a process worker immediately after its last session ends instead of keeping it warm for reuse | `false` |
 | `DUCKGRES_IDLE_TIMEOUT` | Connection idle timeout (e.g., `30m`, `1h`, `-1` to disable) | `24h` standalone, `5m` control-plane |
+| `DUCKGRES_PROTOCOL_MEMORY_BUDGET` | Memory the wire protocol layer may hold across all clients of a process: message bodies, prepared statements, portals, cursors and COPY fallback buffers. One organization may use half. Refusals are SQLSTATE `53200` | `128MiB` |
+| `DUCKGRES_MAX_WIRE_MESSAGE_SIZE` | Largest Query/Parse/Bind message; larger ones fail with SQLSTATE `54000` and the connection stays usable. Clamped to half the protocol memory budget | `32MiB` |
 | `DUCKGRES_CLIENT_IDLE_TIMEOUT_MAX` | Maximum client-requested `duckgres.idle_timeout`; unset disables client overrides | disabled |
 | `DUCKGRES_SESSION_INIT_TIMEOUT` | Session startup metadata initialization and catalog probe timeout | `60s` |
 | `DUCKGRES_WORKER_QUEUE_TIMEOUT` | Max time to wait for worker acquisition and per-org/per-user vCPU resource admission; the managed K8s queue TTL uses this value | `60s` |
@@ -718,6 +720,10 @@ Options:
   -idle-timeout string     Connection idle timeout (e.g., '30m', '1h', '-1' to disable)
   -statement-timeout string
                           Cancel any single statement running longer than this (e.g., '60m'); empty/'0' = unbounded
+  -protocol-memory-budget string
+                          Memory the wire protocol layer may hold for all clients of this process (e.g., '128MiB'); one organization may use half. Default 128MiB
+  -max-wire-message-size string
+                          Largest Query/Parse/Bind message a client may send (e.g., '32MiB'); larger messages fail with SQLSTATE 54000. Default 32MiB
   -mode string             Run mode: standalone (default), control-plane, duckdb-service, or reshard-runner
   -process-min-workers int Pre-warm process worker count at startup (control-plane mode, default 0)
   -process-max-workers int Max process workers, 0=auto-derived (control-plane mode)

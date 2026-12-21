@@ -52,16 +52,17 @@ func (c *clientConn) handleParse(body []byte) {
 		c.observeExtendedParseQueryError(errorCodeOr(err, "42501"), err.Error())
 		return
 	}
-	// Read number of parameter types
-	var numParamTypes int16
-	if err := binary.Read(reader, binary.BigEndian, &numParamTypes); err != nil {
+	// Read number of parameter types (an unsigned 16-bit count; each type
+	// OID takes 4 bytes of the remaining body, checked before allocating).
+	var numParamTypes uint16
+	if err := binary.Read(reader, binary.BigEndian, &numParamTypes); err != nil || int(numParamTypes)*4 > reader.Len() {
 		c.sendError("ERROR", "08P01", "invalid Parse message")
 		return
 	}
 
 	// Read parameter type OIDs
 	paramTypes := make([]int32, numParamTypes)
-	for i := int16(0); i < numParamTypes; i++ {
+	for i := range paramTypes {
 		if err := binary.Read(reader, binary.BigEndian, &paramTypes[i]); err != nil {
 			c.sendError("ERROR", "08P01", "invalid Parse message")
 			return
@@ -101,14 +102,15 @@ func (c *clientConn) handleParse(body []byte) {
 					transpiledSQL = innerResult.SQL
 				}
 			}
-			delete(c.stmts, stmtName)
-			c.stmts[stmtName] = &preparedStmt{
+			if !c.publishPreparedStmt(stmtName, &preparedStmt{
 				query:          query,
 				convertedQuery: query,
 				cursorOp:       cursorOpDeclare,
 				cursorName:     s.DeclareCursorStmt.Portalname,
 				cursorQuery:    transpiledSQL,
 				pinsWorker:     pinsWorker,
+			}) {
+				return
 			}
 			_ = wire.WriteParseComplete(c.writer)
 			return
@@ -118,8 +120,7 @@ func (c *clientConn) handleParse(body []byte) {
 				c.observeExtendedParseQueryError("0A000", "cursor can only scan forward")
 				return
 			}
-			delete(c.stmts, stmtName)
-			c.stmts[stmtName] = &preparedStmt{
+			if !c.publishPreparedStmt(stmtName, &preparedStmt{
 				query:          query,
 				convertedQuery: query,
 				cursorOp:       cursorOpFetch,
@@ -127,18 +128,21 @@ func (c *clientConn) handleParse(body []byte) {
 				fetchCount:     s.FetchStmt.HowMany,
 				cursorIsMove:   s.FetchStmt.Ismove,
 				pinsWorker:     pinsWorker,
+			}) {
+				return
 			}
 			_ = wire.WriteParseComplete(c.writer)
 			return
 
 		case *pg_query.Node_ClosePortalStmt:
-			delete(c.stmts, stmtName)
-			c.stmts[stmtName] = &preparedStmt{
+			if !c.publishPreparedStmt(stmtName, &preparedStmt{
 				query:          query,
 				convertedQuery: query,
 				cursorOp:       cursorOpClose,
 				cursorName:     s.ClosePortalStmt.Portalname,
 				pinsWorker:     pinsWorker,
+			}) {
+				return
 			}
 			_ = wire.WriteParseComplete(c.writer)
 			return
@@ -148,7 +152,6 @@ func (c *clientConn) handleParse(body []byte) {
 	// Intercept pg_cursors queries (e.g. psycopg's "SELECT 1 FROM pg_cursors WHERE name = $1").
 	// DuckDB doesn't have this system view; return synthetic results from cursor emulation state.
 	if cursorName, parameterized, ok := matchPgCursorsQuery(query); ok {
-		delete(c.stmts, stmtName)
 		ps := &preparedStmt{
 			query:          query,
 			convertedQuery: query,
@@ -160,19 +163,22 @@ func (c *clientConn) handleParse(body []byte) {
 			ps.numParams = 1
 			ps.paramTypes = []int32{25} // text OID
 		}
-		c.stmts[stmtName] = ps
+		if !c.publishPreparedStmt(stmtName, ps) {
+			return
+		}
 		_ = wire.WriteParseComplete(c.writer)
 		return
 	}
 
 	// Intercept pg_stat_activity queries. Return synthetic results from the connection registry.
 	if matchPgStatActivityQuery(query) {
-		delete(c.stmts, stmtName)
-		c.stmts[stmtName] = &preparedStmt{
+		if !c.publishPreparedStmt(stmtName, &preparedStmt{
 			query:          query,
 			convertedQuery: query,
 			cursorOp:       cursorOpPgStatActivity,
 			pinsWorker:     pinsWorker,
+		}) {
+			return
 		}
 		_ = wire.WriteParseComplete(c.writer)
 		return
@@ -182,14 +188,15 @@ func (c *clientConn) handleParse(body []byte) {
 	if c.passthrough {
 		// Count $N parameters with a simple regex (pg_query.Parse may fail on DuckDB-native SQL)
 		paramCount := countDollarParams(query)
-		delete(c.stmts, stmtName)
-		c.stmts[stmtName] = &preparedStmt{
+		if !c.publishPreparedStmt(stmtName, &preparedStmt{
 			query:           query,
 			transpiledQuery: query, // No transpilation or execution rewrite
 			convertedQuery:  query,
 			paramTypes:      paramTypes,
 			numParams:       paramCount,
 			pinsWorker:      pinsWorker,
+		}) {
+			return
 		}
 		_ = wire.WriteParseComplete(c.writer)
 		return
@@ -232,10 +239,8 @@ func (c *clientConn) handleParse(body []byte) {
 		c.logger().Debug("Fallback to native DuckDB: query not valid PostgreSQL but valid DuckDB.", "query", usersecrets.RedactForLog(query))
 	}
 
-	// Close existing statement with same name
-	delete(c.stmts, stmtName)
-
-	c.stmts[stmtName] = &preparedStmt{
+	// Replace any existing statement with the same name
+	if !c.publishPreparedStmt(stmtName, &preparedStmt{
 		query:             query,                            // Keep original for logging and Describe
 		transpiledQuery:   result.SQL,                       // Before direct execution rewrites
 		convertedQuery:    c.rewriteDirectQuery(result.SQL), // Transpiled SQL for execution
@@ -253,6 +258,8 @@ func (c *clientConn) handleParse(body []byte) {
 		statements:        result.Statements,        // Multi-statement rewrite (writable CTE)
 		cleanupStatements: result.CleanupStatements, // Cleanup statements
 		pinsWorker:        pinsWorker,               // Exploratory tier: escalate before Describe/Execute
+	}) {
+		return
 	}
 
 	c.logger().Debug("Prepared statement.", "name", stmtName, "query", usersecrets.RedactForLog(query))
@@ -313,6 +320,9 @@ func (c *clientConn) handleDescribe(body []byte) {
 			}
 			// FETCH returns rows — look up cursor to get schema
 			cols, colTypes, err := c.getCursorSchema(ps.cursorName)
+			if c.reportCursorAdmissionError(err) {
+				return
+			}
 			if err != nil || len(cols) == 0 {
 				_ = wire.WriteNoData(c.writer)
 				return
@@ -466,6 +476,9 @@ func (c *clientConn) handleDescribe(body []byte) {
 			// with the cursor name after DECLARE. Check c.cursors as fallback.
 			if _, cursorOk := c.cursors[name]; cursorOk {
 				cols, colTypes, err := c.getCursorSchema(name)
+				if c.reportCursorAdmissionError(err) {
+					return
+				}
 				if err != nil {
 					c.logger().Debug("Describe cursor-as-portal failed to open.", "cursor", name, "error", err)
 					_ = wire.WriteNoData(c.writer)
@@ -490,6 +503,9 @@ func (c *clientConn) handleDescribe(body []byte) {
 				return
 			}
 			cols, colTypes, err := c.getCursorSchema(p.stmt.cursorName)
+			if c.reportCursorAdmissionError(err) {
+				return
+			}
 			if err != nil || len(cols) == 0 {
 				_ = wire.WriteNoData(c.writer)
 				return
@@ -1170,8 +1186,7 @@ func (c *clientConn) handleExecute(body []byte) {
 		// again. CommandComplete here would silently truncate the result set
 		// to the client's page size (the Hex 1024-row bug). The query log
 		// entry is written by the leg that completes the portal.
-		keepRowsOpen = true
-		p.exec = &portalExec{
+		exec := &portalExec{
 			rows:            activeRows,
 			cols:            cols,
 			typeOIDs:        typeOIDs,
@@ -1182,6 +1197,20 @@ func (c *clientConn) handleExecute(body []byte) {
 			start:           start,
 			finishProfiling: finishProfiling,
 		}
+		if err := c.suspendPortalExec(p, exec); err != nil {
+			// The execution state does not fit the session's protocol
+			// memory, so the portal cannot be suspended: end the execution
+			// with the refusal. p.exec stays nil, so the deferred cleanup
+			// releases the statement context and finishRows closes the rows.
+			queryFinalErr = err
+			errCode, errMsg := protocolLimitFields(err)
+			c.sendError("ERROR", errCode, errMsg)
+			c.setTxError()
+			finishRows()
+			c.logQuery(start, originalQuery, convertedQuery, cmdType, 0, 0, errCode, errMsg, "extended")
+			return
+		}
+		keepRowsOpen = true
 		_ = wire.WritePortalSuspended(c.writer)
 		return
 	}
@@ -1268,8 +1297,7 @@ func (c *clientConn) resumeSuspendedPortal(p *portal, maxRows int32) {
 func (c *clientConn) closeSuspendedPortals() {
 	for name, p := range c.portals {
 		if p.exec != nil {
-			p.closeExec()
-			delete(c.portals, name)
+			c.removePortal(name)
 		}
 	}
 }
@@ -1289,12 +1317,9 @@ func (c *clientConn) handleClose(body []byte) {
 
 	switch closeType {
 	case 'S':
-		delete(c.stmts, name)
+		c.removePreparedStmt(name)
 	case 'P':
-		if p, ok := c.portals[name]; ok {
-			p.closeExec()
-		}
-		delete(c.portals, name)
+		c.removePortal(name)
 	}
 
 	_ = wire.WriteCloseComplete(c.writer)
@@ -1482,17 +1507,18 @@ func (c *clientConn) handleBind(body []byte) {
 
 	// Close existing portal with same name — including the open rowset of a
 	// suspended portal being abandoned.
-	if old, ok := c.portals[portalName]; ok {
-		old.closeExec()
-		delete(c.portals, portalName)
-	}
+	c.removePortal(portalName)
 
-	c.portals[portalName] = &portal{
+	if err := c.storePortal(portalName, &portal{
 		stmt:          ps,
 		paramValues:   paramValues,
 		paramFormats:  paramFormats,
 		resultFormats: resultFormats,
 		described:     ps.described, // Inherit from statement if Describe(S) was called
+	}); err != nil {
+		c.sendProtocolLimitError(err)
+		c.setTxError()
+		return
 	}
 
 	_ = wire.WriteBindComplete(c.writer)

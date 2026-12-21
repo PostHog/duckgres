@@ -870,6 +870,10 @@ func (cp *ControlPlane) managedHostnameHint() string {
 	return strings.Join(parts, " or ")
 }
 
+// authHandshakeReadTimeout bounds the wait for the startup packet and the
+// password once TLS is established. A variable so tests can shorten it.
+var authHandshakeReadTimeout = server.AuthHandshakeReadTimeout
+
 func (cp *ControlPlane) handleConnection(conn net.Conn) {
 	remoteAddr := conn.RemoteAddr()
 	// Connection-scoped logger: grows identity attrs as they resolve
@@ -978,6 +982,13 @@ func (cp *ControlPlane) handleConnection(conn net.Conn) {
 		clog.Error("Failed to clear TLS deadline.", "error", err)
 		return
 	}
+	// The startup packet and password must arrive within the startup bound.
+	// Cleared as soon as the credentials are read, before the metadata proxy
+	// or worker acquisition (which have their own timeouts).
+	if err := tlsConn.SetReadDeadline(time.Now().Add(authHandshakeReadTimeout())); err != nil {
+		clog.Error("Failed to set startup deadline.", "error", err)
+		return
+	}
 
 	reader := bufio.NewReader(tlsConn)
 	writer := bufio.NewWriter(tlsConn)
@@ -1027,17 +1038,21 @@ func (cp *ControlPlane) handleConnection(conn net.Conn) {
 		return
 	}
 
-	// Read password response
-	msgType, body, err := server.ReadMessage(reader)
+	// Read password response (type checked before the body is read; length
+	// capped by the password-message limit)
+	body, err := server.ReadPasswordMessage(reader)
 	if err != nil {
+		if code, msg, ok := server.PasswordReadFailure(err); ok {
+			server.RecordFailedAuthAttempt(cp.rateLimiter, remoteAddr)
+			_ = server.WriteErrorResponse(writer, "FATAL", code, msg)
+			_ = writer.Flush()
+			return
+		}
 		clog.Error("Failed to read password message.", "error", err)
 		return
 	}
-
-	if msgType != 'p' {
-		server.RecordFailedAuthAttempt(cp.rateLimiter, remoteAddr)
-		_ = server.WriteErrorResponse(writer, "FATAL", "28000", "expected password message")
-		_ = writer.Flush()
+	if err := tlsConn.SetReadDeadline(time.Time{}); err != nil {
+		clog.Error("Failed to clear startup deadline.", "error", err)
 		return
 	}
 

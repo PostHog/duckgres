@@ -133,6 +133,15 @@ process_isolation: true
 # Default: 24h (24 hours). Set to "-1" to disable.
 # idle_timeout: "24h"
 
+# Wire protocol limits (optional - these are the defaults)
+# protocol_memory_budget bounds the memory the wire protocol layer holds for all
+# clients of this process (message bodies, prepared statements, portals,
+# cursors, COPY fallback buffers); one organization may use half of it.
+# max_wire_message_size is the largest Query/Parse/Bind message a client may
+# send; larger messages fail with SQLSTATE 54000 and the connection stays usable.
+# protocol_memory_budget: "128MiB"
+# max_wire_message_size: "32MiB"
+
 # Rate limiting configuration (optional - these are the defaults)
 rate_limit:
   # Max failed auth attempts before banning an IP

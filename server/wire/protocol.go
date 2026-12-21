@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -65,6 +66,159 @@ const (
 	// for large COPY data and bind parameters while bounding allocations.
 	maxMessageLength = 1 << 30
 )
+
+// Frontend message length limits. All limits count the whole message after
+// the type byte, i.e. the 4-byte length word plus the body, which is how
+// PostgreSQL itself compares a message against its limits.
+const (
+	// MaxMessageLength is the absolute framing ceiling for any message.
+	MaxMessageLength = maxMessageLength
+
+	// MaxSmallMessageLength caps frontend messages that never carry SQL or
+	// data: Close, Describe, Execute, Flush, Sync, Terminate, CopyDone and
+	// CopyFail. Same value PostgreSQL uses for these message types.
+	MaxSmallMessageLength = 10000
+
+	// MaxPasswordMessageLength caps the authentication response message.
+	MaxPasswordMessageLength = 65535
+)
+
+// FrontendMessageClass groups frontend message types by how their length is
+// bounded once a session is established.
+type FrontendMessageClass int
+
+const (
+	// FrontendMessageInvalid is a type a client may not send in the
+	// established-session message loop.
+	FrontendMessageInvalid FrontendMessageClass = iota
+	// FrontendMessageSmall is a control message capped at MaxSmallMessageLength.
+	FrontendMessageSmall
+	// FrontendMessageStatement is a message carrying SQL or parameter data
+	// (Query, Parse, Bind), bounded by the configurable message size limit.
+	FrontendMessageStatement
+	// FrontendMessageCopyData is a CopyData message. Its body can be streamed
+	// or discarded without holding the whole frame in memory.
+	FrontendMessageCopyData
+)
+
+// ClassifyFrontendMessage reports how a frontend message type is bounded.
+func ClassifyFrontendMessage(msgType byte) FrontendMessageClass {
+	switch msgType {
+	case MsgClose, MsgDescribe, MsgExecute, MsgFlush, MsgSync, MsgTerminate, MsgCopyDone, MsgCopyFail:
+		return FrontendMessageSmall
+	case MsgQuery, MsgParse, MsgBind:
+		return FrontendMessageStatement
+	case MsgCopyData:
+		return FrontendMessageCopyData
+	default:
+		return FrontendMessageInvalid
+	}
+}
+
+// FrameError reports a message whose type or length violates the framing
+// rules. The connection cannot be resynchronized after one: callers report it
+// with SQLSTATE 08P01 and close the connection.
+type FrameError struct {
+	Type   byte
+	Length int64 // message length as sent (length word + body)
+	Limit  int64 // limit that was exceeded; 0 for an invalid length or type
+	Reason string
+}
+
+func (e *FrameError) Error() string {
+	if e.Limit > 0 {
+		return fmt.Sprintf("%s: message type %q length %d exceeds limit %d", e.Reason, e.Type, e.Length, e.Limit)
+	}
+	return fmt.Sprintf("%s: message type %q length %d", e.Reason, e.Type, e.Length)
+}
+
+// MessageHeader is the type byte and body length of a regular message.
+type MessageHeader struct {
+	Type    byte
+	BodyLen int
+}
+
+// Length returns the message length as carried on the wire (length word
+// included), the value every limit is compared against.
+func (h MessageHeader) Length() int64 {
+	return int64(h.BodyLen) + 4
+}
+
+// ReadMessageHeader reads a message's type byte and length word without
+// touching the body, so a caller can decide whether to allocate, stream or
+// discard it. A clean end of stream before the first byte returns io.EOF;
+// transport errors (including read deadlines) are returned unwrapped.
+func ReadMessageHeader(r io.Reader) (MessageHeader, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return MessageHeader{}, err
+	}
+	length := int32(binary.BigEndian.Uint32(hdr[1:]))
+	if length < 4 || length > maxMessageLength {
+		return MessageHeader{}, &FrameError{Type: hdr[0], Length: int64(length), Reason: "invalid message length"}
+	}
+	return MessageHeader{Type: hdr[0], BodyLen: int(length) - 4}, nil
+}
+
+// ReadMessageBody allocates and reads a body of exactly n bytes. Callers
+// validate n against their limits first.
+func ReadMessageBody(r io.Reader, n int) ([]byte, error) {
+	body := make([]byte, n)
+	if n > 0 {
+		if _, err := io.ReadFull(r, body); err != nil {
+			return nil, fmt.Errorf("failed to read message body: %w", err)
+		}
+	}
+	return body, nil
+}
+
+// DiscardMessageBody consumes exactly n body bytes without allocating a
+// buffer for them.
+func DiscardMessageBody(r io.Reader, n int) error {
+	if n <= 0 {
+		return nil
+	}
+	if br, ok := r.(*bufio.Reader); ok {
+		discarded, err := br.Discard(n)
+		if err != nil {
+			return fmt.Errorf("failed to discard message body (%d of %d bytes): %w", discarded, n, err)
+		}
+		return nil
+	}
+	copied, err := io.CopyN(io.Discard, r, int64(n))
+	if err != nil {
+		return fmt.Errorf("failed to discard message body (%d of %d bytes): %w", copied, n, err)
+	}
+	return nil
+}
+
+// UnexpectedMessageError reports a message of the wrong type during
+// authentication. Its body has not been read.
+type UnexpectedMessageError struct {
+	Type byte
+}
+
+func (e *UnexpectedMessageError) Error() string {
+	return fmt.Sprintf("expected password message, got %q", e.Type)
+}
+
+// ReadPasswordMessage reads the client's authentication response. The type
+// is checked before any body allocation, and the message is capped at
+// MaxPasswordMessageLength. Returns *UnexpectedMessageError for another type
+// and *FrameError for an invalid or oversized length.
+func ReadPasswordMessage(r io.Reader) ([]byte, error) {
+	hdr, err := ReadMessageHeader(r)
+	if err != nil {
+		return nil, err
+	}
+	if hdr.Type != MsgPassword {
+		return nil, &UnexpectedMessageError{Type: hdr.Type}
+	}
+	if hdr.Length() > MaxPasswordMessageLength {
+		return nil, &FrameError{Type: hdr.Type, Length: hdr.Length(), Limit: MaxPasswordMessageLength, Reason: "password message too long"}
+	}
+	return ReadMessageBody(r, hdr.BodyLen)
+}
 
 // StartupMessage is the parsed initial message from a PostgreSQL client. Cancel
 // credentials intentionally live outside Params: callers log ordinary startup

@@ -594,8 +594,10 @@ func TestStatementTimeoutCursorLifetimeClassifiesAfterLaterStatement(t *testing.
 	c, out := newStmtTimeoutWireConn(t, 30*time.Millisecond)
 
 	// The cursor's rowset reports the cursor context's terminal error, the
-	// way a worker surfaces a cancelled in-flight scan.
-	cursorRows := &ctxErrRowSet{cols: []string{"c"}, colTypers: []ColumnTyper{stringColumnTyper{}}}
+	// way a worker surfaces a cancelled in-flight scan. It has one row for
+	// the first FETCH, so the cursor is not yet read to its end (an
+	// exhausted cursor releases its stream and answers zero rows).
+	cursorRows := &ctxErrRowSet{cols: []string{"c"}, colTypers: []ColumnTyper{stringColumnTyper{}}, rowsLeft: 1}
 	ex := &stmtTimeoutExecutor{rows: cursorRows}
 	c.executor = ex
 
@@ -640,19 +642,34 @@ func TestStatementTimeoutCursorLifetimeClassifiesAfterLaterStatement(t *testing.
 	}
 }
 
-// ctxErrRowSet is a RowSet with no rows whose Err() reports the terminal
-// error of the context the engine call was handed.
+// ctxErrRowSet is a RowSet with rowsLeft rows whose Err() reports the
+// terminal error of the context the engine call was handed.
 type ctxErrRowSet struct {
 	cols      []string
 	colTypers []ColumnTyper
 	ctx       context.Context
+	rowsLeft  int
+	scanned   bool
 }
 
 func (s *ctxErrRowSet) Columns() ([]string, error)          { return s.cols, nil }
 func (s *ctxErrRowSet) ColumnTypes() ([]ColumnTyper, error) { return s.colTypers, nil }
-func (s *ctxErrRowSet) Next() bool                          { return false }
-func (s *ctxErrRowSet) Scan(...any) error                   { return errors.New("no rows") }
-func (s *ctxErrRowSet) Close() error                        { return nil }
+func (s *ctxErrRowSet) Next() bool {
+	if s.rowsLeft > 0 {
+		s.rowsLeft--
+		s.scanned = true
+		return true
+	}
+	s.scanned = false
+	return false
+}
+func (s *ctxErrRowSet) Scan(...any) error {
+	if s.scanned {
+		return nil
+	}
+	return errors.New("no rows")
+}
+func (s *ctxErrRowSet) Close() error { return nil }
 func (s *ctxErrRowSet) Err() error {
 	if s.ctx == nil {
 		return nil

@@ -1,6 +1,12 @@
 package flightclient
 
-import "testing"
+import (
+	"math"
+	"math/big"
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestInterpolateArgs(t *testing.T) {
 	tests := []struct {
@@ -95,5 +101,47 @@ func TestInterpolateArgs(t *testing.T) {
 				t.Fatalf("interpolateArgs(%q, %v)\n  = %q\n want %q", tt.query, tt.args, got, tt.want)
 			}
 		})
+	}
+}
+
+// ArgLiteralSizeBound must never be below the rendered literal, for every
+// value type the COPY fallbacks hand to ExecContext.
+func TestArgLiteralSizeBoundCoversRenderedLiteral(t *testing.T) {
+	huge, _ := new(big.Int).SetString("-"+strings.Repeat("9", 400), 10)
+	values := []any{
+		nil,
+		"",
+		"plain",
+		strings.Repeat("'", 1000),
+		"it's",
+		[]byte{},
+		[]byte(strings.Repeat("\xff", 300)),
+		true,
+		false,
+		math.MinInt64,
+		int8(math.MinInt8),
+		int16(math.MinInt16),
+		int32(math.MinInt32),
+		int64(math.MinInt64),
+		float32(-math.MaxFloat32),
+		float32(math.SmallestNonzeroFloat32),
+		-math.MaxFloat64,
+		-math.SmallestNonzeroFloat64,
+		math.Inf(-1),
+		math.NaN(),
+		time.Date(2024, 2, 29, 23, 59, 59, 999999000, time.UTC),
+		time.Date(-292277022399, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(292277026596, 12, 31, 23, 59, 59, 999999000, time.UTC),
+		big.NewInt(0),
+		huge,
+		(*big.Int)(nil),
+		uint64(math.MaxUint64),
+		struct{ A string }{A: "x'y"},
+	}
+	for _, v := range values {
+		rendered := formatArgValue(v)
+		if bound := ArgLiteralSizeBound(v); bound < int64(len(rendered)) {
+			t.Errorf("ArgLiteralSizeBound(%T) = %d, below rendered length %d (%.40q)", v, bound, len(rendered), rendered)
+		}
 	}
 }

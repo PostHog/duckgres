@@ -63,7 +63,8 @@ type copyFallbackTelemetryExecutor struct {
 	columns []string
 	types   []ColumnTyper
 
-	execCalls int
+	execCalls   int
+	execQueries []string
 }
 
 func (e *copyFallbackTelemetryExecutor) QueryContext(_ context.Context, query string, args ...any) (RowSet, error) {
@@ -83,6 +84,7 @@ func (e *copyFallbackTelemetryExecutor) Query(string, ...any) (RowSet, error) {
 
 func (e *copyFallbackTelemetryExecutor) Exec(query string, args ...any) (ExecResult, error) {
 	e.execCalls++
+	e.execQueries = append(e.execQueries, query)
 
 	var rows int64
 	if len(e.columns) > 0 {
@@ -195,8 +197,19 @@ func TestBinaryCopyFallbackTelemetrySeparatesClientAndBatchWorkerLifecycles(t *t
 		t.Fatalf("handleQuery(binary COPY): %v", err)
 	}
 
-	if got := executor.execCalls; got != 2 {
-		t.Fatalf("generated fallback Exec calls = %d, want 2", got)
+	// Two INSERT batches inside the transaction the fallback owns, because
+	// the client is not in a transaction block.
+	var inserts int
+	for _, q := range executor.execQueries {
+		if strings.HasPrefix(strings.ToUpper(q), "INSERT INTO") {
+			inserts++
+		}
+	}
+	if inserts != 2 {
+		t.Fatalf("generated fallback INSERT calls = %d, want 2 (all: %q)", inserts, executor.execQueries)
+	}
+	if got := executor.execQueries; len(got) != 4 || got[0] != "BEGIN" || got[3] != "COMMIT" {
+		t.Fatalf("fallback Exec sequence = %q, want BEGIN, 2 INSERTs, COMMIT", got)
 	}
 
 	// The logical client receipt must exist before binary CopyData is read.
