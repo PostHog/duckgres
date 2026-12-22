@@ -440,3 +440,20 @@ func TestRecordSpawnForHeadroom(t *testing.T) {
 	p2 := &K8sWorkerPool{}
 	p2.recordSpawnForHeadroom(pod)
 }
+
+func TestPlaceholderPodSecurityContext(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	p := newHeadroomPool(cs, nil)
+	if err := p.createPlaceholderPod(context.Background(), resource.MustParse("1"), resource.MustParse("2Gi")); err != nil {
+		t.Fatalf("createPlaceholderPod: %v", err)
+	}
+	pods := listHeadroomPods(t, cs)
+	if len(pods) != 1 {
+		t.Fatalf("expected 1 placeholder pod, got %d", len(pods))
+	}
+	pod := pods[0]
+	assertRestrictedPodSecurityContext(t, &pod, "pause")
+	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Fatal("expected automountServiceAccountToken=false")
+	}
+}

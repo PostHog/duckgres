@@ -154,6 +154,29 @@ func TestNetworkPolicyAllowsHTTPSEgressOnControlPlaneWorkerAndReshard(t *testing
 	}
 }
 
+// TestControlPlaneManifestsUseRestrictedSecurityContext verifies that the
+// checked-in control-plane manifests align with the Kubernetes restricted Pod
+// Security Standard (RuntimeDefault seccomp profile and dropping ALL
+// capabilities alongside non-root and no privilege escalation).
+func TestControlPlaneManifestsUseRestrictedSecurityContext(t *testing.T) {
+	for _, path := range [][]string{
+		{"k8s", "control-plane-multitenant-local.yaml"},
+		{"k8s", "kind", "control-plane.yaml"},
+	} {
+		content := readManifest(t, path...)
+		for _, want := range []string{
+			"runAsNonRoot: true",
+			"runAsUser: 1000",
+			"seccompProfile:\n          type: RuntimeDefault",
+			"allowPrivilegeEscalation: false\n            capabilities:\n              drop: [\"ALL\"]",
+		} {
+			if !strings.Contains(content, want) {
+				t.Errorf("expected %q in %s", want, filepath.Join(path...))
+			}
+		}
+	}
+}
+
 func TestManifestTestsRunInUnitRecipe(t *testing.T) {
 	content := readManifest(t, "justfile")
 	if !strings.Contains(content, "./tests/manifests/...") {

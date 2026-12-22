@@ -96,10 +96,7 @@ func (p *K8sWorkerPool) spawnWorker(ctx context.Context, id int, image string, p
 			AutomountServiceAccountToken:  boolPtr(false),
 			PriorityClassName:             p.workerPriorityClassName,
 			NodeSelector:                  p.workerNodeSelector,
-			SecurityContext: &corev1.PodSecurityContext{
-				RunAsNonRoot: boolPtr(true),
-				RunAsUser:    int64Ptr(1000),
-			},
+			SecurityContext:               restrictedPodSecurityContext(),
 			Containers: []corev1.Container{
 				{
 					Name:            "duckdb-worker",
@@ -116,11 +113,9 @@ func (p *K8sWorkerPool) spawnWorker(ctx context.Context, id int, image string, p
 							Protocol:      corev1.ProtocolTCP,
 						},
 					},
-					Env: p.workerPodEnv(secretName, workerResources),
-					SecurityContext: &corev1.SecurityContext{
-						AllowPrivilegeEscalation: boolPtr(false),
-					},
-					Resources: workerResources,
+					Env:             p.workerPodEnv(secretName, workerResources),
+					SecurityContext: restrictedContainerSecurityContext(),
+					Resources:       workerResources,
 				},
 			},
 		},

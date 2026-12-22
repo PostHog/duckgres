@@ -104,7 +104,26 @@ func TestSpawnReshardPodSpec(t *testing.T) {
 	if pod.Spec.ServiceAccountName != "duckgres-control-plane" {
 		t.Fatalf("serviceAccount = %q, want the CP's own", pod.Spec.ServiceAccountName)
 	}
+	// Pod-level RuntimeDefault seccomp profile; RunAsNonRoot/RunAsUser stay
+	// unset because Dockerfile.controlplane uses a named USER.
+	psc := pod.Spec.SecurityContext
+	if psc == nil || psc.SeccompProfile == nil || psc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Fatalf("pod securityContext = %+v, want seccompProfile RuntimeDefault", psc)
+	}
+	if psc.RunAsNonRoot != nil || psc.RunAsUser != nil {
+		t.Fatalf("runAsNonRoot/runAsUser must stay nil for the named-user CP image, got %+v", psc)
+	}
 	c := pod.Spec.Containers[0]
+	csc := c.SecurityContext
+	if csc == nil || csc.AllowPrivilegeEscalation == nil || *csc.AllowPrivilegeEscalation {
+		t.Fatalf("container securityContext = %+v, want allowPrivilegeEscalation=false", csc)
+	}
+	if csc.Capabilities == nil || len(csc.Capabilities.Drop) != 1 || csc.Capabilities.Drop[0] != "ALL" {
+		t.Fatalf("container capabilities = %+v, want drop [ALL]", csc.Capabilities)
+	}
+	if len(csc.Capabilities.Add) != 0 {
+		t.Fatalf("container capabilities.add = %v, want empty", csc.Capabilities.Add)
+	}
 	if c.Image != "example/duckgres-controlplane:test" {
 		t.Fatalf("image = %q, want the CP's own", c.Image)
 	}
