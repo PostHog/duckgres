@@ -396,10 +396,7 @@ func (p *K8sWorkerPool) createPlaceholderPod(ctx context.Context, cpu, mem resou
 			NodeSelector:                  p.workerNodeSelector,
 			AutomountServiceAccountToken:  boolPtr(false),
 			TerminationGracePeriodSeconds: int64Ptr(0),
-			SecurityContext: &corev1.PodSecurityContext{
-				RunAsNonRoot: boolPtr(true),
-				RunAsUser:    int64Ptr(1000),
-			},
+			SecurityContext:               restrictedPodSecurityContext(),
 			Containers: []corev1.Container{{
 				Name:  "pause",
 				Image: firstNonEmpty(p.placeholderImage, "registry.k8s.io/pause:3.9"),
@@ -413,9 +410,7 @@ func (p *K8sWorkerPool) createPlaceholderPod(ctx context.Context, cpu, mem resou
 						corev1.ResourceMemory: mem,
 					},
 				},
-				SecurityContext: &corev1.SecurityContext{
-					AllowPrivilegeEscalation: boolPtr(false),
-				},
+				SecurityContext: restrictedContainerSecurityContext(),
 			}},
 		},
 	}

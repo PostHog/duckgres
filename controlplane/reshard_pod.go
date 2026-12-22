@@ -249,6 +249,13 @@ func (s *ReshardPodSpawner) SpawnReshardPod(ctx context.Context, op *configstore
 			ServiceAccountName: cpPod.Spec.ServiceAccountName,
 			NodeSelector:       nodeSelector,
 			Tolerations:        tolerations,
+			// Align with the restricted Pod Security Standard's seccomp
+			// profile. RunAsNonRoot is intentionally left unset because
+			// Dockerfile.controlplane specifies a named USER rather than a
+			// numeric UID.
+			SecurityContext: &corev1.PodSecurityContext{
+				SeccompProfile: runtimeDefaultSeccompProfile(),
+			},
 			Containers: []corev1.Container{
 				{
 					Name:            "reshard-runner",
@@ -257,9 +264,7 @@ func (s *ReshardPodSpawner) SpawnReshardPod(ctx context.Context, op *configstore
 					Args:            []string{"--mode", "reshard-runner"},
 					Env:             env,
 					Resources:       corev1.ResourceRequirements{Requests: requests, Limits: limits},
-					SecurityContext: &corev1.SecurityContext{
-						AllowPrivilegeEscalation: boolPtr(false),
-					},
+					SecurityContext: restrictedContainerSecurityContext(),
 				},
 			},
 		},

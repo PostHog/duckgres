@@ -2923,9 +2923,7 @@ func assertSpawnedWorkerPod(t *testing.T, pod *corev1.Pod) {
 		t.Fatalf("expected terminationGracePeriodSeconds=%d, got %v", workerTerminationGracePeriodSeconds, pod.Spec.TerminationGracePeriodSeconds)
 	}
 
-	if pod.Spec.SecurityContext == nil || pod.Spec.SecurityContext.RunAsNonRoot == nil || !*pod.Spec.SecurityContext.RunAsNonRoot {
-		t.Fatal("expected runAsNonRoot=true")
-	}
+	assertRestrictedPodSecurityContext(t, pod, "duckdb-worker")
 
 	if len(pod.Spec.Containers) != 1 {
 		t.Fatalf("expected 1 container, got %d", len(pod.Spec.Containers))
