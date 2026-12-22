@@ -173,6 +173,7 @@ jobs:
           oauth-client-id: ${{ vars.TS_WIF_CLIENT_ID_MW_DEV }}
           audience: ${{ vars.TS_WIF_AUDIENCE_MW_DEV }}
           tags: tag:github-runner
+          version: '1.106.6'
 
       - name: Install kubectl
         uses: azure/setup-kubectl@776406bce94f63e41d621b960d78ee25c8b76ede # v4.0.1
@@ -253,6 +254,7 @@ jobs:
           oauth-client-id: ${{ vars.TS_WIF_CLIENT_ID_MW_DEV }}
           audience: ${{ vars.TS_WIF_AUDIENCE_MW_DEV }}
           tags: tag:github-runner
+          version: '1.106.6'
       - name: Install kubectl
         uses: azure/setup-kubectl@776406bce94f63e41d621b960d78ee25c8b76ede # v4.0.1
       - name: Update kubeconfig
@@ -292,6 +294,7 @@ jobs:
           oauth-client-id: ${{ vars.TS_WIF_CLIENT_ID_MW_DEV }}
           audience: ${{ vars.TS_WIF_AUDIENCE_MW_DEV }}
           tags: tag:github-runner
+          version: '1.106.6'
       - name: Install kubectl
         uses: azure/setup-kubectl@776406bce94f63e41d621b960d78ee25c8b76ede # v4.0.1
       - name: Update kubeconfig
