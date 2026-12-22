@@ -1641,11 +1641,12 @@ func (c *clientConn) handleCopyInBinary(ctx context.Context, query string, opts 
 }
 
 // failCopyFallback reports a failed fallback COPY: a memory admission
-// refusal keeps its SQLSTATE (54000/53200), anything else is a data error
-// (22P02). The transaction fails and ReadyForQuery follows; any COPY input
-// still in flight is discarded by the message loop.
+// refusal keeps its SQLSTATE (54000/53200), a refused argument substitution
+// keeps its own (copyLoadErrorCode), anything else is a data error (22P02).
+// The transaction fails and ReadyForQuery follows; any COPY input still in
+// flight is discarded by the message loop.
 func (c *clientConn) failCopyFallback(query string, copyStartTime time.Time, err error) error {
-	code, errMsg := "22P02", fmt.Sprintf("COPY failed: %v", err)
+	code, errMsg := copyLoadErrorCode(err), fmt.Sprintf("COPY failed: %v", err)
 	var limitErr *protocolLimitError
 	if errors.As(err, &limitErr) {
 		code, errMsg = limitErr.Code, fmt.Sprintf("COPY failed: %s", limitErr.Message)
@@ -1900,7 +1901,7 @@ func (c *clientConn) batchInsertRows(ctx context.Context, tableName, columnList 
 			if c.isCallerCancellation(err) {
 				return rowCount, err
 			}
-			return rowCount, fmt.Errorf("batch INSERT failed at rows %d-%d: %v", start+1, start+len(batch), err)
+			return rowCount, fmt.Errorf("batch INSERT failed at rows %d-%d: %w", start+1, start+len(batch), err)
 		}
 		rowCount += len(batch)
 	}
@@ -2122,4 +2123,14 @@ func (c *clientConn) parseCopyLine(line, delimiter string) []string {
 		return strings.Split(line, delimiter)
 	}
 	return fields
+}
+
+// copyLoadErrorCode is the SQLSTATE for a failed COPY FROM load: the
+// state of a refused argument substitution when that is the cause (for
+// example a NUL byte in a text value), 22P02 otherwise.
+func copyLoadErrorCode(err error) string {
+	if code, _, ok := paramErrorState(err); ok {
+		return code
+	}
+	return "22P02"
 }

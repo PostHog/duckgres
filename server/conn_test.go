@@ -3818,13 +3818,29 @@ func TestCountDollarParams(t *testing.T) {
 		{"INSERT INTO t VALUES ($1, $2, $3)", 3},
 		{"SELECT * FROM t WHERE id = $1 AND name = $3", 3},
 		{"", 0},
-		{"SELECT '$1'", 1}, // simplified: doesn't parse string literals
+		{"SELECT '$1'", 0},             // inside a string literal
+		{"SELECT E'\\'$2', $1", 1},     // backslash-escaped quote in an E-string
+		{"SELECT $$ $5 $$, $1", 1},     // dollar-quoted string
+		{"SELECT \"$3\", $1", 1},       // quoted identifier
+		{"SELECT 1 /* /* */ $4 */", 0}, // nested block comment
+		{"SELECT 1 -- c\r, $2", 2},     // line comment ends at CR
+		{"SELECT t$1 FROM x", 0},       // identifier containing '$'
 	}
 
 	for _, tt := range tests {
-		got := countDollarParams(tt.query)
+		got, err := countDollarParams(tt.query)
+		if err != nil {
+			t.Errorf("countDollarParams(%q): %v", tt.query, err)
+			continue
+		}
 		if got != tt.expected {
 			t.Errorf("countDollarParams(%q) = %d, want %d", tt.query, got, tt.expected)
+		}
+	}
+
+	for _, q := range []string{"SELECT ?", "SELECT ?1", "SELECT $0", "SELECT $a", "SELECT 'x", "SELECT 1 /* x", "SELECT U&'x'"} {
+		if n, err := countDollarParams(q); err == nil {
+			t.Errorf("countDollarParams(%q) = %d, want an error", q, n)
 		}
 	}
 }

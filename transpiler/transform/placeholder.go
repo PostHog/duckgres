@@ -1,240 +1,106 @@
 package transform
 
 import (
+	"math"
+
 	pg_query "github.com/pganalyze/pg_query_go/v18"
+	"github.com/posthog/duckgres/server/sqlcore"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// PlaceholderTransform converts PostgreSQL $1, $2 placeholders to ? for database/sql.
-// This is needed for the extended query protocol (prepared statements).
-type PlaceholderTransform struct{}
+// Parameter metadata for the extended query protocol. Statements keep their
+// PostgreSQL $n placeholders all the way to the executor: the local DuckDB
+// driver binds them natively, and the Flight executor substitutes literals
+// for them (sqlcore.SubstituteArgs). Nothing here rewrites the AST; it only
+// counts.
 
-// NewPlaceholderTransform creates a new PlaceholderTransform.
-func NewPlaceholderTransform() *PlaceholderTransform {
-	return &PlaceholderTransform{}
+// MaxParamNumber is the highest $n a client can bind: the Bind message
+// carries an int16 parameter count.
+const MaxParamNumber = math.MaxInt16
+
+// maxParamWalkNodes bounds the traversal. A parse tree comes from a single
+// protocol message, so this is never reached by a real statement; it keeps
+// the walk's cost bounded regardless of input.
+const maxParamWalkNodes = 1 << 22
+
+// ParamInfo describes the $n parameter references of a parsed statement.
+type ParamInfo struct {
+	// MaxOuter is the highest $n in the statement's own parameter scope: the
+	// references a Bind message must supply values for.
+	MaxOuter int
+	// HasInnerScope is set when $n appears inside an independent parameter
+	// scope the engine binds on its own: the body of PREPARE ... AS, the
+	// argument list of EXECUTE, or a CREATE FUNCTION definition.
+	HasInnerScope bool
 }
 
-func (t *PlaceholderTransform) Name() string {
-	return "placeholder"
-}
+// CollectParams walks every node of tree and returns its parameter metadata.
+// The walk is generic over the protobuf message structure, so every
+// expression position (subqueries, CTEs, function arguments, GREATEST/LEAST,
+// ARRAY[...], FILTER, OVER, ON CONFLICT, EXPLAIN, CREATE TABLE AS, ...) is
+// covered without enumerating node types.
+//
+// It returns a *sqlcore.ParamError for $0, which pg_query deparses as "?",
+// and for numbers outside 1..MaxParamNumber (the parser itself refuses a
+// number beyond int32 as a syntax error).
+func CollectParams(tree *pg_query.ParseResult) (ParamInfo, error) {
+	var info ParamInfo
+	if tree == nil {
+		return info, nil
+	}
+	type frame struct {
+		msg   protoreflect.Message
+		inner bool
+	}
+	stack := make([]frame, 0, 64)
+	for _, raw := range tree.Stmts {
+		if raw != nil && raw.Stmt != nil {
+			stack = append(stack, frame{msg: raw.Stmt.ProtoReflect()})
+		}
+	}
+	visited := 0
+	for len(stack) > 0 {
+		f := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		visited++
+		if visited > maxParamWalkNodes {
+			return info, &sqlcore.ParamError{Code: "54001", Msg: "statement is too complex"}
+		}
 
-func (t *PlaceholderTransform) Transform(tree *pg_query.ParseResult, result *Result) (bool, error) {
-	changed := false
-	paramCount := 0
-
-	for _, stmt := range tree.Stmts {
-		if stmt.Stmt == nil {
+		inner := f.inner
+		switch n := f.msg.Interface().(type) {
+		case *pg_query.ParamRef:
+			num := n.GetNumber()
+			switch {
+			case num == 0:
+				return info, &sqlcore.ParamError{Code: "42P02", Msg: "there is no parameter $0"}
+			case num < 0 || num > MaxParamNumber:
+				return info, &sqlcore.ParamError{Code: "08P01", Msg: "parameter number exceeds the protocol limit of 32767"}
+			}
+			if inner {
+				info.HasInnerScope = true
+			} else if int(num) > info.MaxOuter {
+				info.MaxOuter = int(num)
+			}
 			continue
+		case *pg_query.PrepareStmt, *pg_query.ExecuteStmt, *pg_query.CreateFunctionStmt:
+			inner = true
 		}
-		t.walkAndCount(stmt.Stmt, &paramCount, &changed)
+
+		f.msg.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+			if fd.Message() == nil || fd.IsMap() {
+				return true
+			}
+			if fd.IsList() {
+				list := v.List()
+				for i := 0; i < list.Len(); i++ {
+					stack = append(stack, frame{msg: list.Get(i).Message(), inner: inner})
+				}
+				return true
+			}
+			stack = append(stack, frame{msg: v.Message(), inner: inner})
+			return true
+		})
 	}
-
-	result.ParamCount = paramCount
-	return changed, nil
-}
-
-func (t *PlaceholderTransform) walkAndCount(node *pg_query.Node, paramCount *int, changed *bool) {
-	if node == nil {
-		return
-	}
-
-	switch n := node.Node.(type) {
-	case *pg_query.Node_ParamRef:
-		// Count parameters
-		if n.ParamRef != nil {
-			num := int(n.ParamRef.Number)
-			if num > *paramCount {
-				*paramCount = num
-			}
-			// Note: We don't need to change the AST here because
-			// DuckDB's driver accepts both $N and ? syntax.
-			// The paramCount is what we need for the extended protocol.
-		}
-
-	case *pg_query.Node_SelectStmt:
-		if n.SelectStmt != nil {
-			t.walkSelectStmt(n.SelectStmt, paramCount, changed)
-		}
-
-	case *pg_query.Node_InsertStmt:
-		if n.InsertStmt != nil {
-			for _, col := range n.InsertStmt.Cols {
-				t.walkAndCount(col, paramCount, changed)
-			}
-			t.walkAndCount(n.InsertStmt.SelectStmt, paramCount, changed)
-			for _, target := range n.InsertStmt.GetReturningClause().GetExprs() {
-				t.walkAndCount(target, paramCount, changed)
-			}
-		}
-
-	case *pg_query.Node_UpdateStmt:
-		if n.UpdateStmt != nil {
-			for _, target := range n.UpdateStmt.TargetList {
-				t.walkAndCount(target, paramCount, changed)
-			}
-			t.walkAndCount(n.UpdateStmt.WhereClause, paramCount, changed)
-			for _, from := range n.UpdateStmt.FromClause {
-				t.walkAndCount(from, paramCount, changed)
-			}
-			for _, target := range n.UpdateStmt.GetReturningClause().GetExprs() {
-				t.walkAndCount(target, paramCount, changed)
-			}
-		}
-
-	case *pg_query.Node_DeleteStmt:
-		if n.DeleteStmt != nil {
-			t.walkAndCount(n.DeleteStmt.WhereClause, paramCount, changed)
-			for _, target := range n.DeleteStmt.GetReturningClause().GetExprs() {
-				t.walkAndCount(target, paramCount, changed)
-			}
-		}
-
-	case *pg_query.Node_FuncCall:
-		if n.FuncCall != nil {
-			for _, arg := range n.FuncCall.Args {
-				t.walkAndCount(arg, paramCount, changed)
-			}
-		}
-
-	case *pg_query.Node_TypeCast:
-		if n.TypeCast != nil {
-			t.walkAndCount(n.TypeCast.Arg, paramCount, changed)
-		}
-
-	case *pg_query.Node_AExpr:
-		if n.AExpr != nil {
-			t.walkAndCount(n.AExpr.Lexpr, paramCount, changed)
-			t.walkAndCount(n.AExpr.Rexpr, paramCount, changed)
-		}
-
-	case *pg_query.Node_BoolExpr:
-		if n.BoolExpr != nil {
-			for _, arg := range n.BoolExpr.Args {
-				t.walkAndCount(arg, paramCount, changed)
-			}
-		}
-
-	case *pg_query.Node_SubLink:
-		if n.SubLink != nil {
-			t.walkAndCount(n.SubLink.Subselect, paramCount, changed)
-			t.walkAndCount(n.SubLink.Testexpr, paramCount, changed)
-		}
-
-	case *pg_query.Node_ResTarget:
-		if n.ResTarget != nil {
-			t.walkAndCount(n.ResTarget.Val, paramCount, changed)
-		}
-
-	case *pg_query.Node_JoinExpr:
-		if n.JoinExpr != nil {
-			t.walkAndCount(n.JoinExpr.Larg, paramCount, changed)
-			t.walkAndCount(n.JoinExpr.Rarg, paramCount, changed)
-			t.walkAndCount(n.JoinExpr.Quals, paramCount, changed)
-		}
-
-	case *pg_query.Node_CaseExpr:
-		if n.CaseExpr != nil {
-			t.walkAndCount(n.CaseExpr.Arg, paramCount, changed)
-			for _, when := range n.CaseExpr.Args {
-				t.walkAndCount(when, paramCount, changed)
-			}
-			t.walkAndCount(n.CaseExpr.Defresult, paramCount, changed)
-		}
-
-	case *pg_query.Node_CaseWhen:
-		if n.CaseWhen != nil {
-			t.walkAndCount(n.CaseWhen.Expr, paramCount, changed)
-			t.walkAndCount(n.CaseWhen.Result, paramCount, changed)
-		}
-
-	case *pg_query.Node_CoalesceExpr:
-		if n.CoalesceExpr != nil {
-			for _, arg := range n.CoalesceExpr.Args {
-				t.walkAndCount(arg, paramCount, changed)
-			}
-		}
-
-	case *pg_query.Node_NullTest:
-		if n.NullTest != nil {
-			t.walkAndCount(n.NullTest.Arg, paramCount, changed)
-		}
-
-	case *pg_query.Node_CommonTableExpr:
-		if n.CommonTableExpr != nil {
-			t.walkAndCount(n.CommonTableExpr.Ctequery, paramCount, changed)
-		}
-
-	case *pg_query.Node_WithClause:
-		if n.WithClause != nil {
-			for _, cte := range n.WithClause.Ctes {
-				t.walkAndCount(cte, paramCount, changed)
-			}
-		}
-
-	case *pg_query.Node_RangeSubselect:
-		if n.RangeSubselect != nil {
-			t.walkAndCount(n.RangeSubselect.Subquery, paramCount, changed)
-		}
-
-	case *pg_query.Node_List:
-		if n.List != nil {
-			for _, item := range n.List.Items {
-				t.walkAndCount(item, paramCount, changed)
-			}
-		}
-
-	case *pg_query.Node_ArrayExpr:
-		if n.ArrayExpr != nil {
-			for _, elem := range n.ArrayExpr.Elements {
-				t.walkAndCount(elem, paramCount, changed)
-			}
-		}
-
-	case *pg_query.Node_RowExpr:
-		if n.RowExpr != nil {
-			for _, arg := range n.RowExpr.Args {
-				t.walkAndCount(arg, paramCount, changed)
-			}
-		}
-	}
-}
-
-func (t *PlaceholderTransform) walkSelectStmt(stmt *pg_query.SelectStmt, paramCount *int, changed *bool) {
-	if stmt == nil {
-		return
-	}
-
-	for _, target := range stmt.TargetList {
-		t.walkAndCount(target, paramCount, changed)
-	}
-	for _, from := range stmt.FromClause {
-		t.walkAndCount(from, paramCount, changed)
-	}
-	t.walkAndCount(stmt.WhereClause, paramCount, changed)
-	for _, group := range stmt.GroupClause {
-		t.walkAndCount(group, paramCount, changed)
-	}
-	t.walkAndCount(stmt.HavingClause, paramCount, changed)
-	for _, sort := range stmt.SortClause {
-		if sortBy := sort.GetSortBy(); sortBy != nil {
-			t.walkAndCount(sortBy.Node, paramCount, changed)
-		}
-	}
-	t.walkAndCount(stmt.LimitCount, paramCount, changed)
-	t.walkAndCount(stmt.LimitOffset, paramCount, changed)
-
-	// Handle VALUES lists (used in INSERT ... VALUES statements)
-	for _, valuesList := range stmt.ValuesLists {
-		t.walkAndCount(valuesList, paramCount, changed)
-	}
-
-	if stmt.WithClause != nil {
-		t.walkAndCount(&pg_query.Node{Node: &pg_query.Node_WithClause{WithClause: stmt.WithClause}}, paramCount, changed)
-	}
-
-	if stmt.Larg != nil {
-		t.walkSelectStmt(stmt.Larg, paramCount, changed)
-	}
-	if stmt.Rarg != nil {
-		t.walkSelectStmt(stmt.Rarg, paramCount, changed)
-	}
+	return info, nil
 }

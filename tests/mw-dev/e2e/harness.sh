@@ -38,6 +38,9 @@
 #                  transpilation (#716), and a pipelined extended-query error
 #                  discards queued messages until Sync (#718). A same pgwire
 #                  session remains usable immediately after CancelRequest.
+#                  Bind must supply exactly the statement's $n count (08P01
+#                  otherwise, session usable after Sync); '$1' in a string
+#                  literal is text, and a bound value round-trips as data.
 #   activation   : DuckLake catalogs attach, read/write, and EXPLAIN/ANALYZE on cnpg.
 #   metadata pg  : the native TLS/SNI proxy is fail-closed until the warehouse
 #                  is explicitly opted in; only exact dbname=metadata passes,
@@ -1486,6 +1489,47 @@ wire_message_size_limit() { # org password
     *) fail "$1 wire limit: oversized Query not refused with 54000 ($(printf %s "$out" | tr '\n' ' ' | tail -c 300))" ;;
   esac
   [ "$(printf %s "$out" | tail -n 1)" = "1" ] || fail "$1 wire limit: session unusable after the refusal ($(printf %s "$out" | tr '\n' ' ' | tail -c 300))"
+}
+
+# Extended-protocol parameter handling (server/conn_params.go) through psql's
+# \bind (Parse/Bind/Execute): a bound value round-trips as data, Bind must
+# supply exactly as many values as the statement has $n parameters (08P01
+# otherwise, in both directions), and '$1' inside a string literal is text,
+# not a parameter. The last script turns ON_ERROR_STOP off around a mismatched
+# Bind to show the same session serves the next statement after Sync.
+# shellcheck disable=SC2016 # $1 inside single quotes is SQL, not shell.
+bind_arity_and_params() { # org password
+  log "extended-protocol Bind arity and \$n parameters on $1"
+  got="$(pg_script "$1" "$2" ducklake 'SELECT $1::int + 1 AS v \bind 41 \g')"
+  [ "$got" = "42" ] || fail "$1 bound parameter round-trip: got '$got', want '42'"
+  got="$(pg_script "$1" "$2" ducklake "SELECT '\$1' AS v \\bind \\g")"
+  [ "$got" = '$1' ] || fail "$1 '\$1' in a string literal: got '$got', want '\$1'"
+  if out="$(pg_script "$1" "$2" ducklake 'SELECT 1 AS v \bind 5 \g' 2>&1)"; then
+    fail "$1 Bind with a surplus value succeeded: $out"
+  fi
+  case "$out" in
+    *"bind message supplies 1 parameters"*) ;;
+    *) fail "$1 Bind with a surplus value failed for an unexpected reason: $out" ;;
+  esac
+  if out="$(pg_script "$1" "$2" ducklake 'SELECT $1::int AS v \bind \g' 2>&1)"; then
+    fail "$1 Bind with a missing value succeeded: $out"
+  fi
+  case "$out" in
+    *"bind message supplies 0 parameters"*) ;;
+    *) fail "$1 Bind with a missing value failed for an unexpected reason: $out" ;;
+  esac
+  out="$(pg_script "$1" "$2" ducklake "$(printf '%s\n' \
+    '\set ON_ERROR_STOP 0' \
+    'SELECT 1 AS v \bind 5 \g' \
+    '\set ON_ERROR_STOP 1' \
+    'SELECT 7 AS v \bind \g')" 2>&1)" \
+    || fail "$1 session after a Bind arity error: $out"
+  case "$out" in
+    *"bind message supplies 1 parameters"*) ;;
+    *) fail "$1 Bind arity error missing from recovery script output: $out" ;;
+  esac
+  [ "$(printf %s "$out" | tail -n 1)" = "7" ] \
+    || fail "$1 session did not serve the next statement after a Bind arity error: $out"
 }
 
 # Server-side cursor emulation (server/conn_cursor.go) on a live worker:
@@ -5078,6 +5122,7 @@ lane_cnpg() { # full wire/catalog/concurrency/sizing coverage on the cnpg org
   persistent_user_secret "$CNPG" "$cnpg_pw"   # after rw_ducklake (org worker hot)
   persistent_user_secret_isolation "$CNPG" "$cnpg_pw"
   pipeline_error_recovery "$CNPG" "$cnpg_pw"  # after rw_ducklake (table writes proven)
+  bind_arity_and_params "$CNPG" "$cnpg_pw"
   server_side_cursors    "$CNPG" "$cnpg_pw"
   wire_message_size_limit "$CNPG" "$cnpg_pw"
   cancel_then_reuse_same_session "$CNPG" "$cnpg_pw"

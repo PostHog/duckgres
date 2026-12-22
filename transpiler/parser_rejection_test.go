@@ -123,3 +123,19 @@ func TestHelpersPropagateParserRejections(t *testing.T) {
 		t.Fatalf("RewriteBooleanPredicates err = %v; want the 54001 rejection", err)
 	}
 }
+
+// Parameter counting never falls back to the lexer for a statement the
+// parser refuses: the rejection is returned instead of a count.
+func TestParamCountingReturnsParserRejection(t *testing.T) {
+	sql := "SELECT $1" + strings.Repeat(" + 1", deepChain)
+	if _, err := countParamsRaw(sql); !errors.Is(err, pgparse.ErrQueryTooComplex) {
+		t.Fatalf("countParamsRaw: err = %v, want the 54001 rejection", err)
+	}
+	if _, err := CountParameters(sql); !errors.Is(err, pgparse.ErrQueryTooComplex) {
+		t.Fatalf("CountParameters: err = %v, want the 54001 rejection", err)
+	}
+	res, err := New(Config{ConvertPlaceholders: true}).Transpile(sql)
+	if !errors.Is(err, pgparse.ErrQueryTooComplex) || res != nil {
+		t.Fatalf("Transpile: err = %v, result %s; want the 54001 rejection", err, summarize(res))
+	}
+}

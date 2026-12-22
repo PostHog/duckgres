@@ -43,29 +43,50 @@ func TestTranspile_PassThrough(t *testing.T) {
 	}
 }
 
-func TestCountParametersRegex(t *testing.T) {
+func TestCountParamsRaw(t *testing.T) {
 	tests := []struct {
 		name     string
 		input    string
 		expected int
+		wantErr  bool
 	}{
-		{"no parameters", "SELECT 1", 0},
-		{"simple parameters", "SELECT $1, $2", 2},
-		{"parameter in string", "SELECT '$1'", 0},
-		{"parameter in ident", "SELECT \"$1\"", 0},
-		{"parameter in line comment", "SELECT $1 -- $2", 1},
-		{"parameter in block comment", "SELECT $1 /* $2 */ $3", 3},
-		{"escaped quote in string", "SELECT '$1''$2'", 0},
-		{"highest parameter number", "SELECT $1, $10, $2", 10},
-		{"multiple occurrences", "SELECT $1, $1, $1", 1},
-		{"duckdb native syntax with parameters", "INSTALL httpfs; SELECT $1", 1},
+		{"no parameters", "SELECT 1", 0, false},
+		{"simple parameters", "SELECT $1, $2", 2, false},
+		{"parameter in string", "SELECT '$1'", 0, false},
+		{"parameter in ident", "SELECT \"$1\"", 0, false},
+		{"parameter in line comment", "SELECT $1 -- $2", 1, false},
+		{"line comment ends at CR", "SELECT 1 -- c\r, $2", 2, false},
+		{"parameter in block comment", "SELECT $1 /* $2 */ $3", 3, false},
+		{"parameter in nested block comment", "SELECT $1 /* /* */ $2 */", 1, false},
+		{"escaped quote in string", "SELECT '$1''$2'", 0, false},
+		{"backslash escape string", "SELECT E'\\'$2', $1", 1, false},
+		{"dollar quoted string", "SELECT $$ $2 $$, $tag$ $3 $tag$, $1", 1, false},
+		{"identifier containing dollar", "SELECT t$1 FROM x", 0, false},
+		{"highest parameter number", "SELECT $1, $10, $2", 10, false},
+		{"multiple occurrences", "SELECT $1, $1, $1", 1, false},
+		{"duckdb native syntax with parameters", "INSTALL httpfs; SELECT $1", 1, false},
+		{"inner PREPARE scope not counted", "PREPARE p AS SELECT $1", 0, false},
+		{"bare question mark rejected", "SELECT ?", 0, true},
+		{"numbered question mark rejected", "SELECT ?1", 0, true},
+		{"named parameter rejected", "FROM t SELECT $name", 0, true},
+		{"unterminated string rejected", "SELECT 'abc", 0, true},
+		{"unterminated comment rejected", "SELECT 1 /* x", 0, true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			actual := countParametersRegex(tt.input)
+			actual, err := countParamsRaw(tt.input)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("countParamsRaw(%q) = %d, want error", tt.input, actual)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("countParamsRaw(%q): %v", tt.input, err)
+			}
 			if actual != tt.expected {
-				t.Errorf("countParametersRegex(%q) = %d, expected %d", tt.input, actual, tt.expected)
+				t.Errorf("countParamsRaw(%q) = %d, expected %d", tt.input, actual, tt.expected)
 			}
 		})
 	}
@@ -3350,6 +3371,54 @@ func TestTranspile_SQLSyntaxFunctions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Parameter counting runs on the original AST before any transform, so
+// rewrites that return their statements early (writable CTE, split ALTER)
+// still report the statement's parameters.
+func TestTranspile_ParamCountBeforeEarlyReturns(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ConvertPlaceholders = true
+	cfg.DuckLakeMode = true // enables the DDL rewrite that splits multi-command ALTER TABLE
+	tr := New(cfg)
+	tests := []struct {
+		name  string
+		sql   string
+		count int
+		multi bool
+	}{
+		{"writable CTE rewrite", "WITH u AS (UPDATE t SET a = $1 WHERE b = $2 RETURNING *) SELECT * FROM u WHERE c = $3", 3, true},
+		{"split ALTER rewrite", "ALTER TABLE t ADD COLUMN a int DEFAULT $1, ADD COLUMN b text DEFAULT $2", 2, true},
+		{"GREATEST and ARRAY", "SELECT GREATEST($1, $2), ARRAY[$3]", 3, false},
+		{"generate_series", "SELECT * FROM generate_series($1, $2)", 2, false},
+		{"ON CONFLICT", "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO UPDATE SET b = $2", 2, false},
+		{"EXPLAIN", "EXPLAIN SELECT $1", 1, false},
+		{"PREPARE body is its own scope", "PREPARE p AS SELECT $1", 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := tr.Transpile(tt.sql)
+			if err != nil {
+				t.Fatalf("Transpile(%q): %v", tt.sql, err)
+			}
+			if res.Error != nil {
+				t.Fatalf("Transpile(%q) error: %v", tt.sql, res.Error)
+			}
+			if res.ParamCount != tt.count {
+				t.Fatalf("Transpile(%q).ParamCount = %d, want %d", tt.sql, res.ParamCount, tt.count)
+			}
+			if tt.multi && len(res.Statements) == 0 {
+				t.Fatalf("Transpile(%q) did not produce a multi-statement rewrite", tt.sql)
+			}
+		})
+	}
+
+	for _, q := range []string{"SELECT $0", "SELECT 1 WHERE ?", "SELECT ?1"} {
+		res, err := tr.Transpile(q)
+		if err == nil && (res == nil || res.Error == nil) {
+			t.Errorf("Transpile(%q) accepted an unsupported parameter", q)
+		}
 	}
 }
 

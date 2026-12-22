@@ -2059,25 +2059,13 @@ func (c *clientConn) handleQuery(body []byte) (retErr error) {
 	return err
 }
 
-// countDollarParams counts $N-style parameter placeholders in a query string
-// using a manual byte scan. This avoids pg_query.Parse which may fail on
-// DuckDB-native SQL syntax.
-func countDollarParams(query string) int {
-	max := 0
-	for i := 0; i < len(query); i++ {
-		if query[i] == '$' && i+1 < len(query) && query[i+1] >= '1' && query[i+1] <= '9' {
-			n := 0
-			j := i + 1
-			for j < len(query) && query[j] >= '0' && query[j] <= '9' {
-				n = n*10 + int(query[j]-'0')
-				j++
-			}
-			if n > max {
-				max = n
-			}
-		}
-	}
-	return max
+// countDollarParams returns the highest $n parameter in a query PostgreSQL
+// cannot parse (DuckDB-native syntax), using the engine-aligned lexer:
+// placeholders inside strings, quoted identifiers, dollar quotes and comments
+// are not counted, and every other placeholder spelling (?, ?n, $name, $0)
+// is an error.
+func countDollarParams(query string) (int, error) {
+	return sqlcore.ScanParams(query)
 }
 
 // isEmptyQuery and stripLeadingComments moved to server/sqlcore so the

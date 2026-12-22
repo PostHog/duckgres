@@ -2,7 +2,6 @@ package flightclient
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -250,7 +249,10 @@ func (e *FlightExecutor) QueryContext(ctx context.Context, query string, args ..
 	defer recoverClientPanic(&err)
 
 	if len(args) > 0 {
-		query = interpolateArgs(query, args)
+		query, err = interpolateArgs(query, args)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	reqCtx, cancel := e.mergedContext(ctx)
@@ -334,7 +336,10 @@ func (e *FlightExecutor) ExecContext(ctx context.Context, query string, args ...
 	defer recoverClientPanic(&err)
 
 	if len(args) > 0 {
-		query = interpolateArgs(query, args)
+		query, err = interpolateArgs(query, args)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	reqCtx, cancel := e.mergedContext(ctx)
@@ -1198,181 +1203,74 @@ func (c *bearerCreds) RequireTransportSecurity() bool {
 	return false // Unix sockets don't need TLS
 }
 
-// interpolateArgs performs simple positional argument interpolation for Flight SQL.
-// Flight SQL's Execute doesn't support $1-style parameters natively,
-// so we interpolate them into the query string.
+// interpolateArgs inlines query arguments into the SQL string. Flight SQL's
+// Execute carries no bind parameters, so each $n placeholder is replaced by a
+// literal for args[n-1] before the statement is sent; any placeholder left in
+// the text would reach the worker unbound.
 //
-// Safety: args come from PostgreSQL wire protocol typed parameter binding,
-// not raw user strings. The caller (handleBind) decodes typed values from
-// the binary protocol, so the values are trusted internal data.
-// interpolateArgs inlines query arguments into the SQL string. The Flight
-// executor sends ad-hoc statements without separate bind parameters, so any
-// placeholder left in the query reaches the worker unbound and fails to prepare
-// ("incorrect argument count for command"). It supports both placeholder styles
-// the rest of the stack emits:
-//   - `$N` PostgreSQL positional placeholders (selects args[N-1]); and
-//   - `?` positional placeholders (each consumes the next arg in order), which
-//     the transpiler produces for prepared statements (convertPlaceholders) and
-//     a few internal queries.
-//
-// Placeholders inside single-quoted string literals, double-quoted identifiers,
-// and `--` / `/* */` comments are left untouched. Unmatched placeholders (no
-// corresponding arg) are passed through unchanged.
-func interpolateArgs(query string, args []any) string {
-	if len(args) == 0 {
-		return query
-	}
-
-	var b strings.Builder
-	b.Grow(len(query) + 16*len(args))
-	nextPositional := 0
-
-	for i := 0; i < len(query); {
-		ch := query[i]
-		switch {
-		case ch == '\'' || ch == '"':
-			// String literal ('...') or quoted identifier ("..."); copy verbatim,
-			// honoring doubled-quote escapes.
-			end := scanQuoted(query, i, ch)
-			b.WriteString(query[i:end])
-			i = end
-		case ch == '-' && i+1 < len(query) && query[i+1] == '-':
-			end := indexOrEnd(query, i+2, "\n")
-			b.WriteString(query[i:end])
-			i = end
-		case ch == '/' && i+1 < len(query) && query[i+1] == '*':
-			end := blockCommentEnd(query, i+2)
-			b.WriteString(query[i:end])
-			i = end
-		case ch == '?':
-			if nextPositional < len(args) {
-				b.WriteString(formatArgValue(args[nextPositional]))
-				nextPositional++
-			} else {
-				b.WriteByte(ch)
-			}
-			i++
-		case ch == '$' && i+1 < len(query) && query[i+1] >= '1' && query[i+1] <= '9':
-			j := i + 1
-			for j < len(query) && query[j] >= '0' && query[j] <= '9' {
-				j++
-			}
-			if n, err := strconv.Atoi(query[i+1 : j]); err == nil && n >= 1 && n <= len(args) {
-				b.WriteString(formatArgValue(args[n-1]))
-			} else {
-				b.WriteString(query[i:j])
-			}
-			i = j
-		default:
-			b.WriteByte(ch)
-			i++
-		}
-	}
-	return b.String()
+// Only canonical $n placeholders are accepted. The template is lexed with
+// the engine's rules (strings, E-string escapes, dollar quotes, nested comments,
+// identifiers containing '$' are not placeholders), every other placeholder
+// spelling (?, ?n, $name, $0) and every $n with n > len(args) is rejected,
+// and the result is re-lexed to confirm each replacement is exactly one
+// literal at its expected position. See sqlcore.SubstituteArgs. A non-nil
+// error means nothing may be sent to the worker.
+func interpolateArgs(query string, args []any) (string, error) {
+	return sqlcore.SubstituteArgs(query, args)
 }
-
-// scanQuoted returns the index just past a quoted region starting at start
-// (query[start] == quote), treating a doubled quote (” or "") as an escape.
-func scanQuoted(query string, start int, quote byte) int {
-	for i := start + 1; i < len(query); i++ {
-		if query[i] != quote {
-			continue
-		}
-		if i+1 < len(query) && query[i+1] == quote {
-			i++ // skip the doubled (escaped) quote
-			continue
-		}
-		return i + 1
-	}
-	return len(query)
-}
-
-func indexOrEnd(query string, start int, sub string) int {
-	if idx := strings.Index(query[start:], sub); idx >= 0 {
-		return start + idx + len(sub)
-	}
-	return len(query)
-}
-
-func blockCommentEnd(query string, start int) int {
-	if idx := strings.Index(query[start:], "*/"); idx >= 0 {
-		return start + idx + 2
-	}
-	return len(query)
-}
-
-// fixedLiteralBound bounds the literal formatArgValue renders for every
-// fixed-size scalar: bools, integers, floats and timestamps.
-const fixedLiteralBound = 48
 
 // ArgLiteralSizeBound returns an upper bound on len(formatArgValue(v)), the
-// size of v once inlined into a statement as a SQL literal. Strings can
-// double (every quote escaped) and byte slices are hex-encoded, so callers
-// building large parameterized statements use this to account for the
-// inlined form.
+// size of v once inlined into a statement as a SQL literal. It follows
+// sqlcore.FormatArgLiteral case by case, so callers building large
+// parameterized statements (the COPY fallbacks) can account for the inlined
+// form without rendering it.
 func ArgLiteralSizeBound(v any) int64 {
 	switch val := v.(type) {
 	case nil:
 		return int64(len("NULL"))
 	case string:
-		return 2*int64(len(val)) + 2
+		// '...' with every quote doubled.
+		return 2*int64(len(val)) + int64(len("''"))
 	case []byte:
-		return 2*int64(len(val)) + int64(len(`'\x'::BLOB`))
-	case bool, int, int8, int16, int32, int64, float32, float64, time.Time:
-		return fixedLiteralBound
+		// ('\xHH...'::BLOB): one four-byte escape per byte. A nil slice is
+		// NULL, which is shorter.
+		return 4*int64(len(val)) + int64(len("(''::BLOB)"))
+	case bool:
+		return int64(len("FALSE"))
+	case int, int8, int16, int32, int64:
+		// A negative number is parenthesized.
+		return int64(len("(-9223372036854775808)"))
+	case uint, uint8, uint16, uint32, uint64:
+		return int64(len("18446744073709551615"))
+	case float32, float64:
+		// The shortest round-trip form, parenthesized when negative. NaN and
+		// the infinities, ('-Infinity'::DOUBLE), are shorter.
+		return int64(len("(-2.2250738585072014e-308)"))
+	case time.Time:
+		// A quoted timestamp. Years outside 0..9999 are written in full,
+		// with a sign when negative.
+		return int64(len("'-292277022399-01-01 00:00:00.999999'"))
 	case *big.Int:
 		if val == nil {
-			return fixedLiteralBound
+			return int64(len("NULL"))
 		}
-		// Decimal digits never exceed BitLen/3 + 1; one more for the sign.
-		return int64(val.BitLen())/3 + 2
+		// Decimal digits never exceed BitLen/3 + 1; a negative number adds
+		// "(-" and ")".
+		return int64(val.BitLen())/3 + 4
 	default:
-		return 2*int64(len(fmt.Sprintf("%v", val))) + 2
+		// FormatArgLiteral refuses every other type, so nothing is inlined.
+		return 0
 	}
 }
 
-func formatArgValue(v any) string {
-	if v == nil {
-		return "NULL"
+// formatArgValue renders one argument as a SQL literal (see
+// sqlcore.FormatArgLiteral): a closed set of Go types, negative numbers in
+// parentheses, NaN/Infinity as typed DOUBLE literals, one \xHH escape per
+// BLOB byte, and strings refused if they hold a NUL byte or invalid UTF-8.
+func formatArgValue(v any) (string, error) {
+	lit, err := sqlcore.FormatArgLiteral(v)
+	if err != nil {
+		return "", err
 	}
-	switch val := v.(type) {
-	case string:
-		// DuckDB standard '...' literals (like standard-conforming PostgreSQL)
-		// treat backslash as a literal character — only the single quote needs
-		// doubling. Doubling backslashes here corrupts the value: '\\' is the
-		// two-character string \\, not an escape for \.
-		escaped := strings.ReplaceAll(val, "'", "''")
-		return "'" + escaped + "'"
-	case []byte:
-		return `'\x` + hex.EncodeToString(val) + `'::BLOB`
-	case bool:
-		if val {
-			return "TRUE"
-		}
-		return "FALSE"
-	case time.Time:
-		return "'" + val.Format("2006-01-02 15:04:05.999999") + "'"
-	case *big.Int:
-		return val.String()
-	case int:
-		return fmt.Sprintf("%d", val)
-	case int8:
-		return fmt.Sprintf("%d", val)
-	case int16:
-		return fmt.Sprintf("%d", val)
-	case int32:
-		return fmt.Sprintf("%d", val)
-	case int64:
-		return fmt.Sprintf("%d", val)
-	case float32:
-		return fmt.Sprintf("%g", val)
-	case float64:
-		return fmt.Sprintf("%g", val)
-	default:
-		// Treat unknown types as strings to avoid injection via Stringer.
-		// Same literal semantics as the string case: quote-double only.
-		s := fmt.Sprintf("%v", val)
-		s = strings.ReplaceAll(s, "'", "''")
-		return "'" + s + "'"
-	}
+	return lit.Text, nil
 }

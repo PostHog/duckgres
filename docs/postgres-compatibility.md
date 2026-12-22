@@ -124,7 +124,7 @@ Operational guidance: allow the import to complete, then manually deduplicate af
 | date / time / timestamp / timestamptz / interval | ✅ | `types_test.go::TestTypesDateTime`; server `TestEncode/DecodeDate/Timestamp/Time/Interval` | incl. ancient dates, microseconds |
 | boolean | ✅ | `types_test.go::TestTypesBoolean`; server `TestEncode/DecodeBool` | all literal forms (t/f/yes/no/1/0) |
 | uuid | ✅ | `types_test.go::TestTypesUUID`; server `TestEncodeDecodeUUID` | |
-| json / jsonb | ✅ | `types_test.go::TestTypesJSON`; server `TestEncodeJSON`/`TestEncodeBinaryJSON` | operators `-> ->> @> ?`; JSONPath `@?` skipped |
+| json / jsonb | ✅ | `types_test.go::TestTypesJSON`; server `TestEncodeJSON`/`TestEncodeBinaryJSON` | operators `-> ->> @>`; `?`, `?|`, `?&` are not supported (the engine reads `?` as a parameter; the extended protocol rejects them at Parse with `42601`); JSONPath `@?` skipped |
 | arrays | ✅ | `types_test.go::TestTypesArray` | subscript, slice, concat, contains, ANY/ALL |
 | NULL handling (all types) | ✅ | `types_test.go::TestTypesNullHandling` | |
 | Casts (`CAST`, `::`, implicit) | ✅ | `types_test.go::TestTypesCasting` | |
@@ -162,7 +162,7 @@ Operational guidance: allow the import to complete, then manually deduplicate af
 | Feature | Status | Test(s) | Notes |
 |---------|--------|---------|-------|
 | Simple query | ✅ | `protocol_test.go::TestProtocolSimpleQuery` | |
-| Extended query (Parse/Bind/Describe/Execute/Sync) | ✅ | `protocol_test.go::TestProtocolExtendedQuery`; server `conn_bind_test.go`, `conn_describe_test.go` | |
+| Extended query (Parse/Bind/Describe/Execute/Sync) | ✅ | `protocol_test.go::TestProtocolExtendedQuery`; server `conn_bind_test.go`, `conn_describe_test.go`, `conn_params_test.go` | Bind must supply exactly the number of parameters the statement has; a different count is `08P01`. Only `$1`…`$N` placeholders are supported; `?` and `$name` are rejected at Parse with `42601`. `$n` inside PREPARE/EXECUTE/function bodies is not counted. DECLARE CURSOR with parameters is `0A000` |
 | Portal suspension (Execute row limit / PortalSuspended) | ✅ | `portal_suspension_test.go::TestPortalSuspensionPaging` (raw-frontend paging); server `conn_portal_suspension_test.go` | Paging clients (JDBC `setFetchSize`, Hex) resume with repeat Execute; the query runs once. All portals are destroyed at transaction end (PostgreSQL parity + the same single-connection liveness rule as cursors); outside a transaction block, Sync destroys completed portals and keeps suspended ones so paging continues. Pre-fix, the first page was answered with CommandComplete — silent truncation at the client's page size |
 | Extended-query error recovery (skip-until-Sync, pipelining) | ✅ | server `conn_skip_until_sync_test.go`; clients `clients_test.go::TestExtendedQueryErrorHandling` | #718 |
 | Message size and session state limits | ✅ | server `conn_wire_limits_test.go`, `conn_session_limits_test.go`, `conn_copy_limits_test.go`; harness `wire_message_size_limit` | Query/Parse/Bind above `--max-wire-message-size` (default 32 MiB) fail with `54000` and the connection stays usable (PostgreSQL's limit is 1 GiB). Per session: 4,096 named prepared statements, 1,024 named portals, 256 cursors, 32 MiB retained state (`54000`); a shared per-process budget refuses with `53200`. COPY FROM STDIN streaming is not limited; the in-memory COPY fallbacks (BLOB columns over CSV, legacy binary) are bounded by the session limit |

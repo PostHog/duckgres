@@ -208,6 +208,7 @@ The Kubernetes worker allocator keeps its existing names:
 | `duckgres_worker_acquire_phase_seconds` | `org`, `phase`, `outcome` | Individual `hot_idle_claim`, `spawn`, or `activate` phase latency. |
 | `duckgres_query_total` | `org`, `status`, `reason` | One event per non-empty query attempt. Valid pairs: `success/none`; `failure/user`, `failure/canceled`, `failure/conflict`; `error/metadata_connection_lost`, `error/system`. |
 | `duckgres_query_duration_seconds` | `org` | Query execution latency. Use `duckgres_query_total` for terminal result counts. |
+| `duckgres_param_substitution_failures_total` | `reason` | Parameter values that were not put into SQL text (Flight executor, multi-statement rewrites, COPY). `template` is a statement with unsupported parameter syntax. `argument` is a value of an unsupported type or encoding. `shape` is output that failed the re-lex check. The statement is not run. |
 
 The older fleet-level `duckgres_control_plane_worker_*` metrics remain useful
 for process-wide worker counts, spawn time, and the approximate post-admission
