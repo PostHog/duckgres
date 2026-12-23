@@ -8,7 +8,7 @@
 # surface is the all-in-one duckgres binary (or the CP-only binary in
 # cmd/duckgres-controlplane), which routes queries to whichever worker
 # image the per-tenant `image` config-store column points at.
-FROM golang:1.27-bookworm AS builder
+FROM golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ libc6-dev curl gzip && rm -rf /var/lib/apt/lists/*
 
@@ -164,7 +164,7 @@ RUN if [ -n "$DUCKDB_BINDINGS_VERSION" ]; then \
       echo "Verified: duckgres-worker linked against duckdb-go-bindings@$embedded" ; \
     fi
 
-FROM chainguard/wolfi-base:latest
+FROM chainguard/wolfi-base:latest@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7f32f56e61135f13151995385fc
 
 # libstdc++ is the C++ runtime the CGO-linked DuckDB engine needs — present
 # implicitly on debian-slim, but not in wolfi-base.
