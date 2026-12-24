@@ -1,10 +1,37 @@
 #!/usr/bin/env bash
 set -u
+
+# Required environment:
+#   DSN         libpq keyword/value connection string without a password,
+#               e.g. "host=<host> port=5432 dbname=<db> user=<user> sslmode=require"
+#   PGPASSWORD  password for the DSN user
+# Optional environment:
+#   KUBE_CONTEXT  kubectl context used to port-forward Loki; Loki capture is skipped when unset
+#   AWS_PROFILE   AWS profile used for the identity preflight check
+: "${DSN:?set DSN to a libpq keyword/value connection string (without a password)}"
+: "${PGPASSWORD:?set PGPASSWORD}"
+if [[ "${DSN}" == *://* ]]; then
+  printf 'DSN must be a libpq keyword/value string (host=... port=... dbname=... user=...), not a URI\n' >&2
+  exit 2
+fi
+if printf '%s' "${DSN}" | grep -Eiq 'password[[:space:]]*='; then
+  printf 'DSN must not contain a password; set PGPASSWORD instead\n' >&2
+  exit 2
+fi
+export PGPASSWORD
+
+# Print the value of a keyword from DSN (last occurrence wins, matching libpq).
+dsn_get() {
+  printf '%s\n' "${DSN}" | tr -s '[:space:]' '\n' | sed -n "s/^$1=//p" | tail -n 1 | tr -d "'"
+}
+DSN_HOST="$(dsn_get host)"
+DSN_PORT="$(dsn_get port)"
+DSN_DBNAME="$(dsn_get dbname)"
+DSN_USER="$(dsn_get user)"
+KUBE_CONTEXT="${KUBE_CONTEXT:-}"
+
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 SCHEMA="${SCHEMA:-duckgres_dev_scenarios_${RUN_ID}}"
-DSN="${DSN:-host=perfdev.dw.dev.postwh.com port=5432 dbname=perfdev user=bill sslmode=require}"
-export AWS_PROFILE="${AWS_PROFILE:-mw-dev}"
-export PGPASSWORD="${PGPASSWORD:-dev-bill055}"
 
 ROOT_DIR="$(pwd)"
 ARTIFACT_DIR="${ROOT_DIR}/artifacts/dev-deploy-scenarios/${RUN_ID}"
@@ -110,6 +137,7 @@ loki_query() {
   local query="$2"
   local start_ns="${3:-${RUN_START_NS}}"
   local end_ns="${4:-$(now_ns)}"
+  [[ -n "${LOKI_PID}" ]] || return 0
   curl -sS -G "${LOKI_URL}/loki/api/v1/query_range" \
     --data-urlencode "query=${query}" \
     --data-urlencode "start=${start_ns}" \
@@ -137,21 +165,28 @@ cat >"${REPORT}" <<EOF
 
 - Run ID: \`${RUN_ID}\`
 - Schema: \`${SCHEMA}\`
-- DSN: \`${DSN}\`
-- AWS profile: \`${AWS_PROFILE}\`
+- Target: \`host=${DSN_HOST:-<default>} port=${DSN_PORT:-<default>} dbname=${DSN_DBNAME:-<default>}\`
+- AWS profile: \`${AWS_PROFILE:-<unset>}\`
+- Kube context: \`${KUBE_CONTEXT:-<unset; Loki capture skipped>}\`
 - Started UTC: \`${RUN_START_ISO}\`
 - Artifact directory: \`${ARTIFACT_DIR}\`
 
 EOF
 
 run_command preflight aws_identity aws sts get-caller-identity || true
-run_command preflight network_check nc -vz perfdev.dw.dev.postwh.com 5432 || true
+if [[ -n "${DSN_HOST}" ]]; then
+  run_command preflight network_check nc -vz "${DSN_HOST}" "${DSN_PORT:-5432}" || true
+fi
 run_sql preflight psql_connect "SELECT '${RUN_ID}:preflight:connect' AS marker, 1 AS ok; SELECT current_database(), current_user;"
 
-kubectl --context posthog-mw-dev -n monitoring port-forward "svc/loki-logs-read" "${LOKI_PORT}:3100" >"${ARTIFACT_DIR}/loki/port-forward.out" 2>"${ARTIFACT_DIR}/loki/port-forward.err" &
-LOKI_PID=$!
-sleep 2
-run_command preflight loki_ready curl -sS "${LOKI_URL}/ready" || true
+if [[ -n "${KUBE_CONTEXT}" ]]; then
+  kubectl --context "${KUBE_CONTEXT}" -n monitoring port-forward "svc/loki-logs-read" "${LOKI_PORT}:3100" >"${ARTIFACT_DIR}/loki/port-forward.out" 2>"${ARTIFACT_DIR}/loki/port-forward.err" &
+  LOKI_PID=$!
+  sleep 2
+  run_command preflight loki_ready curl -sS "${LOKI_URL}/ready" || true
+else
+  printf 'KUBE_CONTEXT is not set; skipping Loki port-forward and log capture\n' >&2
+fi
 
 run_sql setup create_schema "DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE; CREATE SCHEMA ${SCHEMA};"
 run_sql setup create_events "CREATE TABLE ${SCHEMA}.events AS
@@ -376,7 +411,7 @@ NEG_START_ISO="$(now_iso)"
 NEG_START="$(now_ms)"
 PGPASSWORD='wrong-password' psql "${DSN}" -v ON_ERROR_STOP=1 -c "SELECT '${RUN_ID}:negative_auth:wrong_password' AS marker, 1;" >"${ARTIFACT_DIR}/outputs/negative_wrong_password.out" 2>"${ARTIFACT_DIR}/outputs/negative_wrong_password.err"
 NEG_WRONG_RC=$?
-psql "host=perfdev.dw.dev.postwh.com port=5432 dbname=missing_db user=bill sslmode=require" -v ON_ERROR_STOP=1 -c "SELECT '${RUN_ID}:negative_auth:missing_db' AS marker, 1;" >"${ARTIFACT_DIR}/outputs/negative_missing_db.out" 2>"${ARTIFACT_DIR}/outputs/negative_missing_db.err"
+psql "${DSN} dbname=missing_db" -v ON_ERROR_STOP=1 -c "SELECT '${RUN_ID}:negative_auth:missing_db' AS marker, 1;" >"${ARTIFACT_DIR}/outputs/negative_missing_db.out" 2>"${ARTIFACT_DIR}/outputs/negative_missing_db.err"
 NEG_DB_RC=$?
 run_sql negative_auth negative_valid_after "SELECT '${RUN_ID}:negative_auth:valid_after' AS marker, 1 AS ok;"
 record_summary negative_auth wrong_password_and_missing_db "${NEG_START_ISO}" "$(now_iso)" "$(elapsed_ms "${NEG_START}")" "wrong=${NEG_WRONG_RC},db=${NEG_DB_RC}/expected-failure"
@@ -388,7 +423,9 @@ activity_snapshot after_cleanup
 RUN_END_NS="$(now_ns)"
 RUN_END_ISO="$(now_iso)"
 loki_query run_id '{namespace="duckgres"} |= "'"${RUN_ID}"'"' "${RUN_START_NS}" "${RUN_END_NS}"
-loki_query user_bill '{namespace="duckgres"} |= "user=bill"' "${RUN_START_NS}" "${RUN_END_NS}"
+if [[ -n "${DSN_USER}" ]]; then
+  loki_query dsn_user '{namespace="duckgres"} |= "user='"${DSN_USER}"'"' "${RUN_START_NS}" "${RUN_END_NS}"
+fi
 loki_query pressure '{namespace="duckgres"} |~ "queue|timeout|capacity|spawn|pre-warm|ERROR|panic"' "${RUN_START_NS}" "${RUN_END_NS}"
 
 {
@@ -408,7 +445,7 @@ loki_query pressure '{namespace="duckgres"} |~ "queue|timeout|capacity|spawn|pre
   printf '\n## Key Evidence\n\n'
   printf -- '- Baseline pg_stat_activity count: `%s`\n' "${BASELINE_COUNT}"
   printf -- '- Loki RUN_ID match count: `%s`\n' "$(cat "${ARTIFACT_DIR}/loki/run_id.count" 2>/dev/null || printf unknown)"
-  printf -- '- Loki user=bill match count: `%s`\n' "$(cat "${ARTIFACT_DIR}/loki/user_bill.count" 2>/dev/null || printf unknown)"
+  printf -- '- Loki DSN user match count: `%s`\n' "$(cat "${ARTIFACT_DIR}/loki/dsn_user.count" 2>/dev/null || printf unknown)"
   printf -- '- Loki pressure/error match count: `%s`\n' "$(cat "${ARTIFACT_DIR}/loki/pressure.count" 2>/dev/null || printf unknown)"
   printf '\n## Notes\n\n'
   printf -- '- Expected-failure scenarios include missing table, temp table isolation from a different session, unsupported catalog privilege if not implemented, cancel, killed client, wrong password, and missing database.\n'

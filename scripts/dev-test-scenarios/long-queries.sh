@@ -8,14 +8,56 @@ Usage: bash scripts/dev-test-scenarios/long-queries.sh
 Runs both long-query suites:
   1. Long-query boundary, cancel, and killed-client scenarios.
   2. One-hour long-query boundary scenario.
+
+Required environment:
+  DSN           libpq keyword/value connection string without a password,
+                e.g. "host=<host> port=5432 dbname=<db> user=<user> sslmode=require"
+  PGPASSWORD    password for the DSN user
+
+Optional environment:
+  KUBE_CONTEXT  kubectl context used to port-forward Loki; Loki capture is skipped when unset
 USAGE
 }
+
+require_conn_env() {
+  : "${DSN:?set DSN to a libpq keyword/value connection string (without a password)}"
+  : "${PGPASSWORD:?set PGPASSWORD}"
+  if [[ "${DSN}" == *://* ]]; then
+    printf 'DSN must be a libpq keyword/value string (host=... port=... dbname=... user=...), not a URI\n' >&2
+    exit 2
+  fi
+  if printf '%s' "${DSN}" | grep -Eiq 'password[[:space:]]*='; then
+    printf 'DSN must not contain a password; set PGPASSWORD instead\n' >&2
+    exit 2
+  fi
+  export DSN PGPASSWORD
+}
+
+# Print the value of a keyword from DSN (last occurrence wins, matching libpq).
+dsn_get() {
+  printf '%s\n' "${DSN}" | tr -s '[:space:]' '\n' | sed -n "s/^$1=//p" | tail -n 1 | tr -d "'"
+}
+
+dsn_target() {
+  printf 'host=%s port=%s dbname=%s' "$(dsn_get host)" "$(dsn_get port)" "$(dsn_get dbname)"
+}
+
+# Start a Loki port-forward when KUBE_CONTEXT is set; sets LOKI_PID.
+start_loki_port_forward() {
+  if [[ -z "${KUBE_CONTEXT:-}" ]]; then
+    printf 'KUBE_CONTEXT is not set; skipping Loki port-forward and log capture\n' >&2
+    return 0
+  fi
+  kubectl --context "${KUBE_CONTEXT}" -n monitoring port-forward svc/loki-logs-read "${LOKI_PORT}:3100" >"${ARTIFACT_DIR}/loki/port-forward.out" 2>"${ARTIFACT_DIR}/loki/port-forward.err" &
+  LOKI_PID=$!
+  sleep 2
+  curl -sS "${LOKI_URL}/ready" >"${ARTIFACT_DIR}/loki/ready.out" 2>"${ARTIFACT_DIR}/loki/ready.err" || true
+}
+
 run_long_boundaries() {
 
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 SCHEMA="${SCHEMA:-duckgres_long_boundary_${RUN_ID}}"
-DSN="${DSN:-host=perfdev.dw.dev.postwh.com port=5432 dbname=perfdev user=bill sslmode=require}"
-export PGPASSWORD="${PGPASSWORD:-dev-bill055}"
 
 ROOT_DIR="$(pwd)"
 ARTIFACT_DIR="${ROOT_DIR}/artifacts/dev-deploy-scenarios/${RUN_ID}-long-boundaries"
@@ -78,6 +120,7 @@ activity_snapshot() {
 
 loki_query() {
   local name="$1" query="$2"
+  [[ -n "${LOKI_PID}" ]] || return 0
   curl -sS -G "${LOKI_URL}/loki/api/v1/query_range" \
     --data-urlencode "query=${query}" \
     --data-urlencode "start=${RUN_START_NS}" \
@@ -99,17 +142,15 @@ printf 'scenario\tname\tstart_utc\tend_utc\telapsed_ms\trc\texpected\n' >"${SUMM
 RUN_START_ISO="$(now_iso)"
 RUN_START_NS="$(now_ns)"
 
-kubectl --context posthog-mw-dev -n monitoring port-forward svc/loki-logs-read "${LOKI_PORT}:3100" >"${ARTIFACT_DIR}/loki/port-forward.out" 2>"${ARTIFACT_DIR}/loki/port-forward.err" &
-LOKI_PID=$!
-sleep 2
-curl -sS "${LOKI_URL}/ready" >"${ARTIFACT_DIR}/loki/ready.out" 2>"${ARTIFACT_DIR}/loki/ready.err" || true
+start_loki_port_forward
 
 cat >"${REPORT}" <<EOF
 # Long Query Boundary Run
 
 - Run ID: \`${RUN_ID}\`
 - Schema: \`${SCHEMA}\`
-- DSN: \`${DSN}\`
+- Target: \`$(dsn_target)\`
+- Kube context: \`${KUBE_CONTEXT:-<unset; Loki capture skipped>}\`
 - Started UTC: \`${RUN_START_ISO}\`
 - Artifact directory: \`${ARTIFACT_DIR}\`
 
@@ -123,7 +164,10 @@ cat >"${REPORT}" <<EOF
 
 EOF
 
-run_sql preflight connect "SELECT '${RUN_ID}:long_boundary:preflight' AS marker, current_database(), current_user;"
+if ! run_sql preflight connect "SELECT '${RUN_ID}:long_boundary:preflight' AS marker, current_database(), current_user;"; then
+  printf 'preflight connection failed; see %s\n' "${ARTIFACT_DIR}/outputs/connect.err" >&2
+  return 1
+fi
 run_sql setup create_schema "DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE; CREATE SCHEMA ${SCHEMA};"
 run_sql setup create_events_3m "CREATE TABLE ${SCHEMA}.events AS
 SELECT
@@ -216,8 +260,6 @@ run_hour_boundary() {
 
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 SCHEMA="${SCHEMA:-duckgres_hour_boundary_${RUN_ID}}"
-DSN="${DSN:-host=perfdev.dw.dev.postwh.com port=5432 dbname=perfdev user=bill sslmode=require}"
-export PGPASSWORD="${PGPASSWORD:-dev-bill055}"
 
 ROOT_DIR="$(pwd)"
 ARTIFACT_DIR="${ROOT_DIR}/artifacts/dev-deploy-scenarios/${RUN_ID}-hour-boundary"
@@ -272,6 +314,7 @@ snapshot_activity() {
 
 loki_query() {
   local name="$1" query="$2"
+  [[ -n "${LOKI_PID}" ]] || return 0
   curl -sS -G "${LOKI_URL}/loki/api/v1/query_range" \
     --data-urlencode "query=${query}" \
     --data-urlencode "start=${RUN_START_NS}" \
@@ -297,17 +340,15 @@ printf 'scenario\tname\tstart_utc\tend_utc\telapsed_ms\trc\texpected\n' >"${SUMM
 RUN_START_ISO="$(now_iso)"
 RUN_START_NS="$(now_ns)"
 
-kubectl --context posthog-mw-dev -n monitoring port-forward svc/loki-logs-read "${LOKI_PORT}:3100" >"${ARTIFACT_DIR}/loki/port-forward.out" 2>"${ARTIFACT_DIR}/loki/port-forward.err" &
-LOKI_PID=$!
-sleep 2
-curl -sS "${LOKI_URL}/ready" >"${ARTIFACT_DIR}/loki/ready.out" 2>"${ARTIFACT_DIR}/loki/ready.err" || true
+start_loki_port_forward
 
 cat >"${REPORT}" <<EOF
 # One-Hour Long Query Boundary Run
 
 - Run ID: \`${RUN_ID}\`
 - Schema: \`${SCHEMA}\`
-- DSN: \`${DSN}\`
+- Target: \`$(dsn_target)\`
+- Kube context: \`${KUBE_CONTEXT:-<unset; Loki capture skipped>}\`
 - Started UTC: \`${RUN_START_ISO}\`
 - Artifact directory: \`${ARTIFACT_DIR}\`
 
@@ -317,7 +358,10 @@ Run one long analytical self-join intended to stay active across 10m, 30m, and 6
 
 EOF
 
-run_sql preflight connect "SELECT '${RUN_ID}:hour_boundary:preflight' AS marker, current_database(), current_user;"
+if ! run_sql preflight connect "SELECT '${RUN_ID}:hour_boundary:preflight' AS marker, current_database(), current_user;"; then
+  printf 'preflight connection failed; see %s\n' "${ARTIFACT_DIR}/outputs/connect.err" >&2
+  return 1
+fi
 run_sql setup create_schema "DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE; CREATE SCHEMA ${SCHEMA};"
 run_sql setup create_events_14m "CREATE TABLE ${SCHEMA}.events AS
 SELECT
@@ -407,13 +451,21 @@ printf '%s\n' "${REPORT}"
 suite="${1:-all}"
 case "${suite}" in
   __long-boundaries)
+    require_conn_env
     run_long_boundaries
     ;;
   __hour-boundary)
+    require_conn_env
     run_hour_boundary
     ;;
   all)
+    require_conn_env
     "${BASH_SOURCE[0]}" __long-boundaries
+    rc=$?
+    if [[ "${rc}" -ne 0 ]]; then
+      printf 'long-boundaries suite failed (exit %s); skipping hour-boundary suite\n' "${rc}" >&2
+      exit "${rc}"
+    fi
     "${BASH_SOURCE[0]}" __hour-boundary
     ;;
   -h|--help|help)
