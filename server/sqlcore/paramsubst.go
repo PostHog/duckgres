@@ -1,12 +1,14 @@
 package sqlcore
 
 import (
+	"context"
 	"math"
 	"math/big"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -27,8 +29,8 @@ import (
 //     merging across a replacement boundary, a new comment, a string
 //     continuation, an unresolved parameter) is an internal error.
 //
-// Errors are *ParamError values. Their messages never include statement text
-// or argument values.
+// Parameter errors never include statement text or argument values. Admission
+// errors from a caller's render budget are returned as-is.
 
 // LiteralKind names the grammar a substituted literal must follow.
 type LiteralKind uint8
@@ -140,6 +142,40 @@ func FormatArgLiteral(v any) (Literal, error) {
 	}
 }
 
+// ArgLiteralSizeBound estimates the rendered size without materializing the
+// literal. COPY uses the same estimate to size its fallback INSERT batches.
+func ArgLiteralSizeBound(v any) int64 {
+	switch val := v.(type) {
+	case nil:
+		return int64(len("NULL"))
+	case string:
+		return int64(len(val)) + int64(strings.Count(val, "'")) + int64(len("''"))
+	case []byte:
+		if val == nil {
+			return int64(len("NULL"))
+		}
+		return 4*int64(len(val)) + int64(len("(''::BLOB)"))
+	case bool:
+		return int64(len("FALSE"))
+	case int, int8, int16, int32, int64:
+		return int64(len("(-9223372036854775808)"))
+	case uint, uint8, uint16, uint32, uint64:
+		return int64(len("18446744073709551615"))
+	case float32, float64:
+		return int64(len("(-2.2250738585072014e-308)"))
+	case time.Time:
+		return int64(len("'-292277022399-01-01 00:00:00.999999'"))
+	case *big.Int:
+		if val == nil {
+			return int64(len("NULL"))
+		}
+		// At most BitLen/3 + 1 decimal digits, plus a sign and parentheses.
+		return int64(val.BitLen())/3 + 4
+	default:
+		return 0 // FormatArgLiteral rejects this type.
+	}
+}
+
 func formatStringLiteral(s string) (Literal, error) {
 	if !utf8.ValidString(s) {
 		return Literal{}, paramErr(sqlStateCharacterNotInRepertoire, "invalid byte sequence for encoding \"UTF8\" in parameter value")
@@ -150,7 +186,22 @@ func formatStringLiteral(s string) (Literal, error) {
 	// The engine's standard '...' literals (like standard-conforming
 	// PostgreSQL) treat backslash as an ordinary character; only the quote
 	// is doubled.
-	return Literal{LitString, "'" + strings.ReplaceAll(s, "'", "''") + "'"}, nil
+	quotes := strings.Count(s, "'")
+	if quotes == 0 {
+		return Literal{LitString, "'" + s + "'"}, nil
+	}
+	var sb strings.Builder
+	sb.Grow(len(s) + quotes + 2)
+	sb.WriteByte('\'')
+	for range quotes {
+		at := strings.IndexByte(s, '\'')
+		sb.WriteString(s[:at])
+		sb.WriteString("''")
+		s = s[at+1:]
+	}
+	sb.WriteString(s)
+	sb.WriteByte('\'')
+	return Literal{LitString, sb.String()}, nil
 }
 
 const hexDigits = "0123456789abcdef"
@@ -198,10 +249,6 @@ func literalTokens(lit Literal) ([]Token, bool) {
 	if !literalTextMatches(lit) {
 		return nil, false
 	}
-	toks, err := LexSQL(lit.Text)
-	if err != nil {
-		return nil, false
-	}
 	var want []TokenKind
 	switch lit.Kind {
 	case LitNull, LitBool:
@@ -217,7 +264,8 @@ func literalTokens(lit Literal) ([]Token, bool) {
 	default:
 		return nil, false
 	}
-	if len(toks) != len(want) {
+	toks, err := lexSQL(lit.Text, len(want))
+	if err != nil || len(toks) != len(want) {
 		return nil, false
 	}
 	for i, k := range want {
@@ -327,36 +375,108 @@ func isUnsignedNumberText(t string) bool {
 // for args[n-1] and verifies the result (see the file comment). With no
 // args, a template that references any parameter is rejected.
 func SubstituteArgs(template string, args []any) (string, error) {
+	sql, _, err := SubstituteArgsContext(context.Background(), template, args)
+	return sql, err
+}
+
+// The Flight transport cannot carry a message over 1 GiB. Cap intermediate
+// literal text and assembled SQL even for callers without a render budget.
+const maxRenderedSQLBytes int64 = 1 << 30
+
+type paramRenderBudgetKey struct{}
+
+type paramRenderBudget struct {
+	reserve func(int64) error
+	release func(int64)
+}
+
+// WithParamRenderBudget enables admission for parameter rendering on ctx.
+// A failed reservation does not charge any bytes.
+func WithParamRenderBudget(ctx context.Context, reserve func(int64) error, release func(int64)) context.Context {
+	return context.WithValue(ctx, paramRenderBudgetKey{}, paramRenderBudget{reserve: reserve, release: release})
+}
+
+func (b paramRenderBudget) charge(n int64) (release func(), err error) {
+	if n == 0 || b.reserve == nil {
+		return func() {}, nil
+	}
+	if err := b.reserve(n); err != nil {
+		return nil, err
+	}
+	return func() { b.release(n) }, nil
+}
+
+func renderedSQLLimitError() *ParamError {
+	return paramErr("54000", "parameter rendering exceeds the SQL statement size limit")
+}
+
+// SubstituteArgsContext reserves render memory before allocating literals or
+// the assembled SQL. On success, release returns the bytes held for the SQL
+// and its encoded request. Call it once the rendered statement has been used.
+// On failure all reservations are released before returning.
+func SubstituteArgsContext(ctx context.Context, template string, args []any) (string, func(), error) {
+	budget, _ := ctx.Value(paramRenderBudgetKey{}).(paramRenderBudget)
+	var literalBytes int64
+	for _, a := range args {
+		n := ArgLiteralSizeBound(a)
+		if n > maxRenderedSQLBytes-literalBytes {
+			return "", nil, renderedSQLLimitError()
+		}
+		literalBytes += n
+	}
+	// Each literal has a slot and up to six tokens, plus the lexer's extra
+	// slot for checking that the literal did not produce another token.
+	const bytesPerLiteral = int64(unsafe.Sizeof(Literal{}) + unsafe.Sizeof([]Token{}) + 7*unsafe.Sizeof(Token{}))
+	releaseLiterals, err := budget.charge(literalBytes + int64(len(args))*bytesPerLiteral)
+	if err != nil {
+		return "", nil, err
+	}
+	defer releaseLiterals()
+
 	lits := make([]Literal, len(args))
 	for i, a := range args {
 		lit, err := FormatArgLiteral(a)
 		if err != nil {
 			paramSubstitutionFailures.WithLabelValues(substFailureArgument).Inc()
 			if pe, ok := err.(*ParamError); ok {
-				return "", &ParamError{Code: pe.Code, Msg: pe.Msg + " (parameter $" + strconv.Itoa(i+1) + ")"}
+				return "", nil, &ParamError{Code: pe.Code, Msg: pe.Msg + " (parameter $" + strconv.Itoa(i+1) + ")"}
 			}
-			return "", err
+			return "", nil, err
 		}
 		lits[i] = lit
 	}
-	return SubstituteLiterals(template, lits)
+	return substituteLiterals(template, lits, budget)
 }
 
 // ValidateArgs runs SubstituteArgs and discards the statement. Callers use it
 // to check every statement of a multi-step rewrite before running any.
 func ValidateArgs(template string, args []any) error {
-	_, err := SubstituteArgs(template, args)
+	return ValidateArgsContext(context.Background(), template, args)
+}
+
+// ValidateArgsContext validates substitution with the caller's render budget
+// and releases the rendered SQL before returning.
+func ValidateArgsContext(ctx context.Context, template string, args []any) error {
+	_, release, err := SubstituteArgsContext(ctx, template, args)
+	if err == nil {
+		release()
+	}
 	return err
 }
 
 // SubstituteLiterals is SubstituteArgs for already-rendered literals.
 func SubstituteLiterals(template string, lits []Literal) (string, error) {
+	sql, _, err := substituteLiterals(template, lits, paramRenderBudget{})
+	return sql, err
+}
+
+func substituteLiterals(template string, lits []Literal, budget paramRenderBudget) (string, func(), error) {
 	litToks := make([][]Token, len(lits))
 	for i, lit := range lits {
 		toks, ok := literalTokens(lit)
 		if !ok {
 			paramSubstitutionFailures.WithLabelValues(substFailureShape).Inc()
-			return "", errShape()
+			return "", nil, errShape()
 		}
 		litToks[i] = toks
 	}
@@ -365,22 +485,60 @@ func SubstituteLiterals(template string, lits []Literal) (string, error) {
 	toks, err := LexSQL(norm)
 	if err != nil {
 		paramSubstitutionFailures.WithLabelValues(substFailureTemplate).Inc()
-		return "", lexErrorToParamError(err)
+		return "", nil, lexErrorToParamError(err)
 	}
 
-	var out strings.Builder
-	out.Grow(len(norm) + 16*len(lits))
-	// expected is the token stream the assembled statement must lex to, with
-	// the exact text each token must have.
-	expected := make([]expectedToken, 0, len(toks)+3*len(lits))
-	delta := 0
-	prev := 0
+	// Size and validate all replacements before allocating the output or the
+	// expected token stream. Count every occurrence of each $n.
+	var replacementBytes int64
+	remainingBytes := int64(len(norm))
+	expectedTokens := len(toks)
 	for _, tok := range toks {
 		n, err := checkParamToken(norm, tok)
 		if err != nil {
 			paramSubstitutionFailures.WithLabelValues(substFailureTemplate).Inc()
-			return "", err
+			return "", nil, err
 		}
+		if n == 0 {
+			continue
+		}
+		if n > len(lits) {
+			paramSubstitutionFailures.WithLabelValues(substFailureTemplate).Inc()
+			return "", nil, paramErr(sqlStateUndefinedParameter, "there is no parameter $%d", n)
+		}
+		size := int64(len(lits[n-1].Text))
+		if size > maxRenderedSQLBytes-replacementBytes {
+			return "", nil, renderedSQLLimitError()
+		}
+		replacementBytes += size
+		remainingBytes -= int64(tok.End - tok.Start)
+		expectedTokens += len(litToks[n-1]) - 1
+	}
+	renderedBytes := remainingBytes + replacementBytes
+	if renderedBytes > maxRenderedSQLBytes {
+		return "", nil, renderedSQLLimitError()
+	}
+	// The shape check builds two token buffers sized by the token count,
+	// independent of the bytes taken by an expanded literal.
+	shapeBytes := int64(expectedTokens)*int64(unsafe.Sizeof(expectedToken{})+unsafe.Sizeof(Token{})) + int64(unsafe.Sizeof(Token{}))
+	releaseShape, err := budget.charge(shapeBytes)
+	if err != nil {
+		return "", nil, err
+	}
+	defer releaseShape()
+	releaseSQL, err := budget.charge(2 * renderedBytes)
+	if err != nil {
+		return "", nil, err
+	}
+
+	var out strings.Builder
+	out.Grow(int(renderedBytes))
+	// expected is the token stream the assembled statement must lex to, with
+	// the exact text each token must have.
+	expected := make([]expectedToken, 0, expectedTokens)
+	delta := 0
+	prev := 0
+	for _, tok := range toks {
 		if tok.Kind != TokParam {
 			expected = append(expected, expectedToken{
 				tok:  Token{Kind: tok.Kind, Start: tok.Start + delta, End: tok.End + delta, Continued: tok.Continued},
@@ -388,10 +546,7 @@ func SubstituteLiterals(template string, lits []Literal) (string, error) {
 			})
 			continue
 		}
-		if n > len(lits) {
-			paramSubstitutionFailures.WithLabelValues(substFailureTemplate).Inc()
-			return "", paramErr(sqlStateUndefinedParameter, "there is no parameter $%d", n)
-		}
+		n, _ := PositionalParamNumber(norm[tok.Start:tok.End]) // validated during sizing
 		out.WriteString(norm[prev:tok.Start])
 		at := out.Len()
 		lit := lits[n-1]
@@ -409,10 +564,11 @@ func SubstituteLiterals(template string, lits []Literal) (string, error) {
 	assembled := out.String()
 
 	if !shapeMatches(assembled, expected) {
+		releaseSQL()
 		paramSubstitutionFailures.WithLabelValues(substFailureShape).Inc()
-		return "", errShape()
+		return "", nil, errShape()
 	}
-	return assembled, nil
+	return assembled, releaseSQL, nil
 }
 
 type expectedToken struct {
@@ -426,10 +582,10 @@ type expectedToken struct {
 // replacement boundary, a comment or string continuation created by a
 // replacement, or a parameter left unresolved all change that stream.
 func shapeMatches(assembled string, expected []expectedToken) bool {
-	if NormalizeUnicodeSpaces(assembled) != assembled {
+	if _, changed := duckdbStripUnicodeSpacesOnce(assembled, true); changed {
 		return false
 	}
-	got, err := LexSQL(assembled)
+	got, err := lexSQL(assembled, len(expected))
 	if err != nil || len(got) != len(expected) {
 		return false
 	}

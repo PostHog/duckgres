@@ -12,6 +12,7 @@ import (
 	pg_query "github.com/pganalyze/pg_query_go/v18"
 	"github.com/posthog/duckgres/internal/pgparse"
 	"github.com/posthog/duckgres/server/observe"
+	"github.com/posthog/duckgres/server/sqlcore"
 	"github.com/posthog/duckgres/server/usersecrets"
 	"github.com/posthog/duckgres/server/wire"
 	"go.opentelemetry.io/otel/attribute"
@@ -481,11 +482,13 @@ func (c *clientConn) handleDescribe(body []byte) {
 		// statement under its own fresh context and reports the real error.
 		probeCtx, probeCleanup := c.queryContextInner(false)
 		defer probeCleanup()
+		probeCtx = sqlcore.WithParamRenderBudget(probeCtx, c.reserveSessionBytes, c.releaseSessionBytes)
 		rows, err := c.executor.QueryContext(probeCtx, describeQuery, args...)
 		if err != nil {
 			// A rejected parameter substitution is the statement's real
 			// error, not a reason to describe it as returning no rows.
 			if code, msg, ok := paramErrorState(err); ok {
+				c.setTxError()
 				c.sendError("ERROR", code, msg)
 				return
 			}
@@ -629,12 +632,12 @@ func (c *clientConn) handleDescribe(body []byte) {
 
 		// For SELECT, we need to describe the result columns
 		// We'll do a trial query with LIMIT 0 to get column info
-		args, err := p.decodeParams()
+		args, releaseArgs, err := c.decodePortalParams(p)
 		if err != nil {
-			// PostgreSQL returns 08P01 (protocol violation) for malformed binary data
-			c.sendError("ERROR", "08P01", fmt.Sprintf("insufficient data left in message: %v", err))
+			c.sendParamDecodeError(err)
 			return
 		}
+		defer releaseArgs()
 
 		// Try to get column info without fully executing expensive queries.
 		describeQuery := strings.TrimRight(strings.TrimSpace(p.stmt.convertedQuery), ";")
@@ -648,11 +651,13 @@ func (c *clientConn) handleDescribe(body []byte) {
 		// CancelRequest registration, no disconnect monitor).
 		probeCtx, probeCleanup := c.queryContextInner(false)
 		defer probeCleanup()
+		probeCtx = sqlcore.WithParamRenderBudget(probeCtx, c.reserveSessionBytes, c.releaseSessionBytes)
 		rows, err := c.executor.QueryContext(probeCtx, describeQuery, args...)
 		if err != nil {
 			// A rejected parameter substitution is the statement's real
 			// error, not a reason to describe it as returning no rows.
 			if code, msg, ok := paramErrorState(err); ok {
+				c.setTxError()
 				c.sendError("ERROR", code, msg)
 				return
 			}
@@ -787,12 +792,12 @@ func (c *clientConn) handleExecute(body []byte) {
 	}
 
 	// Convert parameter values to interface{}, handling binary format
-	args, err := p.decodeParams()
+	args, releaseArgs, err := c.decodePortalParams(p)
 	if err != nil {
-		// PostgreSQL returns 08P01 (protocol violation) for malformed binary data
-		c.sendError("ERROR", "08P01", fmt.Sprintf("insufficient data left in message: %v", err))
+		c.sendParamDecodeError(err)
 		return
 	}
+	defer releaseArgs()
 
 	upperQuery := strings.ToUpper(strings.TrimSpace(p.stmt.query))
 	cmdType := c.getCommandType(upperQuery)
@@ -945,6 +950,7 @@ func (c *clientConn) handleExecute(body []byte) {
 		c.executeMultiStatementExtended(p.stmt.statements, p.stmt.cleanupStatements, args, p.resultFormats, p.described, stmtCtx)
 		return
 	}
+	stmtCtx = sqlcore.WithParamRenderBudget(stmtCtx, c.reserveSessionBytes, c.releaseSessionBytes)
 
 	originalQuery := p.stmt.query
 	transpiledQuery := p.stmt.transpiledQuery
