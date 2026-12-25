@@ -94,9 +94,22 @@ func normalizedParamTypes(declared []int32, n int) []int32 {
 // the client as its own error rather than a generic one. ok is false for any
 // other error, reported as a syntax error with its own message.
 func paramErrorState(err error) (code, msg string, ok bool) {
+	var limitErr *protocolLimitError
+	if errors.As(err, &limitErr) {
+		return limitErr.Code, limitErr.Message, true
+	}
 	var pe *sqlcore.ParamError
 	if errors.As(err, &pe) {
 		return pe.Code, pe.Msg, true
 	}
 	return "42601", err.Error(), false
+}
+
+func (c *clientConn) sendParamDecodeError(err error) {
+	c.setTxError()
+	if isProtocolLimitError(err) {
+		c.sendProtocolLimitError(err)
+		return
+	}
+	c.sendError("ERROR", "08P01", "insufficient data left in message: "+err.Error())
 }

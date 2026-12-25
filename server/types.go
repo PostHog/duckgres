@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/posthog/duckgres/duckdbservice/arrowmap"
+	"github.com/posthog/duckgres/server/pgbinary"
 )
 
 // PostgreSQL type OIDs
@@ -984,84 +985,18 @@ func decodeTimestamp(data []byte) (time.Time, error) {
 
 // decodeNumeric decodes PostgreSQL binary numeric format into a string.
 func decodeNumeric(data []byte) (string, error) {
-	if len(data) < 8 {
-		return "", fmt.Errorf("insufficient data for numeric: got %d bytes, need at least 8", len(data))
+	return decodeNumericWithAdmission(data, nil)
+}
+
+func decodeNumericWithAdmission(data []byte, reserve func(int64) error) (string, error) {
+	value, err := pgbinary.ParseNumeric(data)
+	if err != nil {
+		return "", err
 	}
-
-	ndigits := int(binary.BigEndian.Uint16(data[0:]))
-	weight := int16(binary.BigEndian.Uint16(data[2:]))
-	sign := binary.BigEndian.Uint16(data[4:])
-	dscale := int(binary.BigEndian.Uint16(data[6:]))
-
-	if len(data) < 8+2*ndigits {
-		return "", fmt.Errorf("insufficient data for numeric digits: got %d bytes, need %d", len(data), 8+2*ndigits)
+	if reserve != nil {
+		if err := reserve(int64(value.FormattedLen())); err != nil {
+			return "", err
+		}
 	}
-
-	// Special values
-	if sign == 0xC000 {
-		return "NaN", nil
-	}
-
-	// Read base-10000 digits
-	digits := make([]int16, ndigits)
-	for i := 0; i < ndigits; i++ {
-		digits[i] = int16(binary.BigEndian.Uint16(data[8+2*i:]))
-	}
-
-	// Reconstruct the unscaled value
-	val := new(big.Int)
-	base := big.NewInt(10000)
-	for _, d := range digits {
-		val.Mul(val, base)
-		val.Add(val, big.NewInt(int64(d)))
-	}
-
-	// The digits represent: sum(digits[i] * 10000^(weight-i))
-	// After reading all ndigits groups, we have val * 10000^(weight - ndigits + 1)
-	// We need to convert to a fixed-point number with dscale decimal places.
-	// Exponent in terms of decimal digits: 4 * (weight - ndigits + 1)
-	exp := 4 * (int(weight) - ndigits + 1)
-
-	// We want the value as: val * 10^exp, displayed with dscale decimal places.
-	// Shift so we have dscale fractional digits: multiply by 10^(dscale + exp)
-	shift := dscale + exp
-	if shift > 0 {
-		factor := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(shift)), nil)
-		val.Mul(val, factor)
-	} else if shift < 0 {
-		factor := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(-shift)), nil)
-		val.Div(val, factor)
-	}
-
-	// Now val is the unscaled integer with dscale implied decimal places
-	negative := sign == 0x4000
-	if negative {
-		val.Neg(val)
-	}
-
-	// Format as decimal string
-	str := val.String()
-	if dscale == 0 {
-		return str, nil
-	}
-
-	isNeg := false
-	if len(str) > 0 && str[0] == '-' {
-		isNeg = true
-		str = str[1:]
-	}
-
-	// Pad with leading zeros if needed
-	for len(str) <= dscale {
-		str = "0" + str
-	}
-
-	intPart := str[:len(str)-dscale]
-	fracPart := str[len(str)-dscale:]
-
-	result := intPart + "." + fracPart
-	if isNeg {
-		result = "-" + result
-	}
-	return result, nil
+	return value.String(), nil
 }

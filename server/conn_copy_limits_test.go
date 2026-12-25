@@ -495,6 +495,62 @@ func TestCopyFallbacksAreBounded(t *testing.T) {
 	})
 }
 
+func TestBinaryCopyFallbackChargesDecodedNumeric(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+	}{
+		{"session", "54000"},
+		{"shared", "53200"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cols, types := textColumns(1, "DECIMAL(10,2)")
+			ex := &copyLimitsExecutor{columns: cols, types: types}
+			c, out := newCopyLimitsConn(t, ex)
+			c.server.cfg.MaxWireMessageSize = 64 << 10
+			const headroom = copyFallbackMinGrowth + 210
+			var others []*clientConn
+			if tc.code == "54000" {
+				setLimit(t, &maxSessionRetainedBytes, int64(headroom))
+			} else {
+				c.server.protocolBudget = NewProtocolMemoryBudget(MinProtocolMemoryBudget)
+				others = append(others, holdBudget(t, c, "", MinProtocolMemoryBudget-headroom))
+			}
+
+			var payload bytes.Buffer
+			payload.WriteString("PGCOPY\n\xff\r\n\x00")
+			copyFallbackTelemetryWriteInt32(&payload, 0)
+			copyFallbackTelemetryWriteInt32(&payload, 0)
+			val := binaryNumericOne(80)
+			for range 2 {
+				copyFallbackTelemetryWriteInt16(&payload, 1)
+				copyFallbackTelemetryWriteInt32(&payload, int32(len(val)))
+				payload.Write(val)
+			}
+			copyFallbackTelemetryWriteInt16(&payload, -1)
+			frames, err := runLoop(t, c, out, joinFrames(
+				queryFrame("BEGIN"),
+				queryFrame("COPY t (c0) FROM STDIN WITH (FORMAT binary)"),
+				pgFrame(wire.MsgCopyData, payload.Bytes()),
+				pgFrame(wire.MsgCopyDone, nil),
+				queryFrame("ROLLBACK"),
+			))
+			if err != nil {
+				t.Fatalf("messageLoop: %v", err)
+			}
+			if got := frameTypes(frames); got != "CZGEZCZ" {
+				t.Fatalf("frames = %q, want CZGEZCZ (errors %v)", got, errorSeverityCodes(frames))
+			}
+			if got := errorSeverityCodes(frames); len(got) != 1 || got[0] != "ERROR "+tc.code {
+				t.Fatalf("errors = %v, want [ERROR %s]", got, tc.code)
+			}
+			if frames[4].body[0] != txStatusError || frames[6].body[0] != txStatusIdle || ex.inserts != 0 {
+				t.Fatalf("ReadyForQuery statuses = %q and %q, INSERTs = %d", frames[4].body, frames[6].body, ex.inserts)
+			}
+			assertAllChargesReturned(t, c, others)
+		})
+	}
+}
+
 func blobCopyRowsOfSize(n, size int) []byte {
 	var b bytes.Buffer
 	for i := 0; i < n; i++ {

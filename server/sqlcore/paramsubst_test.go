@@ -1,6 +1,8 @@
 package sqlcore
 
 import (
+	"context"
+	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -61,6 +63,17 @@ func TestLiteralGrammar(t *testing.T) {
 		if _, ok := literalTokens(lit); ok {
 			t.Errorf("literal %+v accepted", lit)
 		}
+	}
+}
+
+func TestLongLiteralUsesTokenSizedScratch(t *testing.T) {
+	lit := Literal{LitString, "'" + strings.Repeat("0", 512) + "'"}
+	tokens, ok := literalTokens(lit)
+	if !ok || len(tokens) != 1 {
+		t.Fatalf("literalTokens returned %d tokens, valid = %v", len(tokens), ok)
+	}
+	if cap(tokens) > 2 {
+		t.Fatalf("literal token capacity = %d, want at most 2", cap(tokens))
 	}
 }
 
@@ -163,6 +176,58 @@ func TestSubstituteArgsNoArgs(t *testing.T) {
 	}
 	if _, err := SubstituteArgs("SELECT $1", nil); err == nil {
 		t.Fatal("$1 with no arguments accepted")
+	}
+}
+
+func TestSubstituteArgsRenderBudget(t *testing.T) {
+	const limit = 2500
+	denied := errors.New("test budget exhausted")
+	var used int64
+	ctx := WithParamRenderBudget(context.Background(), func(n int64) error {
+		if used+n > limit {
+			return denied
+		}
+		used += n
+		return nil
+	}, func(n int64) { used -= n })
+	arg := strings.Repeat("9", 512)
+	args := []any{arg}
+	const single = "SELECT '$1', $1"
+	got, release, err := SubstituteArgsContext(ctx, single, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "SELECT '$1', '" + arg + "'"; got != want {
+		t.Fatal("assembled SQL differs from the statement with one replacement")
+	}
+	if used != 2*int64(len(got)) {
+		t.Errorf("used = %d after substitution, want %d bytes for SQL and its encoded request", used, 2*len(got))
+	}
+	release()
+	if used != 0 {
+		t.Fatalf("used = %d after releasing SQL", used)
+	}
+
+	got, _, err = SubstituteArgsContext(ctx, "SELECT $1, $1, $1", args)
+	if err != denied || got != "" {
+		t.Fatalf("repeated parameter returned %d bytes, err = %v; want original admission error", len(got), err)
+	}
+	if used != 0 {
+		t.Fatalf("used = %d after refusal", used)
+	}
+
+	if err := ValidateArgsContext(ctx, single, args); err != nil {
+		t.Fatal(err)
+	}
+	if used != 0 {
+		t.Fatalf("used = %d after validation", used)
+	}
+
+	if _, _, err := SubstituteArgsContext(ctx, "SELECT 'a'\n$1", args); err == nil {
+		t.Fatal("expected a shape failure")
+	}
+	if used != 0 {
+		t.Fatalf("used = %d after shape failure", used)
 	}
 }
 

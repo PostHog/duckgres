@@ -1,5 +1,5 @@
-// Package pgbinary validates and normalizes PostgreSQL binary COPY streams
-// before they are handed to DuckDB's postgres_scanner extension.
+// Package pgbinary validates PostgreSQL binary NUMERIC values and validates
+// and normalizes binary COPY streams for DuckDB's postgres_scanner extension.
 package pgbinary
 
 import (
@@ -23,6 +23,9 @@ const (
 	numericNaN      = 0xC000
 	numericPosInf   = 0xD000
 	numericNegInf   = 0xF000
+
+	maxNumericScale        = 0x3fff
+	maxFormattedNumericLen = 147457 // 131072 integer digits, 16383 fractional digits, sign and point
 )
 
 // Numeric describes the destination DECIMAL typmod for a PostgreSQL NUMERIC
@@ -338,54 +341,164 @@ func readNumericPayload(src io.Reader, fieldLength int32) ([]byte, error) {
 	return payload, nil
 }
 
-func validateNumeric(payload []byte) error {
+// NumericValue is a validated binary NUMERIC. It borrows the caller's payload,
+// which must remain unchanged while the value is in use.
+type NumericValue struct {
+	digits        []byte // base-10000 groups with leading zero groups removed
+	weight        int    // base-10000 exponent of the first remaining group
+	scale         int
+	integerDigits int
+	negative      bool
+	special       string
+}
+
+// ParseNumeric validates the payload and computes its decimal length without
+// allocating a decimal string or copying the digit groups.
+func ParseNumeric(payload []byte) (NumericValue, error) {
 	if len(payload) < 8 {
-		return fmt.Errorf("payload is shorter than the 8-byte header")
+		return NumericValue{}, fmt.Errorf("payload is shorter than the 8-byte header")
 	}
 	ndigits := int(binary.BigEndian.Uint16(payload[0:2]))
 	if len(payload) != 8+ndigits*2 {
-		return fmt.Errorf("payload length %d does not match ndigits %d", len(payload), ndigits)
+		return NumericValue{}, fmt.Errorf("payload length %d does not match ndigits %d", len(payload), ndigits)
 	}
 	sign := binary.BigEndian.Uint16(payload[4:6])
-	dscale := binary.BigEndian.Uint16(payload[6:8])
-	if dscale > 0x3fff {
-		return fmt.Errorf("NUMERIC dscale %d exceeds PostgreSQL's 0x3fff mask", dscale)
+	scale := int(binary.BigEndian.Uint16(payload[6:8]))
+	if scale > maxNumericScale {
+		return NumericValue{}, fmt.Errorf("NUMERIC dscale %d exceeds PostgreSQL's 0x3fff mask", scale)
 	}
+	value := NumericValue{scale: scale}
 	switch sign {
 	case numericPositive, numericNegative:
-	case numericNaN, numericPosInf, numericNegInf:
-		return fmt.Errorf("special NUMERIC values are not supported by a DECIMAL destination")
+	case numericNaN:
+		value.special = "NaN"
+	case numericPosInf:
+		value.special = "Infinity"
+	case numericNegInf:
+		value.special = "-Infinity"
 	default:
-		return fmt.Errorf("invalid NUMERIC sign 0x%04x", sign)
+		return NumericValue{}, fmt.Errorf("invalid NUMERIC sign 0x%04x", sign)
 	}
-	for i := 0; i < ndigits; i++ {
-		digit := binary.BigEndian.Uint16(payload[8+i*2 : 10+i*2])
+	digits := payload[8:]
+	first := len(digits)
+	for i := 0; i < len(digits); i += 2 {
+		digit := binary.BigEndian.Uint16(digits[i:])
 		if digit >= 10000 {
-			return fmt.Errorf("base-10000 digit %d is out of range", digit)
+			return NumericValue{}, fmt.Errorf("base-10000 digit %d is out of range", digit)
+		}
+		if digit != 0 && first == len(digits) {
+			first = i
 		}
 	}
-	return nil
+	if first < len(digits) {
+		value.digits = digits[first:]
+		value.weight = int(int16(binary.BigEndian.Uint16(payload[2:4]))) - first/2
+		firstDigit := binary.BigEndian.Uint16(value.digits)
+		var scratch [4]byte
+		firstWidth := len(strconv.AppendUint(scratch[:0], uint64(firstDigit), 10))
+		decimalPosition := 4*value.weight + firstWidth
+		value.integerDigits = max(0, decimalPosition)
+		// If dscale truncates every significant digit, the value displays as zero.
+		value.negative = sign == numericNegative && decimalPosition > -scale
+	}
+	if value.FormattedLen() > maxFormattedNumericLen {
+		return NumericValue{}, fmt.Errorf("formatted NUMERIC exceeds %d bytes", maxFormattedNumericLen)
+	}
+	return value, nil
+}
+
+// FormattedLen returns the exact byte length of String.
+func (n NumericValue) FormattedLen() int {
+	if n.special != "" {
+		return len(n.special)
+	}
+	length := max(1, n.integerDigits)
+	if n.negative {
+		length++
+	}
+	if n.scale > 0 {
+		length += 1 + n.scale
+	}
+	return length
+}
+
+// String formats base-10000 groups directly, filling missing groups with zero
+// and truncating fractional digits to the wire display scale.
+func (n NumericValue) String() string {
+	if n.special != "" {
+		return n.special
+	}
+	var out strings.Builder
+	out.Grow(n.FormattedLen())
+	if n.negative {
+		out.WriteByte('-')
+	}
+	var scratch [4]byte
+	if n.integerDigits == 0 {
+		out.WriteByte('0')
+	} else {
+		out.Write(strconv.AppendUint(scratch[:0], uint64(n.group(n.weight)), 10))
+		for weight := n.weight - 1; weight >= 0; weight-- {
+			digits := decimalGroup(n.group(weight))
+			out.Write(digits[:])
+		}
+	}
+	if n.scale > 0 {
+		out.WriteByte('.')
+		for offset := 0; offset < n.scale; offset += 4 {
+			digits := decimalGroup(n.group(-1 - offset/4))
+			out.Write(digits[:min(4, n.scale-offset)])
+		}
+	}
+	return out.String()
+}
+
+func (n NumericValue) group(weight int) uint16 {
+	i := 2 * (n.weight - weight)
+	if i < 0 || i >= len(n.digits) {
+		return 0
+	}
+	return binary.BigEndian.Uint16(n.digits[i:])
+}
+
+func decimalGroup(digit uint16) [4]byte {
+	return [4]byte{
+		'0' + byte(digit/1000),
+		'0' + byte(digit/100%10),
+		'0' + byte(digit/10%10),
+		'0' + byte(digit%10),
+	}
 }
 
 func normalizeNumeric(payload []byte, target Numeric) ([]byte, error) {
-	if err := validateNumeric(payload); err != nil {
+	value, err := ParseNumeric(payload)
+	if err != nil {
 		return nil, fmt.Errorf("invalid NUMERIC: %w", err)
 	}
-	ndigits := int(binary.BigEndian.Uint16(payload[0:2]))
-	weight := int(int16(binary.BigEndian.Uint16(payload[2:4])))
-	sign := binary.BigEndian.Uint16(payload[4:6])
-	sourceScale := int(binary.BigEndian.Uint16(payload[6:8]))
+	if value.special != "" {
+		return nil, fmt.Errorf("invalid NUMERIC: special NUMERIC values are not supported by a DECIMAL destination")
+	}
+	if value.integerDigits+int(target.Scale) > target.Precision {
+		return nil, fmt.Errorf("NUMERIC value exceeds DECIMAL(%d,%d)", target.Precision, target.Scale)
+	}
+
+	// Truncate at the wire scale before coercion. When reducing the scale,
+	// the first discarded decimal digit determines round-half-away-from-zero.
+	// Only groups through that digit are needed for the destination coefficient.
+	sourceScale := min(value.scale, int(target.Scale)+1)
+	ndigits := min(len(value.digits)/2, value.weight+1+(sourceScale+3)/4)
+	if ndigits <= 0 {
+		return encodeNumeric(new(big.Int), false, target.Scale), nil
+	}
 
 	coefficient := new(big.Int)
 	base := big.NewInt(10000)
 	for i := 0; i < ndigits; i++ {
 		coefficient.Mul(coefficient, base)
-		coefficient.Add(coefficient, new(big.Int).SetUint64(uint64(binary.BigEndian.Uint16(payload[8+i*2:10+i*2]))))
+		coefficient.Add(coefficient, new(big.Int).SetUint64(uint64(value.group(value.weight-i))))
 	}
 
-	// numeric_recv first truncates the base-10000 value to the wire dscale.
-	// Only then does PostgreSQL apply the destination typmod, which may round.
-	sourceShift := sourceScale + 4*(weight-ndigits+1)
+	sourceShift := sourceScale + 4*(value.weight-ndigits+1)
 	sourceUnscaled := new(big.Int).Set(coefficient)
 	if sourceShift >= 0 {
 		sourceUnscaled.Mul(sourceUnscaled, powerOfTen(sourceShift))
@@ -410,7 +523,7 @@ func normalizeNumeric(payload []byte, target Numeric) ([]byte, error) {
 	if len(unscaled.String()) > target.Precision {
 		return nil, fmt.Errorf("NUMERIC value exceeds DECIMAL(%d,%d)", target.Precision, target.Scale)
 	}
-	return encodeNumeric(unscaled, sign == numericNegative, target.Scale), nil
+	return encodeNumeric(unscaled, value.negative, target.Scale), nil
 }
 
 func encodeNumeric(unscaled *big.Int, negative bool, scale uint16) []byte {

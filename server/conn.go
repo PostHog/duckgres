@@ -187,10 +187,27 @@ func (p *portal) closeExec() {
 	p.exec = nil
 }
 
-// decodeParams converts raw parameter bytes to Go values based on format codes.
-// Returns (args, nil) on success, or (nil, error) for malformed binary data.
-// On error, caller should send ErrorResponse with SQLSTATE 08P01.
-func (p *portal) decodeParams() ([]interface{}, error) {
+// decodePortalParams converts the portal's raw parameters to Go values. On
+// success the caller owns the charge until it is done using the arguments.
+func (c *clientConn) decodePortalParams(p *portal) (_ []any, _ func(), retErr error) {
+	var charged int64
+	reserve := func(n int64) error {
+		if err := c.reserveSessionBytes(n); err != nil {
+			return err
+		}
+		charged += n
+		return nil
+	}
+	release := func() { c.releaseSessionBytes(charged) }
+	defer func() {
+		if retErr != nil {
+			release()
+		}
+	}()
+	if err := reserve(int64(len(p.paramValues)) * decodedCellOverhead); err != nil {
+		return nil, nil, err
+	}
+
 	args := make([]interface{}, len(p.paramValues))
 	for i, v := range p.paramValues {
 		if v == nil {
@@ -219,17 +236,47 @@ func (p *portal) decodeParams() ([]interface{}, error) {
 		// "Anything you have down as UNKNOWN, send as text."
 		if typeOID == 0 || format == 0 {
 			// Unknown type OR text format: treat as string
+			if err := reserve(int64(len(v))); err != nil {
+				return nil, nil, err
+			}
 			args[i] = string(v)
+		} else if typeOID == OidNumeric {
+			val, err := decodeNumericWithAdmission(v, reserve)
+			if err != nil {
+				return nil, nil, fmt.Errorf("parameter %d: %w", i+1, err)
+			}
+			args[i] = val
 		} else {
 			// Known type AND binary format: decode per type
+			if err := reserve(binaryParamPayloadBytes(typeOID, len(v))); err != nil {
+				return nil, nil, err
+			}
 			val, err := decodeBinary(v, typeOID)
 			if err != nil {
-				return nil, fmt.Errorf("parameter %d: %w", i+1, err)
+				return nil, nil, fmt.Errorf("parameter %d: %w", i+1, err)
 			}
 			args[i] = val
 		}
 	}
-	return args, nil
+	return args, release, nil
+}
+
+// binaryParamPayloadBytes bounds decoded bytes beyond the boxed value for
+// non-NUMERIC parameters. BYTEA aliases the portal's already charged input.
+func binaryParamPayloadBytes(oid int32, wireBytes int) int64 {
+	switch oid {
+	case OidBool, OidInt2, OidInt4, OidInt8, OidFloat4, OidFloat8,
+		OidDate, OidTimestamp, OidTimestamptz, OidBytea:
+		return 0
+	case OidUUID:
+		return 36
+	case OidTime:
+		return 32
+	case OidInterval:
+		return 96
+	default:
+		return int64(wireBytes) // binary formats that decode as strings
+	}
 }
 
 // Transaction status constants for PostgreSQL wire protocol

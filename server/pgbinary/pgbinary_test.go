@@ -66,6 +66,59 @@ func numeric(t *testing.T, value string) []byte {
 	return encodeNumeric(unscaled, neg, scale)
 }
 
+func TestParseNumericFormattedLen(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		weight int16
+		sign   uint16
+		scale  uint16
+		digits []uint16
+		want   string
+	}{
+		{"implicit integer groups", 2, numericNegative, 0, []uint16{42}, "-4200000000"},
+		{"implicit fractional groups", -2, numericPositive, 9, []uint16{23}, "0.000000230"},
+		{"leading zero group", 2, numericPositive, 2, []uint16{0, 12, 3456, 7000}, "123456.70"},
+		{"partial final group", -1, numericNegative, 3, []uint16{1234}, "-0.123"},
+		{"truncated to zero", -1, numericNegative, 3, []uint16{1, 9000}, "0.000"},
+		{"signed zero", 0, numericNegative, 5, nil, "0.00000"},
+		{"infinity", 0, numericNegInf, 0, nil, "-Infinity"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := make([]byte, 0, 8+2*len(tt.digits))
+			for _, field := range []uint16{uint16(len(tt.digits)), uint16(tt.weight), tt.sign, tt.scale} {
+				payload = binary.BigEndian.AppendUint16(payload, field)
+			}
+			for _, digit := range tt.digits {
+				payload = binary.BigEndian.AppendUint16(payload, digit)
+			}
+			value, err := ParseNumeric(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := value.FormattedLen(); got != len(tt.want) {
+				t.Errorf("FormattedLen() = %d, want %d", got, len(tt.want))
+			}
+			if got := value.String(); got != tt.want {
+				t.Errorf("String() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseNumericMaximumFormattedLen(t *testing.T) {
+	payload := make([]byte, 0, 10)
+	for _, field := range []uint16{1, 32767, numericNegative, 16383, 9999} {
+		payload = binary.BigEndian.AppendUint16(payload, field)
+	}
+	value, err := ParseNumeric(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := value.FormattedLen(); got != 147457 {
+		t.Fatalf("FormattedLen() = %d, want 147457", got)
+	}
+}
+
 func TestInspectRejectsTupleWidthMismatch(t *testing.T) {
 	payload := binaryCopy(t, nil, [][][]byte{{[]byte("one"), []byte("two")}})
 	_, err := Inspect(bytes.NewReader(payload), Schema{Columns: []Column{{}}})
@@ -521,6 +574,34 @@ func TestInspectRejectsNumericDScaleOutsidePostgresMask(t *testing.T) {
 	}})
 	if err == nil || !strings.Contains(err.Error(), "dscale") {
 		t.Fatalf("Inspect() error = %v, want invalid dscale", err)
+	}
+}
+
+func TestInspectValidatesDigitsInSpecialNumericPayload(t *testing.T) {
+	value := numeric(t, "1.2")
+	binary.BigEndian.PutUint16(value[4:6], numericNaN)
+	binary.BigEndian.PutUint16(value[8:10], 10000)
+	payload := binaryCopy(t, nil, [][][]byte{{value}})
+	_, err := Inspect(bytes.NewReader(payload), Schema{Columns: []Column{
+		{Numeric: &Numeric{Precision: 18, Scale: 2}},
+	}})
+	if err == nil || !strings.Contains(err.Error(), "base-10000 digit") {
+		t.Fatalf("Inspect() error = %v, want invalid digit", err)
+	}
+}
+
+func TestRewriteRoundsNumericFromHigherSourceScale(t *testing.T) {
+	value := numeric(t, "-0.005"+strings.Repeat("0", 48)+"1")
+	payload := binaryCopy(t, nil, [][][]byte{{value}})
+	var normalized bytes.Buffer
+	if _, err := Rewrite(&normalized, bytes.NewReader(payload), Schema{Columns: []Column{
+		{Numeric: &Numeric{Precision: 2, Scale: 2}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	want := binaryCopy(t, nil, [][][]byte{{numeric(t, "-0.01")}})
+	if !bytes.Equal(normalized.Bytes(), want) {
+		t.Fatalf("normalized binary COPY differs\n got: %x\nwant: %x", normalized.Bytes(), want)
 	}
 }
 

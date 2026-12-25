@@ -1255,8 +1255,23 @@ func (c *clientConn) executeMultiStatementExtended(statements []string, cleanup 
 	// step refused after earlier steps ran would leave them applied and then
 	// run the cleanup (including the wrapper's COMMIT) over partial work.
 	if len(args) > 0 {
+		// Keep the peak render charge from preflight for all steps. The same
+		// SQL and arguments then fit even if concurrent sessions fill the
+		// shared budget after preflight.
+		var inUse, reserved int64
+		defer func() { c.releaseSessionBytes(reserved) }()
+		stmtCtx = sqlcore.WithParamRenderBudget(stmtCtx, func(n int64) error {
+			if extra := inUse + n - reserved; extra > 0 {
+				if err := c.reserveSessionBytes(extra); err != nil {
+					return err
+				}
+				reserved += extra
+			}
+			inUse += n
+			return nil
+		}, func(n int64) { inUse -= n })
 		for _, stmt := range statements {
-			if err := sqlcore.ValidateArgs(stmt, args); err != nil {
+			if err := sqlcore.ValidateArgsContext(stmtCtx, stmt, args); err != nil {
 				code, msg, _ := paramErrorState(err)
 				c.setTxError()
 				c.sendError("ERROR", code, msg)

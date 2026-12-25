@@ -30,12 +30,13 @@ const (
 	portalExecOverhead      = 256
 	cursorOverhead          = 256
 	sliceElemOverhead       = 24
+	decodedCellOverhead     = 40 // argument slot plus boxed value
 )
 
 // sessionProtocolAccounting is a connection's share of the protocol memory
 // budget. Touched only on the connection's message-loop goroutine.
 type sessionProtocolAccounting struct {
-	retained int64 // bytes charged for retained state and COPY fallback buffers
+	retained int64 // bytes charged for retained state and transient query/COPY memory
 	frame    int64 // bytes charged for the message currently being handled
 	org      *orgProtocolUsage
 	orgBound bool
