@@ -103,16 +103,30 @@ func isSQLDollarTagPart(c byte) bool {
 // exactly as given; run NormalizeUnicodeSpaces first for the engine's view.
 // Input that is not valid UTF-8 or contains a NUL byte is rejected.
 func LexSQL(s string) ([]Token, error) {
+	return lexSQL(s, -1)
+}
+
+// lexSQL can cap the token buffer when a caller knows the expected count.
+// One extra slot lets the caller detect an unexpected token without growing
+// the buffer, including when it is the last token in the input.
+func lexSQL(s string, expectedTokens int) ([]Token, error) {
 	if !utf8.ValidString(s) {
 		return nil, &LexError{What: "statement is not valid UTF-8"}
 	}
 	if strings.IndexByte(s, 0) >= 0 {
 		return nil, &LexError{What: "statement contains a NUL byte"}
 	}
-	toks := make([]Token, 0, len(s)/4+1)
+	capacity := len(s)/4 + 1
+	if expectedTokens >= 0 {
+		capacity = expectedTokens + 1
+	}
+	toks := make([]Token, 0, capacity)
 	n := len(s)
 	i := 0
 	for i < n {
+		if expectedTokens >= 0 && len(toks) > expectedTokens {
+			return nil, &LexError{What: "unexpected extra SQL token"}
+		}
 		c := s[i]
 		switch {
 		case isSQLSpace(c):
@@ -459,7 +473,7 @@ func scanSQLNumber(s string, i int) int {
 // opening tag's final '$', and the last two bytes are never examined.
 func NormalizeUnicodeSpaces(query string) string {
 	for {
-		next, changed := duckdbStripUnicodeSpacesOnce(query)
+		next, changed := duckdbStripUnicodeSpacesOnce(query, false)
 		if !changed {
 			return query
 		}
@@ -467,7 +481,7 @@ func NormalizeUnicodeSpaces(query string) string {
 	}
 }
 
-func duckdbStripUnicodeSpacesOnce(q string) (string, bool) {
+func duckdbStripUnicodeSpacesOnce(q string, detectOnly bool) (string, bool) {
 	type span struct{ pos, n int }
 	var spaces []span
 	n := len(q)
@@ -478,10 +492,11 @@ func duckdbStripUnicodeSpacesOnce(q string) (string, bool) {
 
 regular:
 	for ; pos+2 < n; pos++ {
+		width := 0
 		if q[pos] == 0xC2 {
 			if q[pos+1] == 0xA0 {
 				// U+00A0
-				spaces = append(spaces, span{pos, 2})
+				width = 2
 			}
 		}
 		if q[pos] == 0xE2 {
@@ -489,26 +504,26 @@ regular:
 			case 0x80:
 				if q[pos+2] >= 0x80 && q[pos+2] <= 0x8B {
 					// U+2000 to U+200B
-					spaces = append(spaces, span{pos, 3})
+					width = 3
 				} else if q[pos+2] == 0xAF {
 					// U+202F
-					spaces = append(spaces, span{pos, 3})
+					width = 3
 				}
 			case 0x81:
 				if q[pos+2] == 0x9F || q[pos+2] == 0xA0 {
 					// U+205F, U+2060
-					spaces = append(spaces, span{pos, 3})
+					width = 3
 				}
 			}
 		} else if q[pos] == 0xE3 {
 			if q[pos+1] == 0x80 && q[pos+2] == 0x80 {
 				// U+3000
-				spaces = append(spaces, span{pos, 3})
+				width = 3
 			}
 		} else if q[pos] == 0xEF {
 			if q[pos+1] == 0xBB && q[pos+2] == 0xBF {
 				// U+FEFF
-				spaces = append(spaces, span{pos, 3})
+				width = 3
 			}
 		} else if q[pos] == '"' || q[pos] == '\'' {
 			quote = q[pos]
@@ -529,6 +544,12 @@ regular:
 			goto end
 		} else if q[pos] == '-' && q[pos+1] == '-' {
 			goto inComment
+		}
+		if width > 0 {
+			if detectOnly {
+				return q, true
+			}
+			spaces = append(spaces, span{pos, width})
 		}
 	}
 	goto end

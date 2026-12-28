@@ -30,12 +30,19 @@ func parseMsgBody(stmt, query string, types ...int32) []byte {
 // bindMsgBody builds a Bind message body with text-format values (nil is
 // NULL) and no result format codes.
 func bindMsgBody(portal, stmt string, values ...[]byte) []byte {
+	return bindParamMsgBody(portal, stmt, nil, values...)
+}
+
+func bindParamMsgBody(portal, stmt string, formats []int16, values ...[]byte) []byte {
 	var buf bytes.Buffer
 	buf.WriteString(portal)
 	buf.WriteByte(0)
 	buf.WriteString(stmt)
 	buf.WriteByte(0)
-	_ = binary.Write(&buf, binary.BigEndian, int16(0))
+	_ = binary.Write(&buf, binary.BigEndian, int16(len(formats)))
+	for _, format := range formats {
+		_ = binary.Write(&buf, binary.BigEndian, format)
+	}
 	_ = binary.Write(&buf, binary.BigEndian, int16(len(values)))
 	for _, v := range values {
 		if v == nil {
@@ -47,6 +54,10 @@ func bindMsgBody(portal, stmt string, values ...[]byte) []byte {
 	}
 	_ = binary.Write(&buf, binary.BigEndian, int16(0))
 	return buf.Bytes()
+}
+
+func binaryNumericOne(scale uint16) []byte {
+	return binary.BigEndian.AppendUint16([]byte{0, 1, 0, 0, 0, 0, byte(scale >> 8), byte(scale)}, 1)
 }
 
 type paramWireMsg struct {
@@ -120,12 +131,18 @@ func paramDescription(t *testing.T, msgs []paramWireMsg) []int32 {
 // paramRecordingExecutor records every statement it is asked to run and answers
 // with err (or an empty result).
 type paramRecordingExecutor struct {
-	calls []string
-	err   error
+	calls   []string
+	err     error
+	onQuery func(context.Context, string, []any) error
 }
 
-func (e *paramRecordingExecutor) QueryContext(_ context.Context, q string, _ ...any) (RowSet, error) {
+func (e *paramRecordingExecutor) QueryContext(ctx context.Context, q string, args ...any) (RowSet, error) {
 	e.calls = append(e.calls, q)
+	if e.onQuery != nil {
+		if err := e.onQuery(ctx, q, args); err != nil {
+			return nil, err
+		}
+	}
 	if e.err != nil {
 		return nil, e.err
 	}
@@ -441,6 +458,98 @@ func TestExecuteReportsRefusedSubstitutionState(t *testing.T) {
 	c.handleExecute(portalExecBody("p", 0))
 	if code := wireErrorCode(readWire(t, c, out)); code != "22021" {
 		t.Fatalf("Execute error %q, want 22021", code)
+	}
+}
+
+func TestBinaryNumericArgumentsChargedDuringQueries(t *testing.T) {
+	for _, describe := range []bool{true, false} {
+		name := "Execute"
+		if describe {
+			name = "Describe"
+		}
+		t.Run(name, func(t *testing.T) {
+			c, out, ex := newParamTestConn(t)
+			c.server.protocolBudget = NewProtocolMemoryBudget(MinProtocolMemoryBudget)
+			c.bindProtocolBudget()
+			t.Cleanup(c.releaseSessionState)
+			c.handleParse(parseMsgBody("s", "SELECT $1::NUMERIC(10,2)", OidNumeric))
+			c.handleBind(bindParamMsgBody("p", "s", []int16{1}, binaryNumericOne(80)))
+			if got := wireTypes(readWire(t, c, out)); got != "12" {
+				t.Fatalf("setup responses = %q, want 12", got)
+			}
+			used := c.server.protocolBudget.Used()
+			want := "1." + strings.Repeat("0", 80)
+			ex.onQuery = func(_ context.Context, _ string, args []any) error {
+				if len(args) != 1 || args[0] != want {
+					t.Fatalf("args = %v, want [%s]", args, want)
+				}
+				if got := c.server.protocolBudget.Used() - used; got < int64(len(want)) {
+					t.Errorf("decoded argument charged %d bytes, want at least %d", got, len(want))
+				}
+				return nil
+			}
+			if describe {
+				c.handleDescribe(extendedBody(describePortalFrame("p")))
+			} else {
+				c.handleExecute(portalExecBody("p", 0))
+			}
+			if code := wireErrorCode(readWire(t, c, out)); code != "" {
+				t.Fatalf("unexpected SQLSTATE %s", code)
+			}
+			if len(ex.calls) != 1 || c.server.protocolBudget.Used() != used {
+				t.Fatalf("queries = %v, usage = %d, want one query and usage %d", ex.calls, c.server.protocolBudget.Used(), used)
+			}
+		})
+	}
+}
+
+func TestExtendedNumericRenderRefusalReturnsCharges(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		message func(string) []byte
+	}{
+		{"Describe", describePortalFrame},
+		{"Execute", executeFrame},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, out, ex := newParamTestConn(t)
+			c.server.protocolBudget = NewProtocolMemoryBudget(MinProtocolMemoryBudget)
+			c.server.cfg.MaxWireMessageSize = 256
+			c.bindProtocolBudget()
+			t.Cleanup(c.releaseSessionState)
+			c.handleParse(parseMsgBody("s", "SELECT $1, $1, $1, $1, $1, $1, $1, $1", OidNumeric))
+			c.handleBind(bindParamMsgBody("p", "s", []int16{1}, binaryNumericOne(80)))
+			if got := wireTypes(readWire(t, c, out)); got != "12" {
+				t.Fatalf("setup responses = %q, want 12", got)
+			}
+			retained := c.protoAcct.retained
+			setLimit(t, &maxSessionRetainedBytes, retained+1900)
+			c.txStatus = txStatusTransaction
+			ex.onQuery = func(ctx context.Context, query string, args []any) error {
+				// A single occurrence fits on this budget. The renderer sees the
+				// repeated uses in the actual statement before building the SQL.
+				if err := sqlcore.ValidateArgsContext(ctx, "SELECT $1", args); err != nil {
+					t.Fatalf("single occurrence was refused: %v", err)
+				}
+				return sqlcore.ValidateArgsContext(ctx, query, args)
+			}
+			handler := c.handleExecute
+			if tc.name == "Describe" {
+				handler = c.handleDescribe
+			}
+			if err := c.runExtendedQueryMessage(handler, extendedBody(tc.message("p"))); err != nil {
+				t.Fatal(err)
+			}
+			if code := wireErrorCode(readWire(t, c, out)); code != "54000" {
+				t.Fatalf("SQLSTATE = %q, want 54000", code)
+			}
+			if len(ex.calls) != 1 || !c.ignoreTillSync || c.txStatus != txStatusError {
+				t.Fatalf("calls = %v, skip until Sync = %v, transaction status = %c", ex.calls, c.ignoreTillSync, c.txStatus)
+			}
+			if got := c.server.protocolBudget.Used(); got != retained || c.protoAcct.retained != retained {
+				t.Fatalf("session = %d, process = %d, want %d", c.protoAcct.retained, got, retained)
+			}
+		})
 	}
 }
 

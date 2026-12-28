@@ -635,6 +635,64 @@ func TestRefusedBindFailsTransaction(t *testing.T) {
 	}
 }
 
+func TestBinaryNumericDecodeLimitsAndSync(t *testing.T) {
+	for _, tc := range []struct {
+		name, portal, code string
+		message            func(string) []byte
+	}{
+		{"named Describe session limit", "p", "54000", describePortalFrame},
+		{"unnamed Execute shared limit", "", "53200", executeFrame},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := &paramRecordingExecutor{}
+			c, out := newPipelineConn(t, ex)
+			c.server.protocolBudget = NewProtocolMemoryBudget(MinProtocolMemoryBudget)
+			c.server.cfg.MaxWireMessageSize = 256
+			c.bindProtocolBudget()
+			c.txStatus = txStatusTransaction
+			c.handleParse(parseMsgBody("s", "SELECT $1::NUMERIC(10,2), $2::NUMERIC(10,2)", OidNumeric, OidNumeric))
+			val := binaryNumericOne(80)
+			c.handleBind(bindParamMsgBody(tc.portal, "s", []int16{1}, val, val))
+			if got := wireTypes(readWire(t, c, out)); got != "12" {
+				t.Fatalf("setup responses = %q, want 12", got)
+			}
+
+			const headroom = 195 // room for one argument, plus both argument slots
+			var others []*clientConn
+			if tc.code == "54000" {
+				setLimit(t, &maxSessionRetainedBytes, c.protoAcct.retained+headroom)
+			} else {
+				others = append(others, holdBudget(t, c, "", MinProtocolMemoryBudget-c.protoAcct.retained-headroom))
+			}
+			frames, err := runLoop(t, c, out, joinFrames(
+				tc.message(tc.portal),
+				executeFrame(tc.portal), // ignored until Sync
+				pgFrame(wire.MsgSync, nil),
+				parseFrame("", "ROLLBACK"),
+				bindFrame("", ""),
+				executeFrame(""),
+				pgFrame(wire.MsgSync, nil),
+			))
+			if err != nil {
+				t.Fatalf("messageLoop: %v", err)
+			}
+			if got := frameTypes(frames); got != "EZ12CZ" {
+				t.Fatalf("frames = %q, want EZ12CZ", got)
+			}
+			if got := errorSeverityCodes(frames); len(got) != 1 || got[0] != "ERROR "+tc.code {
+				t.Fatalf("errors = %v, want [ERROR %s]", got, tc.code)
+			}
+			if frames[1].body[0] != txStatusError || frames[5].body[0] != txStatusIdle {
+				t.Fatalf("ReadyForQuery statuses = %q and %q, want E and I", frames[1].body, frames[5].body)
+			}
+			if len(ex.calls) != 1 || ex.calls[0] != "ROLLBACK" {
+				t.Fatalf("executor calls = %v, want [ROLLBACK]", ex.calls)
+			}
+			assertAllChargesReturned(t, c, others)
+		})
+	}
+}
+
 // The recovery allowance admits small unnamed statements and portals
 // without refusing, but those charges still count toward every limit: a
 // named portal pinning an earlier unnamed statement is refused once the

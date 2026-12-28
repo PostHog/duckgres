@@ -1123,6 +1123,62 @@ func TestDecodeNumericRaw(t *testing.T) {
 	}
 }
 
+func TestDecodeNumericRejectsMalformedPayload(t *testing.T) {
+	valid := encodeNumeric("1.25")
+	tests := []struct {
+		name   string
+		mutate func([]byte) []byte
+	}{
+		{"trailing bytes", func(b []byte) []byte { return append(b, 0, 0) }},
+		{"truncated digit", func(b []byte) []byte { return b[:len(b)-1] }},
+		{"invalid sign", func(b []byte) []byte {
+			binary.BigEndian.PutUint16(b[4:6], 0x8000)
+			return b
+		}},
+		{"invalid scale", func(b []byte) []byte {
+			binary.BigEndian.PutUint16(b[6:8], 16384)
+			return b
+		}},
+		{"invalid digit", func(b []byte) []byte {
+			binary.BigEndian.PutUint16(b[8:10], 10000)
+			return b
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := decodeNumeric(tt.mutate(append([]byte(nil), valid...))); err == nil {
+				t.Fatal("decodeNumeric accepted a malformed payload")
+			}
+		})
+	}
+}
+
+func TestDecodeNumericSpecialValues(t *testing.T) {
+	for _, tt := range []struct {
+		sign uint16
+		want string
+	}{
+		{0xC000, "NaN"},
+		{0xD000, "Infinity"},
+		{0xF000, "-Infinity"},
+	} {
+		t.Run(tt.want, func(t *testing.T) {
+			payload := make([]byte, 8)
+			binary.BigEndian.PutUint16(payload[4:6], tt.sign)
+			if got, err := decodeNumeric(payload); err != nil || got != tt.want {
+				t.Fatalf("decodeNumeric() = %q, %v, want %q", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestDecodeNumericPreservesHugeintWidth(t *testing.T) {
+	const maximum = "170141183460469231731687303715884105727"
+	if got, err := decodeNumeric(encodeNumeric(maximum)); err != nil || got != maximum {
+		t.Fatalf("decodeNumeric() = %q, %v, want %q", got, err, maximum)
+	}
+}
+
 func TestParseNumericTypmod(t *testing.T) {
 	tests := []struct {
 		typeName string

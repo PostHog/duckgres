@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"runtime"
 	"strconv"
 	"strings"
@@ -249,10 +248,12 @@ func (e *FlightExecutor) QueryContext(ctx context.Context, query string, args ..
 	defer recoverClientPanic(&err)
 
 	if len(args) > 0 {
-		query, err = interpolateArgs(query, args)
+		var releaseSQL func()
+		query, releaseSQL, err = sqlcore.SubstituteArgsContext(ctx, query, args)
 		if err != nil {
 			return nil, err
 		}
+		defer releaseSQL()
 	}
 
 	reqCtx, cancel := e.mergedContext(ctx)
@@ -336,10 +337,12 @@ func (e *FlightExecutor) ExecContext(ctx context.Context, query string, args ...
 	defer recoverClientPanic(&err)
 
 	if len(args) > 0 {
-		query, err = interpolateArgs(query, args)
+		var releaseSQL func()
+		query, releaseSQL, err = sqlcore.SubstituteArgsContext(ctx, query, args)
 		if err != nil {
 			return nil, err
 		}
+		defer releaseSQL()
 	}
 
 	reqCtx, cancel := e.mergedContext(ctx)
@@ -1203,64 +1206,9 @@ func (c *bearerCreds) RequireTransportSecurity() bool {
 	return false // Unix sockets don't need TLS
 }
 
-// interpolateArgs inlines query arguments into the SQL string. Flight SQL's
-// Execute carries no bind parameters, so each $n placeholder is replaced by a
-// literal for args[n-1] before the statement is sent; any placeholder left in
-// the text would reach the worker unbound.
-//
-// Only canonical $n placeholders are accepted. The template is lexed with
-// the engine's rules (strings, E-string escapes, dollar quotes, nested comments,
-// identifiers containing '$' are not placeholders), every other placeholder
-// spelling (?, ?n, $name, $0) and every $n with n > len(args) is rejected,
-// and the result is re-lexed to confirm each replacement is exactly one
-// literal at its expected position. See sqlcore.SubstituteArgs. A non-nil
-// error means nothing may be sent to the worker.
-func interpolateArgs(query string, args []any) (string, error) {
-	return sqlcore.SubstituteArgs(query, args)
-}
-
-// ArgLiteralSizeBound returns an upper bound on len(formatArgValue(v)), the
-// size of v once inlined into a statement as a SQL literal. It follows
-// sqlcore.FormatArgLiteral case by case, so callers building large
-// parameterized statements (the COPY fallbacks) can account for the inlined
-// form without rendering it.
+// ArgLiteralSizeBound returns the shared size estimate used by the renderer.
 func ArgLiteralSizeBound(v any) int64 {
-	switch val := v.(type) {
-	case nil:
-		return int64(len("NULL"))
-	case string:
-		// '...' with every quote doubled.
-		return 2*int64(len(val)) + int64(len("''"))
-	case []byte:
-		// ('\xHH...'::BLOB): one four-byte escape per byte. A nil slice is
-		// NULL, which is shorter.
-		return 4*int64(len(val)) + int64(len("(''::BLOB)"))
-	case bool:
-		return int64(len("FALSE"))
-	case int, int8, int16, int32, int64:
-		// A negative number is parenthesized.
-		return int64(len("(-9223372036854775808)"))
-	case uint, uint8, uint16, uint32, uint64:
-		return int64(len("18446744073709551615"))
-	case float32, float64:
-		// The shortest round-trip form, parenthesized when negative. NaN and
-		// the infinities, ('-Infinity'::DOUBLE), are shorter.
-		return int64(len("(-2.2250738585072014e-308)"))
-	case time.Time:
-		// A quoted timestamp. Years outside 0..9999 are written in full,
-		// with a sign when negative.
-		return int64(len("'-292277022399-01-01 00:00:00.999999'"))
-	case *big.Int:
-		if val == nil {
-			return int64(len("NULL"))
-		}
-		// Decimal digits never exceed BitLen/3 + 1; a negative number adds
-		// "(-" and ")".
-		return int64(val.BitLen())/3 + 4
-	default:
-		// FormatArgLiteral refuses every other type, so nothing is inlined.
-		return 0
-	}
+	return sqlcore.ArgLiteralSizeBound(v)
 }
 
 // formatArgValue renders one argument as a SQL literal (see

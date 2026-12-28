@@ -1,6 +1,8 @@
 package flightclient
 
 import (
+	"context"
+	"errors"
 	"math"
 	"math/big"
 	"strings"
@@ -9,6 +11,26 @@ import (
 
 	"github.com/posthog/duckgres/server/sqlcore"
 )
+
+func interpolateArgs(query string, args []any) (string, error) {
+	return sqlcore.SubstituteArgs(query, args)
+}
+
+func TestFlightExecutorPropagatesRenderAdmissionError(t *testing.T) {
+	// A render refusal occurs before either method needs a Flight client.
+	exec := NewFlightExecutorFromClient(nil, "test-session")
+	t.Cleanup(func() { _ = exec.Close() })
+	denied := errors.New("render budget exhausted")
+	ctx := sqlcore.WithParamRenderBudget(context.Background(), func(int64) error { return denied }, func(int64) {
+		t.Error("released a refused reservation")
+	})
+	if _, err := exec.QueryContext(ctx, "SELECT $1, $1", "1.25"); err != denied {
+		t.Fatalf("QueryContext error = %v, want %v", err, denied)
+	}
+	if _, err := exec.ExecContext(ctx, "INSERT INTO t VALUES ($1), ($1)", "1.25"); err != denied {
+		t.Fatalf("ExecContext error = %v, want %v", err, denied)
+	}
+}
 
 func TestInterpolateArgs(t *testing.T) {
 	tests := []struct {

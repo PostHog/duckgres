@@ -1669,13 +1669,10 @@ type copyFallbackMemory struct {
 	input   int64 // part of charged held by the input buffer
 }
 
-const (
-	copyFallbackMinGrowth = 64 << 10
-	copyFallbackCellBytes = 40 // interface header plus string/slice header per decoded value
-)
+const copyFallbackMinGrowth = 64 << 10
 
 func copyFallbackRowOverhead(numCols int) int64 {
-	return sliceElemOverhead + int64(numCols)*copyFallbackCellBytes
+	return sliceElemOverhead + int64(numCols)*decodedCellOverhead
 }
 
 func (m *copyFallbackMemory) reserve(n int64) error {
@@ -1867,7 +1864,7 @@ func (c *clientConn) batchInsertRows(ctx context.Context, tableName, columnList 
 
 		insertSQL := fmt.Sprintf("INSERT INTO %s %s VALUES %s",
 			tableName, colNames, strings.Join(valueClauses, ", "))
-		batchBytes := int64(2*len(insertSQL)) + int64(len(args))*copyFallbackCellBytes + 2*b.literalBytes
+		batchBytes := int64(2*len(insertSQL)) + int64(len(args))*decodedCellOverhead + 2*b.literalBytes
 		if mem != nil {
 			if err := mem.reserve(batchBytes); err != nil {
 				return rowCount, err
@@ -1972,8 +1969,10 @@ func (c *clientConn) parseBinaryCopyAndInsert(ctx context.Context, data []byte, 
 			return len(rows), fmt.Errorf("binary COPY field count mismatch: got %d, expected %d", fieldCount, numCols)
 		}
 
+		if err := mem.reserve(copyFallbackRowOverhead(numCols)); err != nil {
+			return len(rows), err
+		}
 		values := make([]interface{}, numCols)
-		rowBytes := copyFallbackRowOverhead(numCols)
 		for i := 0; i < numCols; i++ {
 			if offset+4 > len(data) {
 				return len(rows), fmt.Errorf("truncated binary COPY data at field %d length", i)
@@ -1995,20 +1994,21 @@ func (c *clientConn) parseBinaryCopyAndInsert(ctx context.Context, data []byte, 
 				fieldData := data[offset : offset+int(fieldLen)]
 				offset += int(fieldLen)
 
-				decoded, err := decodeBinaryCopy(fieldData, typeOIDs[i])
+				var decoded any
+				var err error
+				oid := typeOIDs[i]
+				if oid == OidNumeric {
+					decoded, err = decodeNumericWithAdmission(fieldData, mem.reserve)
+				} else if err = mem.reserve(int64(fieldLen)); err == nil {
+					decoded, err = decodeBinaryCopy(fieldData, oid)
+				}
 				if err != nil {
-					return len(rows), fmt.Errorf("failed to decode field %d (OID %d, %d bytes): %v", i, typeOIDs[i], fieldLen, err)
+					return len(rows), fmt.Errorf("failed to decode field %d (OID %d, %d bytes): %w", i, oid, fieldLen, err)
 				}
 				if raw, ok := decoded.([]byte); ok {
 					decoded = bytes.Clone(raw) // bytea decodes as a view of the input
 				}
 				values[i] = decoded
-				rowBytes += int64(fieldLen)
-			}
-		}
-		if mem != nil {
-			if err := mem.reserve(rowBytes); err != nil {
-				return len(rows), err
 			}
 		}
 		rows = append(rows, values)
@@ -2018,9 +2018,7 @@ func (c *clientConn) parseBinaryCopyAndInsert(ctx context.Context, data []byte, 
 	}
 
 	// Decoded values do not alias the input; drop it before inserting.
-	if mem != nil {
-		mem.releaseInput()
-	}
+	mem.releaseInput()
 
 	if len(rows) == 0 {
 		return 0, nil
