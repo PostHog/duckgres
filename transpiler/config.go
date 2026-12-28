@@ -28,6 +28,15 @@ type Config struct {
 	// protocol (prepared statements): Result.ParamCount reports the highest $n
 	// in the statement's own scope. Placeholders are left as $n in the SQL.
 	ConvertPlaceholders bool
+
+	// RequirePostgresSyntax is set for sessions whose access policy is decided
+	// on the PostgreSQL parse tree. It turns off everything that would run a
+	// statement pg_query cannot parse: the rewrites that read the raw text
+	// before parsing (SHOW CREATE, CREATE OR REPLACE TABLE) and
+	// Result.FallbackToNative. A parse failure is an error instead. A statement
+	// that needs no transform is still returned as written, without parsing it
+	// here: the caller's policy has parsed it already.
+	RequirePostgresSyntax bool
 }
 
 // DefaultConfig returns a Config with sensible defaults for simple queries.

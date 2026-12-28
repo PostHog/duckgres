@@ -1,6 +1,10 @@
 package transpiler
 
-import "regexp"
+import (
+	"regexp"
+
+	"github.com/posthog/duckgres/server/sqlcore"
+)
 
 // createOrReplaceTableRe matches a leading
 // `CREATE OR REPLACE [TEMP|TEMPORARY|UNLOGGED] TABLE ...` after leading
@@ -30,7 +34,7 @@ var createPrefixRe = regexp.MustCompile(`(?is)^(\s*CREATE\s+)(.*)$`)
 // and then restores OR REPLACE via reinjectOrReplace. Returns ok=false for any
 // other statement (including the PostgreSQL-valid `CREATE OR REPLACE VIEW`).
 func stripCreateOrReplaceTable(sql string) (inner string, ok bool) {
-	m := createOrReplaceTableRe.FindStringSubmatch(stripLeadingSQL(sql))
+	m := createOrReplaceTableRe.FindStringSubmatch(sqlcore.StripLeadingComments(sql))
 	if m == nil {
 		return "", false
 	}

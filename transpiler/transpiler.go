@@ -172,24 +172,26 @@ func (t *Transpiler) Transpile(sql string) (*Result, error) {
 		return &Result{SQL: sql}, nil
 	}
 
-	// Pre-parse interceptions for SQL that isn't valid PostgreSQL syntax
-	// but has well-defined duckgres semantics (e.g., SHOW CREATE TABLE).
-	if rewritten, ok := interceptShowCreate(sql, t.profile.Metadata().InterceptShowCreate); ok {
-		return &Result{SQL: rewritten}, nil
-	}
-
-	// CREATE OR REPLACE TABLE is DuckDB-only syntax that PostgreSQL can't
-	// parse. Strip OR REPLACE so the statement runs through the full transform
-	// pipeline (critically, the logical-catalog rewrite), then restore it.
-	// Without this the statement would FallbackToNative and be forwarded raw,
-	// reaching the worker with the un-rewritten logical catalog name.
-	if inner, ok := stripCreateOrReplaceTable(sql); ok {
-		res, err := t.Transpile(inner)
-		if err != nil {
-			return res, err
+	if !t.config.RequirePostgresSyntax {
+		// Pre-parse interceptions for SQL that isn't valid PostgreSQL syntax
+		// but has well-defined duckgres semantics (e.g., SHOW CREATE TABLE).
+		if rewritten, ok := interceptShowCreate(sql, t.profile.Metadata().InterceptShowCreate); ok {
+			return &Result{SQL: rewritten}, nil
 		}
-		res.SQL = reinjectOrReplace(res.SQL)
-		return res, nil
+
+		// CREATE OR REPLACE TABLE is DuckDB-only syntax that PostgreSQL can't
+		// parse. Strip OR REPLACE so the statement runs through the full transform
+		// pipeline (critically, the logical-catalog rewrite), then restore it.
+		// Without this the statement would FallbackToNative and be forwarded raw,
+		// reaching the worker with the un-rewritten logical catalog name.
+		if inner, ok := stripCreateOrReplaceTable(sql); ok {
+			res, err := t.Transpile(inner)
+			if err != nil {
+				return res, err
+			}
+			res.SQL = reinjectOrReplace(res.SQL)
+			return res, nil
+		}
 	}
 
 	// Tier 0: Pre-parse classification
@@ -238,6 +240,9 @@ func (t *Transpiler) transpileWithFlags(sql string, flags TransformFlags) (*Resu
 		return nil, err
 	}
 	if err != nil {
+		if t.config.RequirePostgresSyntax {
+			return nil, err
+		}
 		// PostgreSQL parsing failed - signal that we should try native DuckDB execution
 		// Count parameters with the engine-aligned lexer since we can't use the AST
 		slog.Debug("PostgreSQL parse failed, falling back to native DuckDB.",
@@ -788,32 +793,9 @@ func isIdentChar(b byte) bool {
 // at a word boundary: the prefix must be followed by end-of-string or a
 // non-identifier byte (whitespace, '(', ';', ...), so "SET\nparam" matches
 // "SET" while "SETTINGS_DUMP" does not.
-// The check is performed after trimming leading whitespace, line comments (-- ...),
-// and block comments (/* ... */).
+// Leading whitespace and comments are skipped first.
 func hasAnyPrefix(s string, prefixes ...string) bool {
-	trimmed := strings.TrimLeft(s, " \t\n\r")
-
-	// Skip leading comments (line comments and block comments)
-	for {
-		if strings.HasPrefix(trimmed, "--") {
-			// Line comment: skip to end of line
-			nl := strings.IndexByte(trimmed, '\n')
-			if nl < 0 {
-				return false // entire string is a comment
-			}
-			trimmed = strings.TrimLeft(trimmed[nl+1:], " \t\n\r")
-		} else if strings.HasPrefix(trimmed, "/*") {
-			// Block comment: skip to closing */
-			end := strings.Index(trimmed, "*/")
-			if end < 0 {
-				return false // unclosed block comment
-			}
-			trimmed = strings.TrimLeft(trimmed[end+2:], " \t\n\r")
-		} else {
-			break
-		}
-	}
-
+	trimmed := sqlcore.StripLeadingComments(s)
 	for _, prefix := range prefixes {
 		if strings.HasPrefix(trimmed, prefix) &&
 			(len(trimmed) == len(prefix) || !isIdentChar(trimmed[len(prefix)])) {

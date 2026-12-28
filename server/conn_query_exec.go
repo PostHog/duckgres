@@ -127,36 +127,14 @@ func (c *clientConn) rewriteDirectQuery(query string) string {
 		return query
 	}
 
-	stripped := strings.TrimSpace(stripLeadingComments(query))
-	if stripped == "" {
-		return query
-	}
-
-	hasSemicolon := strings.HasSuffix(stripped, ";")
-	trimmed := strings.TrimSpace(strings.TrimSuffix(stripped, ";"))
-
-	if len(trimmed) < len("USE") || !strings.EqualFold(trimmed[:len("USE")], "USE") {
-		return query
-	}
-
-	target := strings.TrimSpace(trimmed[len("USE"):])
-	if target == "" {
-		return query
-	}
-
-	unquoted := target
-	if len(target) >= 2 && target[0] == '"' && target[len(target)-1] == '"' {
-		unquoted = strings.ReplaceAll(target[1:len(target)-1], `""`, `"`)
-	}
-
-	if !strings.EqualFold(unquoted, physicalDuckLakeCatalog) && !c.namesDuckLakeCatalog(unquoted) {
+	use, _ := parseUseStatement(query)
+	if !use.exact ||
+		(!strings.EqualFold(use.target, physicalDuckLakeCatalog) && !c.namesDuckLakeCatalog(use.target)) {
 		return query
 	}
 	// `USE ducklake` -> ducklake.main (DuckLake's real schema is `main`).
-	target2part := physicalDuckLakeCatalog + ".main"
-
-	rewritten := "USE " + target2part
-	if hasSemicolon {
+	rewritten := "USE " + physicalDuckLakeCatalog + ".main"
+	if use.semicolon {
 		rewritten += ";"
 	}
 	return rewritten
@@ -222,9 +200,8 @@ func rewriteInstallToLoad(query string) (string, bool) {
 // false and nothing new is rewritten.
 //
 // The empty-database guard is load-bearing, not belt-and-braces. `USE ""`
-// arrives here as an empty name — rewriteDirectQuery's empty-target check runs
-// BEFORE quote-stripping, so `""` passes it and unquotes to "". Without the
-// guard, a session whose database is unset matches its own empty name and
+// arrives here as an empty name: `""` is an identifier token whose value is "".
+// Without the guard, a session whose database is unset matches its own empty name and
 // invalid SQL is silently rewritten into `USE ducklake.main`.
 //
 // TODO: a catalog-qualified `SET search_path = '<alias>.main'` is NOT rewritten
@@ -582,6 +559,13 @@ func (c *clientConn) executeStatementInBatch(query string, index int) (errSent b
 func (c *clientConn) executeSingleStatement(query string) (errSent bool, fatalErr error) {
 	start := time.Now()
 
+	// Authorize each statement of a batch again: what runs is this deparsed
+	// text, not the text the policy saw when the batch arrived.
+	query, err := c.authorizeClientQuery(query)
+	if err != nil {
+		c.sendError("ERROR", errorCodeOr(err, "42501"), err.Error())
+		return true, nil
+	}
 	// Recheck each deparsed (escape-decoded) statement of a batch.
 	if err := c.checkClientHTTPProxyOverride(query); err != nil {
 		c.sendError("ERROR", errorCodeOr(err, "42501"), err.Error())
@@ -613,8 +597,7 @@ func (c *clientConn) executeSingleStatement(query string) (errSent bool, fatalEr
 			}
 			transpiledSQL := innerSQL
 			if !c.passthrough {
-				tr := c.newTranspiler(false)
-				result, err := tr.Transpile(innerSQL)
+				result, err := c.transpileClientSQL(innerSQL, false, false)
 				if err != nil {
 					c.sendErrorFor(err, "42601", fmt.Sprintf("syntax error in cursor query: %v", err))
 					return true, nil
@@ -744,8 +727,7 @@ func (c *clientConn) executeSingleStatement(query string) (errSent bool, fatalEr
 	}
 
 	// Transpile
-	tr := c.newTranspiler(false)
-	result, err := tr.Transpile(query)
+	result, err := c.transpileClientSQL(query, false, false)
 	if err != nil {
 		c.sendErrorFor(err, "42601", fmt.Sprintf("syntax error: %v", err))
 		return true, nil

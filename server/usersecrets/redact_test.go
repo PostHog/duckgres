@@ -207,3 +207,41 @@ func TestSplitTopLevel(t *testing.T) {
 		})
 	}
 }
+
+// A line comment ends at CR as well as LF, and block comments nest. DDL behind
+// either must classify and redact exactly like DDL behind a plain comment: a
+// scanner that skips past it sends the credential to every log sink.
+func TestSecretDDLBehindEngineComments(t *testing.T) {
+	const create = "CREATE PERSISTENT SECRET foo (TYPE s3, SECRET '" + secretLiteral + "')"
+	queries := []string{
+		"-- setup\r" + create,
+		"-- setup\r\n" + create,
+		"\v" + create,
+		"/* a /* b */ c */ " + create,
+		"CREATE -- c\rPERSISTENT /* /* */ */ SECRET foo (TYPE s3, SECRET '" + secretLiteral + "')",
+		"CREATE\u00a0PERSISTENT\fSECRET foo (TYPE s3, SECRET '" + secretLiteral + "')",
+		"SELECT 1; -- setup\r" + create,
+		"SELECT 1 -- one\r; " + create,
+		"SELECT 1 /* ; /* */ ; */; " + create,
+	}
+	for _, query := range queries {
+		if got := RedactForLog(query); strings.Contains(got, secretLiteral) {
+			t.Errorf("RedactForLog(%q) leaked the secret: %q", query, got)
+		}
+		if got := RedactErrorForLog(query, "Parser Error: LINE 1: "+query); strings.Contains(got, secretLiteral) {
+			t.Errorf("RedactErrorForLog(%q) leaked the secret: %q", query, got)
+		}
+	}
+	if st := Classify("-- setup\r" + create); st.Kind != KindCreate || !st.Persistent || st.Name != "foo" {
+		t.Errorf("Classify behind a CR-terminated comment = %+v", st)
+	}
+	// Text the engine reads as a comment is not DDL.
+	for _, query := range []string{
+		"--\rSELECT 1 /*\n" + create + "*/",
+		"/* /* */ " + create + " */ SELECT 1",
+	} {
+		if st := Classify(query); st.Kind != KindNone {
+			t.Errorf("Classify(%q) = %+v, want no secret DDL", query, st)
+		}
+	}
+}

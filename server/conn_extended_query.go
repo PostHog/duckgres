@@ -45,7 +45,8 @@ func (c *clientConn) handleParse(body []byte) {
 		c.observeExtendedParseQueryError(errorCodeOr(err, "42501"), err.Error())
 		return
 	}
-	if err := c.queryAccessPolicy.Authorize(query); err != nil {
+	query, err = c.authorizeClientQuery(query)
+	if err != nil {
 		c.observeExtendedParseQueryError(errorCodeOr(err, "42501"), err.Error())
 		return
 	}
@@ -112,13 +113,13 @@ func (c *clientConn) handleParse(body []byte) {
 			}
 			transpiledSQL := innerSQL
 			if !c.passthrough && innerSQL != "" {
-				tr := c.newTranspiler(true)
-				innerResult, innerErr := tr.Transpile(innerSQL)
-				if code, msg, ok := parserRejection(innerErr); ok {
-					c.observeExtendedParseQueryError(code, msg)
+				innerResult, innerErr := c.transpileClientSQL(innerSQL, true, false)
+				if innerErr != nil {
+					// Never fall back to running the untranspiled query.
+					c.observeExtendedParseQueryError(errorResponseFor(innerErr, "42601", fmt.Sprintf("syntax error in cursor query: %v", innerErr)))
 					return
 				}
-				if innerErr == nil && !innerResult.FallbackToNative {
+				if !innerResult.FallbackToNative {
 					transpiledSQL = innerResult.SQL
 				}
 			}
@@ -236,8 +237,7 @@ func (c *clientConn) handleParse(body []byte) {
 	}
 
 	// Transpile PostgreSQL SQL to DuckDB-compatible SQL ($n placeholders are kept)
-	tr := c.newTranspiler(true) // Parameter counting for prepared statements
-	result, err := tr.Transpile(query)
+	result, err := c.transpileClientSQL(query, true, true)
 	if err != nil {
 		c.observeExtendedParseQueryError(errorResponseFor(err, "42601", fmt.Sprintf("syntax error: %v", err)))
 		return

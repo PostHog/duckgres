@@ -2,6 +2,8 @@ package server
 
 import (
 	"strings"
+
+	"github.com/posthog/duckgres/server/sqlcore"
 )
 
 // This file holds the SQL tokenizer shared by the blocked-function gate, the
@@ -110,20 +112,17 @@ func tokenizeSQL(s string) ([]sqlToken, error) {
 	n := len(s)
 	i := 0
 	for i < n {
+		if end, found, closed := sqlcore.SkipComment(s, i); found {
+			if !closed {
+				return nil, &sqlLexError{what: "block comment"}
+			}
+			i = end
+			continue
+		}
 		c := s[i]
 		switch {
 		case isSQLSpace(c):
 			i++
-
-		case c == '-' && i+1 < n && s[i+1] == '-':
-			i = skipSQLLineComment(s, i)
-
-		case c == '/' && i+1 < n && s[i+1] == '*':
-			end, ok := skipNestedBlockComment(s, i)
-			if !ok {
-				return nil, &sqlLexError{what: "block comment"}
-			}
-			i = end
 
 		case c == '\'':
 			tok, err := scanSQLQuotedString(s, i, i, false)
@@ -203,38 +202,6 @@ func tokenizeSQL(s string) ([]sqlToken, error) {
 	return toks, nil
 }
 
-// skipSQLLineComment skips a "--" comment. The engine ends it at '\n' or '\r';
-// a comment that runs to the end of the input is valid.
-func skipSQLLineComment(s string, i int) int {
-	i += 2
-	for i < len(s) && s[i] != '\n' && s[i] != '\r' {
-		i++
-	}
-	return i
-}
-
-// skipNestedBlockComment skips a /* ... */ comment, which nests. It reports
-// false when the comment is not closed.
-func skipNestedBlockComment(s string, i int) (int, bool) {
-	depth := 1
-	i += 2
-	for i < len(s) {
-		if i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
-			depth++
-			i += 2
-		} else if i+1 < len(s) && s[i] == '*' && s[i+1] == '/' {
-			depth--
-			i += 2
-			if depth == 0 {
-				return i, true
-			}
-		} else {
-			i++
-		}
-	}
-	return i, false
-}
-
 // scanSQLQuotedString scans a single-quoted literal whose opening quote is at
 // quote (start is where the token begins, before any E prefix). In E-strings
 // a backslash escapes the next byte. ” is an escaped quote in both forms.
@@ -296,7 +263,7 @@ func sqlQuoteContinuation(s string, j int) (int, bool) {
 			continue
 		}
 		if s[k] == '-' && k+1 < n && s[k+1] == '-' {
-			k = skipSQLLineComment(s, k)
+			k, _, _ = sqlcore.SkipComment(s, k)
 			continue
 		}
 		break
@@ -311,7 +278,7 @@ func sqlQuoteContinuation(s string, j int) (int, bool) {
 			continue
 		}
 		if s[k] == '-' && k+1 < n && s[k+1] == '-' {
-			m := skipSQLLineComment(s, k)
+			m, _, _ := sqlcore.SkipComment(s, k)
 			if m >= n {
 				return 0, false
 			}

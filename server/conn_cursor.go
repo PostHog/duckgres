@@ -289,8 +289,7 @@ func (c *clientConn) handleDeclareCursor(query string, stmt *pg_query.DeclareCur
 	// Transpile the inner SELECT query (skip for passthrough users)
 	transpiledSQL := innerSQL
 	if !c.passthrough {
-		tr := c.newTranspiler(false)
-		result, err := tr.Transpile(innerSQL)
+		result, err := c.transpileClientSQL(innerSQL, false, false)
 		if err != nil {
 			code, errMsg := cursorQueryError(err, fmt.Sprintf("syntax error in cursor query: %v", err))
 			c.sendError("ERROR", code, errMsg)
