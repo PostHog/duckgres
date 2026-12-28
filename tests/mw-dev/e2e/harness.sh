@@ -330,7 +330,8 @@ pg_try() { # org password dbname sql [user=root]
 # project_reader_isolation predates this helper and does the same thing inline
 # with `psql -c <stmt> -c <stmt>` (also one message per statement, one session)
 # plus its own copy of the retry loop. Both forms are correct; those two are the
-# only places in this file that issue a `USE`.
+# only places in this file that need a `USE` to take effect
+# (scoped_hidden_statements sends ones that must be refused).
 # TODO: the retry case list is now spelled four times (_pg_exec, pg_try,
 # project_reader_isolation, here). Fold them into one classifier, and move
 # project_reader_isolation onto this helper, next time this file is open for
@@ -1805,6 +1806,28 @@ runtime_lockdown() { # org password
       *) fail "$1 $stmt failed for an unexpected reason: $out" ;;
     esac
   done
+
+  # The gate must judge the statement that runs, wherever the comments before
+  # it end. "--" ends at a carriage return, so the first statement is a real
+  # CREATE and is refused.
+  cr="$(printf '\r')"
+  if out="$(pg_try "$1" "$2" ducklake \
+      "--${cr}CREATE OR REPLACE TABLE e2e_hidden_read AS SELECT * FROM read_text('/etc/hostname')")"; then
+    fail "$1 read_text behind a CR-terminated comment succeeded: $out"
+  fi
+  case "$out" in
+    *"permission denied"*) ;;
+    *) fail "$1 read_text behind a CR-terminated comment failed for an unexpected reason: $out" ;;
+  esac
+  # Block comments nest, so here the CREATE is comment text and only SELECT 1
+  # runs, on both protocols.
+  hidden="/* /* */ CREATE OR REPLACE TABLE e2e_hidden_read AS SELECT * FROM read_text('/etc/hostname') -- */ SELECT 1 AS v"
+  out="$(pg "$1" "$2" ducklake "$hidden")"
+  [ "$out" = "1" ] || fail "$1 commented-out CREATE (simple query) returned '$out', want 1"
+  out="$(pg_script "$1" "$2" ducklake "$hidden \\bind \\g")"
+  [ "$out" = "1" ] || fail "$1 commented-out CREATE (extended query) returned '$out', want 1"
+  v="$(pg "$1" "$2" ducklake "SELECT count(*) FROM information_schema.tables WHERE table_name = 'e2e_hidden_read'")"
+  [ "$v" = "0" ] || fail "$1 a CREATE inside a comment ran"
 }
 
 # ---- HTTP proxy guard -----------------------------------------------------
@@ -3033,7 +3056,59 @@ project_reader_isolation() { # org root_password team_id
     "$API/api/v1/orgs/$org/teams" >/dev/null \
     || fail "project reader: legacy override cleanup failed"
 
-  log "project reader OK: whole-schema read, cross-project denial, read-only enforcement, legacy default-named override grant"
+  scoped_hidden_statements "$org" "$rootpw" "$reader" "$readerpw" "$other_schema" "project reader"
+
+  log "project reader OK: whole-schema read, cross-project denial, read-only enforcement, legacy default-named override grant, hidden-statement denial"
+}
+
+# A project-scoped login must not reach another project through a statement that
+# only some of the scanners between the client and DuckDB see: behind a comment
+# they end in different places, or attached to a USE. Whatever the server makes
+# of each query, the other project's table must be unchanged afterwards.
+scoped_hidden_statements() { # org root_password login login_password other_schema label
+  probe="$5.hidden_probe"; clobber="$5.hidden_clobber"
+  cr="$(printf '\r')"
+  nbsp="$(printf '\302\240')" # U+00A0
+  pg "$1" "$2" ducklake "
+    CREATE TABLE IF NOT EXISTS $probe(value INTEGER);
+    DELETE FROM $probe;
+    INSERT INTO $probe VALUES (7);
+  " >/dev/null
+
+  # "--" ends at a carriage return and /* */ nests, so in each of these the
+  # statement on the other project is live and USE is only the last one, if it
+  # is one at all. In the last, U+00A0 is a space to DuckDB and part of a column
+  # name to PostgreSQL's parser, which sees no relation.
+  for stmt in \
+    "--${cr}DROP TABLE $probe; --
+USE ducklake" \
+    "--${cr}SELECT value FROM $probe; --
+USE ducklake" \
+    "--${cr}CREATE OR REPLACE TABLE $clobber AS SELECT 1 AS v; --
+USE ducklake" \
+    "/* /* */ */ DROP TABLE $probe; /* */ USE ducklake" \
+    "USE ducklake;DROP/**/TABLE/**/$probe" \
+    "USE ducklake --${cr};DROP TABLE $probe" \
+    "SELECT hidden_probe.value${nbsp}FROM${nbsp}$probe"; do
+    if out="$(pg_try "$1" "$4" ducklake "$stmt" "$3")"; then
+      fail "$6: hidden cross-project statement succeeded [$stmt]: $out"
+    fi
+    echo "$out" | grep -qi "permission denied" \
+      || fail "$6: hidden cross-project statement failed without permission error [$stmt]: $out"
+  done
+
+  # The reverse: the CREATE is comment text and only SELECT 1 may run.
+  hidden="/* /* */ CREATE OR REPLACE TABLE $clobber AS SELECT 1 AS v -- */ SELECT 1 AS v"
+  out="$(pg "$1" "$4" ducklake "$hidden" "$3")"
+  [ "$out" = "1" ] || fail "$6: commented-out CREATE (simple query) returned '$out', want 1"
+  out="$(pg_script "$1" "$4" ducklake "$hidden \\bind \\g" "$3")"
+  [ "$out" = "1" ] || fail "$6: commented-out CREATE (extended query) returned '$out', want 1"
+
+  got="$(pg "$1" "$2" ducklake "SELECT value FROM $probe")"
+  [ "$got" = "7" ] || fail "$6: a hidden statement changed the other project's table (value '$got', want 7)"
+  got="$(pg "$1" "$2" ducklake "SELECT count(*) FROM information_schema.tables WHERE table_name = 'hidden_clobber'")"
+  [ "$got" = "0" ] || fail "$6: a hidden statement created a table in the other project"
+  pg "$1" "$2" ducklake "DROP TABLE $probe" >/dev/null
 }
 
 # ---- project-scoped read/write users ----------------------------------------
@@ -3176,6 +3251,8 @@ project_user_isolation() { # org root_password team_id
     fail "project user: CREATE SCHEMA was not actually blocked"
   fi
 
+  scoped_hidden_statements "$org" "$rootpw" "$writer" "$writerpw" "$other_schema" "project user"
+
   # ---- the reader is a separate, still-read-only credential ----------------
   # Minting the writer must not have promoted the team's reader.
   rcreds="$(curl -fsS -X PUT -H "$H" "$API/api/v1/orgs/$org/teams/$team/project-reader")"
@@ -3188,7 +3265,7 @@ project_user_isolation() { # org root_password team_id
   echo "$out" | grep -qi "read-only\|permission denied" \
     || fail "project user: reader write failed without read-only error: $out"
 
-  log "project user OK: in-project DML+DDL round-trip, cross-project read+write denial, unqualified-target denial, namespace-DDL denial, reader stays read-only"
+  log "project user OK: in-project DML+DDL round-trip, cross-project read+write denial, unqualified-target denial, namespace-DDL denial, hidden-statement denial, reader stays read-only"
 }
 
 # ---- user persistent secrets ------------------------------------------------

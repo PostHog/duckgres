@@ -20,6 +20,7 @@ import (
 
 	pg_query "github.com/pganalyze/pg_query_go/v18"
 	"github.com/posthog/duckgres/internal/pgparse"
+	"github.com/posthog/duckgres/server/sqlcore"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
@@ -898,7 +899,11 @@ func sanitizeArg(arg string) string {
 // leadingKeyword returns the first keyword of a statement, uppercased, skipping
 // comments and whitespace.
 func leadingKeyword(sql string) string {
-	rest := strings.TrimLeft(stripComments(sql), " \t\r\n(")
+	start, ok := sqlcore.SkipSpaceAndComments(sql, 0)
+	if !ok {
+		return ""
+	}
+	rest := strings.TrimLeft(sql[start:], " \t\r\n(")
 	end := strings.IndexFunc(rest, func(r rune) bool {
 		return r == ' ' || r == '\t' || r == '\r' || r == '\n' || r == ';' || r == '('
 	})
@@ -906,26 +911,4 @@ func leadingKeyword(sql string) string {
 		end = len(rest)
 	}
 	return strings.ToUpper(rest[:end])
-}
-
-func stripComments(sql string) string {
-	for {
-		trimmed := strings.TrimLeft(sql, " \t\r\n")
-		switch {
-		case strings.HasPrefix(trimmed, "--"):
-			if i := strings.IndexByte(trimmed, '\n'); i >= 0 {
-				sql = trimmed[i+1:]
-				continue
-			}
-			return ""
-		case strings.HasPrefix(trimmed, "/*"):
-			if i := strings.Index(trimmed, "*/"); i >= 0 {
-				sql = trimmed[i+2:]
-				continue
-			}
-			return ""
-		default:
-			return trimmed
-		}
-	}
 }

@@ -35,10 +35,15 @@ func errorCodeOr(err error, fallback string) string {
 }
 
 // errorResponseFor is the SQLSTATE and message for a statement that failed
-// before execution: a parser rejection's own, or the caller's.
+// before execution: a parser rejection's own, 42501 for a rewrite the gate
+// refused (transpileClientSQL), or the caller's.
 func errorResponseFor(err error, fallbackCode, fallbackMessage string) (string, string) {
 	if code, msg, ok := parserRejection(err); ok {
 		return code, msg
+	}
+	var refused *rewriteRefusedError
+	if errors.As(err, &refused) {
+		return "42501", refused.Error()
 	}
 	return fallbackCode, fallbackMessage
 }

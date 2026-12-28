@@ -141,6 +141,21 @@ func (p *QueryAccessPolicy) Authorize(query string) error {
 		allowedSchemas:   normalizedSet(p.AllowedSchemas),
 		allowedRelations: normalizedSet(p.AllowedRelations),
 	}
+	if err := az.authorizeText(query); err != nil {
+		return err
+	}
+	// DuckDB reads some Unicode spaces as spaces that pg_query reads as part of
+	// an identifier, so `SELECT a<U+00A0>FROM<U+00A0>other.t` has no relation
+	// in pg_query's tree and one in DuckDB's. The text can reach DuckDB as
+	// written or deparsed from pg_query's tree, so both readings must pass.
+	if engineView := duckdbParserView(query); engineView != query {
+		return az.authorizeText(engineView)
+	}
+	return nil
+}
+
+// authorizeText parses one reading of a query and checks every statement in it.
+func (az *queryAuthorizer) authorizeText(query string) error {
 	tree, err := pgparse.Parse(query)
 	if err != nil {
 		if pgparse.IsTerminal(err) {
@@ -296,22 +311,19 @@ func copyStringSet(values map[string]struct{}) map[string]struct{} {
 	return copy
 }
 
+// authorizeProjectUse decides a query that starts with USE. The caller runs
+// canonicalProjectUse for an authorized one, never the client's text
+// (authorizeClientQuery).
 func authorizeProjectUse(query string) (bool, error) {
-	trimmed := strings.TrimSpace(stripLeadingComments(query))
-	parts := strings.Fields(trimmed)
-	if len(parts) == 0 || !strings.EqualFold(parts[0], "USE") {
+	use, isUse := parseUseStatement(query)
+	if !isUse {
 		return false, nil
 	}
-	if len(parts) != 2 {
+	if !use.exact {
 		return true, &QueryAccessError{Reason: "project connections may only select the ducklake catalog"}
 	}
-
-	catalog := strings.TrimSpace(strings.TrimSuffix(parts[1], ";"))
-	if len(catalog) >= 2 && catalog[0] == '"' && catalog[len(catalog)-1] == '"' {
-		catalog = strings.ReplaceAll(catalog[1:len(catalog)-1], `""`, `"`)
-	}
-	if !strings.EqualFold(catalog, "ducklake") {
-		return true, &QueryAccessError{Reason: fmt.Sprintf("catalog %q is not available to this project", catalog)}
+	if !strings.EqualFold(use.target, physicalDuckLakeCatalog) {
+		return true, &QueryAccessError{Reason: fmt.Sprintf("catalog %q is not available to this project", use.target)}
 	}
 	return true, nil
 }

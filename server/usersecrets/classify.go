@@ -10,6 +10,8 @@ package usersecrets
 
 import (
 	"strings"
+
+	"github.com/posthog/duckgres/server/sqlcore"
 )
 
 // Kind classifies a SQL statement with respect to secret DDL.
@@ -132,12 +134,11 @@ func ToInMemoryDDL(query string) string {
 }
 
 func parseSecretDDLHeadWithSpan(query string) (Statement, int, int, int, bool) {
-	rest, ok := skipCommentsAndSpace(query)
+	headStart, ok := sqlcore.SkipSpaceAndComments(query, 0)
 	if !ok {
 		return Statement{}, 0, 0, 0, false
 	}
-	toks := newTokenizer(rest)
-	headStart := len(query) - len(rest)
+	toks := newTokenizer(query[headStart:])
 
 	var st Statement
 	switch {
@@ -193,83 +194,24 @@ func parseSecretDDLHeadWithSpan(query string) (Statement, int, int, int, bool) {
 	return st, headStart + toks.i, persStart, persEnd, true
 }
 
-// skipCommentsAndSpace removes leading whitespace, line comments (--) and
-// block comments (/* */, nested) from s. Returns ok=false on an unterminated
-// block comment.
-func skipCommentsAndSpace(s string) (string, bool) {
-	for {
-		s = strings.TrimLeft(s, " \t\r\n")
-		switch {
-		case strings.HasPrefix(s, "--"):
-			idx := strings.IndexByte(s, '\n')
-			if idx < 0 {
-				return "", true
-			}
-			s = s[idx+1:]
-		case strings.HasPrefix(s, "/*"):
-			depth := 1
-			i := 2
-			for i < len(s) && depth > 0 {
-				switch {
-				case strings.HasPrefix(s[i:], "/*"):
-					depth++
-					i += 2
-				case strings.HasPrefix(s[i:], "*/"):
-					depth--
-					i += 2
-				default:
-					i++
-				}
-			}
-			if depth > 0 {
-				return "", false
-			}
-			s = s[i:]
-		default:
-			return s, true
-		}
-	}
-}
-
 // hasTrailingStatement reports whether query contains a top-level semicolon
 // (outside string literals, quoted identifiers, and comments) followed by
 // anything other than whitespace/comments.
 func hasTrailingStatement(query string) bool {
 	i := 0
 	for i < len(query) {
-		c := query[i]
-		switch {
-		case c == '\'':
+		if end, found, _ := sqlcore.SkipComment(query, i); found {
+			i = end
+			continue
+		}
+		switch query[i] {
+		case '\'':
 			i = skipQuoted(query, i, '\'')
-		case c == '"':
+		case '"':
 			i = skipQuoted(query, i, '"')
-		case c == '-' && strings.HasPrefix(query[i:], "--"):
-			idx := strings.IndexByte(query[i:], '\n')
-			if idx < 0 {
-				return false
-			}
-			i += idx + 1
-		case c == '/' && strings.HasPrefix(query[i:], "/*"):
-			depth := 1
-			i += 2
-			for i < len(query) && depth > 0 {
-				switch {
-				case strings.HasPrefix(query[i:], "/*"):
-					depth++
-					i += 2
-				case strings.HasPrefix(query[i:], "*/"):
-					depth--
-					i += 2
-				default:
-					i++
-				}
-			}
-		case c == ';':
-			rest, ok := skipCommentsAndSpace(query[i+1:])
-			if !ok {
-				return true
-			}
-			return strings.TrimSpace(rest) != ""
+		case ';':
+			next, ok := sqlcore.SkipSpaceAndComments(query, i+1)
+			return !ok || next < len(query)
 		default:
 			i++
 		}
@@ -287,35 +229,16 @@ func splitTopLevel(query string) []string {
 	start := 0
 	i := 0
 	for i < len(query) {
-		c := query[i]
-		switch {
-		case c == '\'':
+		if end, found, _ := sqlcore.SkipComment(query, i); found {
+			i = end
+			continue
+		}
+		switch query[i] {
+		case '\'':
 			i = skipQuoted(query, i, '\'')
-		case c == '"':
+		case '"':
 			i = skipQuoted(query, i, '"')
-		case c == '-' && strings.HasPrefix(query[i:], "--"):
-			idx := strings.IndexByte(query[i:], '\n')
-			if idx < 0 {
-				i = len(query)
-			} else {
-				i += idx + 1
-			}
-		case c == '/' && strings.HasPrefix(query[i:], "/*"):
-			depth := 1
-			i += 2
-			for i < len(query) && depth > 0 {
-				switch {
-				case strings.HasPrefix(query[i:], "/*"):
-					depth++
-					i += 2
-				case strings.HasPrefix(query[i:], "*/"):
-					depth--
-					i += 2
-				default:
-					i++
-				}
-			}
-		case c == ';':
+		case ';':
 			segments = append(segments, query[start:i])
 			i++
 			start = i
@@ -354,12 +277,11 @@ type tokenizer struct {
 func newTokenizer(s string) *tokenizer { return &tokenizer{s: s} }
 
 func (t *tokenizer) skipSpace() {
-	rest, ok := skipCommentsAndSpace(t.s[t.i:])
+	next, ok := sqlcore.SkipSpaceAndComments(t.s, t.i)
 	if !ok {
-		t.i = len(t.s)
-		return
+		next = len(t.s)
 	}
-	t.i = len(t.s) - len(rest)
+	t.i = next
 }
 
 // eatKeyword consumes the given keyword (case-insensitive, word-bounded).

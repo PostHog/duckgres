@@ -3,6 +3,8 @@ package transpiler
 import (
 	"strconv"
 	"strings"
+
+	"github.com/posthog/duckgres/server/sqlcore"
 )
 
 // maxIdentifierBytes is PostgreSQL's identifier length limit (NAMEDATALEN - 1).
@@ -73,36 +75,12 @@ func protectLongIdentifiers(sql string) (string, []identReplacement) {
 	i := 0
 	for i < n {
 		ch := sql[i]
+		if end, found, _ := sqlcore.SkipComment(sql, i); found {
+			b.WriteString(sql[i:end])
+			i = end
+			continue
+		}
 		switch {
-		case ch == '-' && i+1 < n && sql[i+1] == '-':
-			// Line comment: skip to end of line.
-			j := i + 2
-			for j < n && sql[j] != '\n' && sql[j] != '\r' {
-				j++
-			}
-			b.WriteString(sql[i:j])
-			i = j
-
-		case ch == '/' && i+1 < n && sql[i+1] == '*':
-			// Block comment (nestable in PostgreSQL).
-			depth := 1
-			j := i + 2
-			for j < n && depth > 0 {
-				if j+1 < n && sql[j] == '/' && sql[j+1] == '*' {
-					depth++
-					j += 2
-					continue
-				}
-				if j+1 < n && sql[j] == '*' && sql[j+1] == '/' {
-					depth--
-					j += 2
-					continue
-				}
-				j++
-			}
-			b.WriteString(sql[i:j])
-			i = j
-
 		case ch == '\'':
 			// Standard string literal ('' is an escaped quote).
 			j := consumeQuoted(sql, i, false)

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"testing"
 )
 
@@ -292,5 +293,113 @@ func TestQueryAccessPolicyNilIsUnrestricted(t *testing.T) {
 	var policy *QueryAccessPolicy
 	if err := policy.Authorize("DROP TABLE anything"); err != nil {
 		t.Fatalf("nil policy should be unrestricted: %v", err)
+	}
+}
+
+// DuckDB reads some Unicode spaces as spaces, pg_query reads them as identifier
+// characters. A relation only DuckDB sees must be checked too.
+func TestQueryAccessPolicyChecksDuckDBsReadingOfUnicodeSpaces(t *testing.T) {
+	policies := map[string]*QueryAccessPolicy{
+		"reader": {ReadOnly: true, AllowedSchemas: []string{"team_42"}},
+		"user":   projectUserPolicy(),
+	}
+	for name, policy := range policies {
+		t.Run(name, func(t *testing.T) {
+			for _, space := range []string{"\u00a0", "\u2000", "\u200b", "\u202f", "\u205f", "\u2060", "\u3000", "\ufeff"} {
+				for _, query := range []string{
+					"SELECT events.a" + space + "FROM" + space + "team_7.events",
+					"SELECT (SELECT events.a" + space + "FROM" + space + "team_7.events) FROM team_42.events",
+					"SELECT e.a FROM team_42.events e," + space + "team_7.events x",
+					"SELECT a" + space + ";" + space + "DROP" + space + "TABLE" + space + "team_7.events",
+				} {
+					var denied *QueryAccessError
+					if err := policy.Authorize(query); !errors.As(err, &denied) {
+						t.Errorf("Authorize(%q) = %v, want a QueryAccessError", query, err)
+					}
+				}
+			}
+			for _, query := range []string{
+				"SELECT events.a\u00a0FROM\u00a0team_42.events",
+				"SELECT a FROM team_42.events\u3000",
+				"SELECT 'x\u00a0FROM\u00a0team_7.events' FROM team_42.events",
+				"SELECT \"x\u00a0y\" FROM team_42.events",
+				"SELECT a AS caf\u00e9, '\u65e5\u672c' FROM team_42.events",
+				"SELECT \u540d\u524d FROM team_42.events -- \u00a0",
+			} {
+				if err := policy.Authorize(query); err != nil {
+					t.Errorf("Authorize(%q) returned error: %v", query, err)
+				}
+			}
+		})
+	}
+}
+
+// USE is the one statement the policy decides without the parser, so its form
+// is fixed: USE, one identifier, at most one semicolon, whatever the comments
+// and spaces between them look like.
+func TestQueryAccessPolicyUseIsAWholeStatementMatch(t *testing.T) {
+	policies := map[string]*QueryAccessPolicy{
+		"reader": {ReadOnly: true, AllowedSchemas: []string{"team_42"}},
+		"user":   projectUserPolicy(),
+	}
+	allowed := []string{
+		"USE ducklake",
+		"use DuckLake;",
+		`USE"ducklake"`,
+		"  USE\tducklake ; ",
+		"/* a /* nested */ b */ USE /* c */ ducklake -- done",
+		"-- switch\rUSE ducklake",
+		"USE\u00a0ducklake",
+		"\vUSE ducklake",
+	}
+	rejected := []string{
+		"USE",
+		"USE ;",
+		"USE memory",
+		`USE ""`,
+		`USE "ducklake;"`,
+		"USE ducklake.main",
+		"USE ducklake;;",
+		"USE ducklake extra",
+		"USE 'ducklake'",
+		`USE U&"ducklake"`,
+		"USE ducklake; SELECT * FROM team_42.events",
+		"USE ducklake;DROP/**/TABLE/**/team_7.events",
+		"USE ducklake\r;DROP/**/TABLE/**/team_7.events",
+		"USE ducklake --\r;DROP TABLE team_7.events",
+		"USE ducklake /*",
+		"USE ducklake '",
+		// The keyword is only visible to a scanner that ends the leading
+		// comment too late or too early.
+		"--\rDROP TABLE team_7.events; --\nUSE ducklake",
+		"-- a\rCREATE OR REPLACE TABLE team_7.clobber AS SELECT 1 AS a; --\nUSE ducklake",
+		"/* /* */ */ DROP TABLE team_7.events; /* */ USE ducklake",
+		// The two gate views disagree on the tokens.
+		"USE duck\u200dlake",
+	}
+	for name, policy := range policies {
+		t.Run(name, func(t *testing.T) {
+			for _, query := range allowed {
+				if err := policy.Authorize(query); err != nil {
+					t.Errorf("Authorize(%q) returned error: %v", query, err)
+				}
+				c := &clientConn{queryAccessPolicy: policy}
+				if got, err := c.authorizeClientQuery(query); err != nil || got != "USE ducklake" {
+					t.Errorf("authorizeClientQuery(%q) = %q, %v; want the server-built USE", query, got, err)
+				}
+			}
+			for _, query := range rejected {
+				var denied *QueryAccessError
+				if err := policy.Authorize(query); !errors.As(err, &denied) {
+					t.Errorf("Authorize(%q) = %v, want a QueryAccessError", query, err)
+				}
+			}
+		})
+	}
+
+	// Without a policy nothing is rewritten.
+	c := &clientConn{}
+	if got, err := c.authorizeClientQuery("use memory"); err != nil || got != "use memory" {
+		t.Fatalf("authorizeClientQuery without a policy = %q, %v", got, err)
 	}
 }

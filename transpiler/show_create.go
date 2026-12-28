@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/posthog/duckgres/server/sqlcore"
 )
 
 // showCreateRe matches SHOW CREATE TABLE/VIEW with flexible whitespace
@@ -28,8 +30,7 @@ var showCreateRe = regexp.MustCompile(`(?i)^SHOW\s+CREATE\s+(TABLE|VIEW)\s+(.+)$
 //
 // Leading SQL comments (-- and /* */) and flexible whitespace are handled.
 func interceptShowCreate(sql string, duckLakeMode bool) (string, bool) {
-	// Strip leading comments and whitespace (matching hasAnyPrefix behavior)
-	trimmed := stripLeadingSQL(sql)
+	trimmed := sqlcore.StripLeadingComments(sql)
 	// Strip trailing semicolons and whitespace
 	trimmed = strings.TrimRight(trimmed, "; \t\n\r")
 
@@ -165,29 +166,6 @@ func parseShowCreateRef(ref string) (catalog, schema, table string) {
 		schema = "main"
 	}
 	return
-}
-
-// stripLeadingSQL strips leading whitespace, line comments (--), and block
-// comments (/* ... */) from SQL. Mirrors the logic in hasAnyPrefix.
-func stripLeadingSQL(s string) string {
-	s = strings.TrimLeft(s, " \t\n\r")
-	for {
-		if strings.HasPrefix(s, "--") {
-			nl := strings.IndexByte(s, '\n')
-			if nl < 0 {
-				return ""
-			}
-			s = strings.TrimLeft(s[nl+1:], " \t\n\r")
-		} else if strings.HasPrefix(s, "/*") {
-			end := strings.Index(s, "*/")
-			if end < 0 {
-				return ""
-			}
-			s = strings.TrimLeft(s[end+2:], " \t\n\r")
-		} else {
-			return s
-		}
-	}
 }
 
 // findAllUnquotedDots returns indices of all dots outside double-quoted identifiers.

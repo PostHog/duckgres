@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/posthog/duckgres/server/sqlcore"
 	"gopkg.in/yaml.v3"
 )
 
@@ -257,6 +258,16 @@ func expandPairedQuery(def pairedQueryDefinition, variants map[StorageTarget]map
 func scanRelationPlaceholders(queryID, sql string) ([]relationPlaceholder, error) {
 	var placeholders []relationPlaceholder
 	for i := 0; i < len(sql); {
+		if end, found, closed := sqlcore.SkipComment(sql, i); found {
+			if !closed {
+				return nil, fmt.Errorf("paired query %s has an unterminated SQL comment", queryID)
+			}
+			if containsTemplateDelimiter(sql[i:end]) {
+				return nil, fmt.Errorf("paired query %s relation placeholder must appear in SQL code, not a comment", queryID)
+			}
+			i = end
+			continue
+		}
 		switch {
 		case sql[i] == '\'':
 			end, closed := skipSingleQuotedSQLString(sql, i)
@@ -274,21 +285,6 @@ func scanRelationPlaceholders(queryID, sql string) ([]relationPlaceholder, error
 			}
 			if containsTemplateDelimiter(sql[i:end]) {
 				return nil, fmt.Errorf("paired query %s relation placeholder must appear in SQL code, not a quoted identifier", queryID)
-			}
-			i = end
-		case i+1 < len(sql) && sql[i] == '-' && sql[i+1] == '-':
-			end := skipSQLLineComment(sql, i)
-			if containsTemplateDelimiter(sql[i:end]) {
-				return nil, fmt.Errorf("paired query %s relation placeholder must appear in SQL code, not a comment", queryID)
-			}
-			i = end
-		case i+1 < len(sql) && sql[i] == '/' && sql[i+1] == '*':
-			end, closed := skipSQLBlockComment(sql, i)
-			if !closed {
-				return nil, fmt.Errorf("paired query %s has an unterminated SQL comment", queryID)
-			}
-			if containsTemplateDelimiter(sql[i:end]) {
-				return nil, fmt.Errorf("paired query %s relation placeholder must appear in SQL code, not a comment", queryID)
 			}
 			i = end
 		case sql[i] == '$':
@@ -490,7 +486,7 @@ func ValidateReadOnlyCatalog(c Catalog) error {
 }
 
 func validateSelectOnlySQL(field, queryID, sql string) error {
-	trimmed := trimLeadingSQLComments(sql)
+	trimmed := sqlcore.StripLeadingComments(sql)
 	trimmed = strings.TrimSpace(trimmed)
 	trimmed = strings.TrimSuffix(trimmed, ";")
 	trimmed = strings.TrimSpace(trimmed)
@@ -518,15 +514,15 @@ func validateSelectOnlySQL(field, queryID, sql string) error {
 
 func containsSQLKeyword(sql, keyword string) bool {
 	for i := 0; i < len(sql); {
+		if end, found, _ := sqlcore.SkipComment(sql, i); found {
+			i = end
+			continue
+		}
 		switch {
 		case sql[i] == '\'':
 			i, _ = skipSingleQuotedSQLString(sql, i)
 		case sql[i] == '"':
 			i, _ = skipDoubleQuotedSQLIdentifier(sql, i)
-		case i+1 < len(sql) && sql[i] == '-' && sql[i+1] == '-':
-			i = skipSQLLineComment(sql, i)
-		case i+1 < len(sql) && sql[i] == '/' && sql[i+1] == '*':
-			i, _ = skipSQLBlockComment(sql, i)
 		case sql[i] == '$':
 			delimiter, ok := dollarQuoteDelimiterAt(sql, i)
 			if ok {
@@ -582,34 +578,6 @@ func skipDoubleQuotedSQLIdentifier(sql string, start int) (int, bool) {
 	return len(sql), false
 }
 
-func skipSQLLineComment(sql string, start int) int {
-	i := start + 2
-	for i < len(sql) && sql[i] != '\n' {
-		i++
-	}
-	return i
-}
-
-func skipSQLBlockComment(sql string, start int) (int, bool) {
-	depth := 1
-	for i := start + 2; i < len(sql); {
-		switch {
-		case i+1 < len(sql) && sql[i] == '/' && sql[i+1] == '*':
-			depth++
-			i += 2
-		case i+1 < len(sql) && sql[i] == '*' && sql[i+1] == '/':
-			depth--
-			i += 2
-			if depth == 0 {
-				return i, true
-			}
-		default:
-			i++
-		}
-	}
-	return len(sql), false
-}
-
 func dollarQuoteDelimiterAt(sql string, start int) (string, bool) {
 	if start >= len(sql) || sql[start] != '$' || start+1 >= len(sql) {
 		return "", false
@@ -645,26 +613,4 @@ func isSQLIdentifierStart(ch byte) bool {
 
 func isSQLIdentifierPart(ch byte) bool {
 	return isSQLIdentifierStart(ch) || (ch >= '0' && ch <= '9') || ch == '$'
-}
-
-func trimLeadingSQLComments(sql string) string {
-	remaining := strings.TrimSpace(sql)
-	for {
-		switch {
-		case strings.HasPrefix(remaining, "--"):
-			idx := strings.IndexByte(remaining, '\n')
-			if idx < 0 {
-				return ""
-			}
-			remaining = strings.TrimSpace(remaining[idx+1:])
-		case strings.HasPrefix(remaining, "/*"):
-			idx := strings.Index(remaining, "*/")
-			if idx < 0 {
-				return ""
-			}
-			remaining = strings.TrimSpace(remaining[idx+2:])
-		default:
-			return remaining
-		}
-	}
 }

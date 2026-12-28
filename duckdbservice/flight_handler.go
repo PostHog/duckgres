@@ -17,6 +17,7 @@ import (
 	bindings "github.com/duckdb/duckdb-go-bindings"
 	"github.com/posthog/duckgres/internal/cliboot"
 	"github.com/posthog/duckgres/server"
+	"github.com/posthog/duckgres/server/sqlcore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -634,14 +635,14 @@ func (h *FlightSQLHandler) GetFlightInfoStatement(ctx context.Context, cmd fligh
 	var tx *sql.Tx
 	var txnKey string
 	var ttx *trackedTx
-	if !isEmptyFlightQuery(query) {
+	if !sqlcore.IsEmptyQuery(query) {
 		tx, txnKey, ttx, err = session.getOpenTxn(cmd.GetTransactionId())
 		if err != nil {
 			return nil, err
 		}
 	}
 	var endConnWork func()
-	if tx == nil && !isEmptyFlightQuery(query) {
+	if tx == nil && !sqlcore.IsEmptyQuery(query) {
 		var ok bool
 		endConnWork, ok = session.beginConnWork()
 		if !ok {
@@ -665,7 +666,7 @@ func (h *FlightSQLHandler) GetFlightInfoStatement(ctx context.Context, cmd fligh
 
 	// Handle empty queries (e.g., ";" from PostgreSQL client pings).
 	// Return an empty schema instead of sending to DuckDB which rejects empty queries.
-	if isEmptyFlightQuery(query) {
+	if sqlcore.IsEmptyQuery(query) {
 		emptySchema := arrow.NewSchema(nil, nil)
 		handleID := fmt.Sprintf("query-%d", session.handleCounter.Add(1))
 		ticketBytes, ticketErr := flightsql.CreateStatementQueryTicket([]byte(handleID))
@@ -793,7 +794,7 @@ func (h *FlightSQLHandler) DoGetStatement(ctx context.Context, ticket flightsql.
 	ch := make(chan flight.StreamChunk, 10)
 
 	// Empty queries have no rows to fetch — return an empty stream immediately.
-	if isEmptyFlightQuery(handle.Query) {
+	if sqlcore.IsEmptyQuery(handle.Query) {
 		releaseQueryHandleValue(handle)
 		close(ch)
 		return schema, ch, nil
@@ -925,7 +926,7 @@ func (h *FlightSQLHandler) DoPutCommandStatementUpdate(ctx context.Context,
 		return 0, server.GateRejectionStatus(err)
 	}
 	var endConnWork func()
-	if tx == nil && !isEmptyFlightQuery(query) {
+	if tx == nil && !sqlcore.IsEmptyQuery(query) {
 		var ok bool
 		endConnWork, ok = session.beginConnWork()
 		if !ok {
@@ -948,7 +949,7 @@ func (h *FlightSQLHandler) DoPutCommandStatementUpdate(ctx context.Context,
 	}()
 
 	// Handle empty queries (e.g., ";" from PostgreSQL client pings).
-	if isEmptyFlightQuery(query) {
+	if sqlcore.IsEmptyQuery(query) {
 		return 0, nil
 	}
 	session.progress.queryActive.Store(true)
@@ -1146,41 +1147,6 @@ func (h *FlightSQLHandler) EndTransaction(ctx context.Context,
 	default:
 		_ = session.rollbackTx(ttx.tx)
 		return status.Error(codes.InvalidArgument, "unsupported end transaction action")
-	}
-}
-
-// isEmptyFlightQuery checks if a query is empty or contains only semicolons, whitespace, and/or comments.
-// DuckDB rejects empty queries with SQLSTATE 42000, but PostgreSQL clients use these for pings
-// (e.g., pgx sends "-- ping").
-func isEmptyFlightQuery(query string) bool {
-	stripped := stripFlightComments(query)
-	for _, r := range stripped {
-		if r != ';' && r != ' ' && r != '\t' && r != '\n' && r != '\r' {
-			return false
-		}
-	}
-	return true
-}
-
-// stripFlightComments removes leading SQL comments (block and line) from a query.
-func stripFlightComments(query string) string {
-	for {
-		query = strings.TrimSpace(query)
-		if strings.HasPrefix(query, "/*") {
-			end := strings.Index(query, "*/")
-			if end == -1 {
-				return query
-			}
-			query = query[end+2:]
-		} else if strings.HasPrefix(query, "--") {
-			end := strings.Index(query, "\n")
-			if end == -1 {
-				return ""
-			}
-			query = query[end+1:]
-		} else {
-			return query
-		}
 	}
 }
 

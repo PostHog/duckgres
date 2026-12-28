@@ -468,6 +468,9 @@ func (c *clientConn) newTranspiler(convertPlaceholders bool) *transpiler.Transpi
 		LogicalDatabaseName: logicalDatabaseName,
 		PhysicalCatalogName: physicalCatalog,
 		ConvertPlaceholders: convertPlaceholders,
+		// A project-scoped session's policy was decided on pg_query's reading
+		// of the statement, so nothing pg_query cannot parse may run.
+		RequirePostgresSyntax: c.queryAccessPolicy != nil,
 	})
 }
 
@@ -998,6 +1001,12 @@ func hasParameterPlaceholders(query string) bool {
 // that doesn't support EXPLAIN validation. These commands are passed
 // through directly to DuckDB without pre-validation.
 func isDuckDBUtilityCommand(query string) bool {
+	// Any USE, including `USE catalog.schema` and a batch that starts with one:
+	// this only decides whether the engine can EXPLAIN the statement.
+	if _, isUse := parseUseStatement(query); isUse {
+		return true
+	}
+
 	// Strip leading comments and get the first keyword (case-insensitive)
 	upper := strings.ToUpper(stripLeadingComments(query))
 
@@ -1006,7 +1015,6 @@ func isDuckDBUtilityCommand(query string) bool {
 	utilityPrefixes := []string{
 		"ATTACH",
 		"DETACH",
-		"USE",
 		"INSTALL",
 		"LOAD",
 		"UNLOAD",
@@ -1617,12 +1625,14 @@ func (c *clientConn) handleQuery(body []byte) (retErr error) {
 		_ = c.flushWriter()
 		return nil
 	}
-	if err := c.queryAccessPolicy.Authorize(query); err != nil {
+	authorized, err := c.authorizeClientQuery(query)
+	if err != nil {
 		c.sendError("ERROR", errorCodeOr(err, "42501"), err.Error())
 		_ = c.writeReadyForQuery(c.txStatus)
 		_ = c.flushWriter()
 		return nil
 	}
+	query = authorized
 	if err := c.checkClientHTTPProxyOverride(query); err != nil {
 		c.sendError("ERROR", errorCodeOr(err, "42501"), err.Error())
 		_ = c.writeReadyForQuery(c.txStatus)
@@ -1792,8 +1802,7 @@ func (c *clientConn) handleQuery(body []byte) (retErr error) {
 
 	// Transpile PostgreSQL SQL to DuckDB-compatible SQL
 	_, transpileSpan := observe.Tracer().Start(c.ctx, "duckgres.transpile")
-	tr := c.newTranspiler(false)
-	result, err := tr.Transpile(query)
+	result, err := c.transpileClientSQL(query, false, true)
 	transpileSpan.End()
 	if err != nil {
 		// Transform error - send error to client
@@ -2225,6 +2234,10 @@ func scanForReturning(upper string, topLevelOnly bool) bool {
 	depth := 0
 	i := 0
 	for i < len(upper) {
+		if end, found, _ := sqlcore.SkipComment(upper, i); found {
+			i = end
+			continue
+		}
 		switch upper[i] {
 		case '(':
 			depth++
@@ -2281,32 +2294,6 @@ func scanForReturning(upper string, topLevelOnly bool) bool {
 				for i+len(tag) <= len(upper) {
 					if upper[i] == '$' && upper[i:i+len(tag)] == tag {
 						i += len(tag) // skip closing tag
-						break
-					}
-					i++
-				}
-			} else {
-				i++
-			}
-
-		case '-':
-			// Line comment: -- ... \n
-			if i+1 < len(upper) && upper[i+1] == '-' {
-				i += 2
-				for i < len(upper) && upper[i] != '\n' && upper[i] != '\r' {
-					i++
-				}
-			} else {
-				i++
-			}
-
-		case '/':
-			// Block comment: /* ... */
-			if i+1 < len(upper) && upper[i+1] == '*' {
-				i += 2
-				for i+1 < len(upper) {
-					if upper[i] == '*' && upper[i+1] == '/' {
-						i += 2
 						break
 					}
 					i++
@@ -2455,6 +2442,10 @@ func (s staticColumnType) DatabaseTypeName() string { return string(s) }
 func skipBalancedParens(upper string, i int) int {
 	depth := 1
 	for i < len(upper) && depth > 0 {
+		if end, found, _ := sqlcore.SkipComment(upper, i); found {
+			i = end
+			continue
+		}
 		switch upper[i] {
 		case '(':
 			depth++
@@ -2516,32 +2507,6 @@ func skipBalancedParens(upper string, i int) int {
 				i++
 			}
 
-		case '-':
-			// Line comment: -- ... \n
-			if i+1 < len(upper) && upper[i+1] == '-' {
-				i += 2
-				for i < len(upper) && upper[i] != '\n' && upper[i] != '\r' {
-					i++
-				}
-			} else {
-				i++
-			}
-
-		case '/':
-			// Block comment: /* ... */
-			if i+1 < len(upper) && upper[i+1] == '*' {
-				i += 2
-				for i+1 < len(upper) {
-					if upper[i] == '*' && upper[i+1] == '/' {
-						i += 2
-						break
-					}
-					i++
-				}
-			} else {
-				i++
-			}
-
 		default:
 			i++
 		}
@@ -2549,31 +2514,11 @@ func skipBalancedParens(upper string, i int) int {
 	return i
 }
 
-// skipWhitespaceAndComments advances i past any whitespace, line comments (--),
-// and block comments (/* */) in an uppercased SQL string. Returns the new position.
+// skipWhitespaceAndComments advances i past any whitespace and comments. It
+// stops at an unterminated block comment.
 func skipWhitespaceAndComments(upper string, i int) int {
-	for i < len(upper) {
-		if isWSChar(upper[i]) {
-			i++
-		} else if i+1 < len(upper) && upper[i] == '-' && upper[i+1] == '-' {
-			i += 2
-			for i < len(upper) && upper[i] != '\n' && upper[i] != '\r' {
-				i++
-			}
-		} else if i+1 < len(upper) && upper[i] == '/' && upper[i+1] == '*' {
-			i += 2
-			for i+1 < len(upper) {
-				if upper[i] == '*' && upper[i+1] == '/' {
-					i += 2
-					break
-				}
-				i++
-			}
-		} else {
-			break
-		}
-	}
-	return i
+	next, _ := sqlcore.SkipSpaceAndComments(upper, i)
+	return next
 }
 
 // outerStatementOfCTE returns the portion of an uppercased query after all CTE

@@ -43,6 +43,15 @@ func TestIsDuckDBUtilityCommand(t *testing.T) {
 		{"drop temporary secret if exists", `DROP TEMPORARY SECRET IF EXISTS foo`, true},
 		{"case insensitive", `drop persistent secret foo`, true},
 		{"leading comment", "-- cleanup\nDROP PERSISTENT SECRET foo", true},
+		{"leading comment ended by CR", "-- cleanup\rDROP PERSISTENT SECRET foo", true},
+		// Every USE, not just the exact one-identifier form: DuckDB cannot
+		// EXPLAIN any of them.
+		{"use catalog", `USE ducklake`, true},
+		{"use quoted catalog", `USE"ducklake";`, true},
+		{"use catalog and schema", `USE ducklake.main`, true},
+		{"batch starting with use", `USE ducklake; SELECT 1`, true},
+		{"use inside a nested comment", "/* /* */ USE ducklake -- */ SELECT 1", false},
+		{"name starting with use", `USERS`, false},
 		// Not utility commands — must still go through the transpiler.
 		{"select", `SELECT * FROM duckdb_secrets()`, false},
 		{"drop table", `DROP TABLE foo`, false},
@@ -78,6 +87,9 @@ func TestIsEmptyQuery(t *testing.T) {
 		{"block comment then semicolons", "/* comment */;", true},
 		{"comment then query", "-- comment\nSELECT 1", false},
 		{"block comment then query", "/* comment */SELECT 1", false},
+		{"line comment ended by CR then query", "-- ping\rSELECT 1", false},
+		{"nested block comment only", "/* a /* b */ c */", true},
+		{"unterminated block comment", "/* a /* b */", false},
 		{"SELECT query", "SELECT 1", false},
 		{"SELECT with semicolon", "SELECT 1;", false},
 		{"semicolon then query", ";SELECT 1", false},
@@ -1106,13 +1118,11 @@ func TestContainsReturning(t *testing.T) {
 		{"RETURNING/*comment*/", "DELETE FROM T RETURNING/* cols */*", true},
 		{"RETURNING$tag$", "DELETE FROM T RETURNING$TAG$ID$TAG$", true},
 
-		// --- Nested block comments (known limitation) ---
-		// PostgreSQL supports nested block comments, but our scanner doesn't.
-		// The scanner exits at the first */, so residual text is parsed as SQL.
-		// In this example, /* inner */ closes the comment early, exposing RETURNING.
-		{"nested block comment exposes RETURNING (known limitation)",
-			"DELETE FROM T /* outer /* inner */ RETURNING * */ WHERE ID = 1", true},
-		// When RETURNING is consumed by the comment, it's correctly not matched.
+		// --- Nested block comments ---
+		{"RETURNING after an inner comment is still commented out",
+			"DELETE FROM T /* outer /* inner */ RETURNING * */ WHERE ID = 1", false},
+		{"RETURNING after a nested comment",
+			"DELETE FROM T /* outer /* inner */ end */ RETURNING *", true},
 		{"nested block comment hides RETURNING",
 			"DELETE FROM T /* outer /* RETURNING * */ end */ WHERE ID = 1", false},
 
@@ -1324,6 +1334,11 @@ func TestIsWithDML(t *testing.T) {
 
 		// WITH + VALUES (returns results, not DML) → false
 		{"WITH + VALUES", "WITH cte AS (SELECT 1) VALUES (1, 2)", false},
+
+		// Comments end where the engine ends them
+		{"nested comment before DML", "/* /* */ */ WITH cte AS (SELECT 1) INSERT INTO t SELECT 1", true},
+		{"nested comment in CTE body", "WITH cte AS (SELECT 1 /* /* */ ) */ ) DELETE FROM t", true},
+		{"CR-terminated comment before DML", "WITH cte AS (SELECT 1) -- c\rDELETE FROM t", true},
 	}
 
 	for _, tt := range tests {
@@ -2844,6 +2859,16 @@ func TestCopyCommandTypeDetection(t *testing.T) {
 		{
 			name:     "lowercase copy",
 			query:    "copy users to stdout",
+			expected: "COPY",
+		},
+		{
+			name:     "statement after a nested comment",
+			query:    "/* /* */ COPY users TO STDOUT */ SELECT 1",
+			expected: "SELECT",
+		},
+		{
+			name:     "statement after a CR-terminated comment",
+			query:    "-- c\rCOPY users TO STDOUT",
 			expected: "COPY",
 		},
 	}

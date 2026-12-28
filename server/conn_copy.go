@@ -410,10 +410,10 @@ func (c *clientConn) handleCopyOut(query, upperQuery string) error {
 	// the full COPY syntax (e.g., FORMAT "binary").
 	// Skip for passthrough users who send DuckDB-native SQL.
 	if !c.passthrough {
-		tr := c.newTranspiler(false)
-		result, err := tr.Transpile(selectQuery)
-		if code, msg, ok := parserRejection(err); ok {
+		result, err := c.transpileClientSQL(selectQuery, false, true)
+		if err != nil {
 			// Never fall back to running the untranspiled query.
+			code, msg := errorResponseFor(err, "42601", fmt.Sprintf("syntax error in COPY query: %v", err))
 			c.sendError("ERROR", code, msg)
 			c.setTxError()
 			c.logQuery(start, query, query, "COPY", 0, 0, code, msg, "simple")
@@ -421,14 +421,8 @@ func (c *clientConn) handleCopyOut(query, upperQuery string) error {
 			_ = c.flushWriter()
 			return nil
 		}
-		if err == nil && !result.FallbackToNative {
+		if !result.FallbackToNative {
 			selectQuery = result.SQL
-		}
-	}
-	if selectQuery != originalSelectQuery {
-		if err := CheckBlockedFunctionsAllowing(selectQuery, c.federatedCatalogs()); err != nil {
-			code, msg := errorResponseFor(err, "42501", err.Error())
-			return c.rejectCopy(start, query, code, msg)
 		}
 	}
 
