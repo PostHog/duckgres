@@ -5,7 +5,7 @@
 Golden-query performance signal collection for the `pgwire` protocol.
 This is observability-only; there is no pass/fail performance gate.
 
-Status: the old prod-us deployed perf runner path is legacy while the dev Duckgres Scenario Runner replacement is being built. Prefer `tests/mw-dev/scenario/scenarios/posthog_frozen_metadata.yaml` for current frozen dataset end-to-end validation; keep this perf harness for local/library use and historical artifact compatibility until the scenario perf adapter is available.
+Status: the prod-us EC2 `duckling-perf-runner` deployment (and its Ansible/Terraform automation in `posthog-cloud-infra`) has been retired. Keep this perf harness for local/library use and historical artifact compatibility; scheduled performance runs and dashboards now run in `mw-dev`.
 
 ## Local Prerequisites
 
@@ -52,89 +52,17 @@ go test ./tests/perf \
   -perf-metrics-addr :19095
 ```
 
-## Perf Runner Execution (Code-first)
-
-The perf runner is configured by code in `posthog-cloud-infra`:
-
-- The runner host remains the dedicated EC2 instance `duckling-perf-runner` in `aws-accnt-managed-warehouse-prod-us`.
-- The benchmark target is the prod-us k8s Duckgres endpoint, currently `duckgres-db-mw-prod-us-e635a11acac3ee9c.elb.us-east-1.amazonaws.com`.
-- Nightly result publishing writes the canonical `query_results.csv` artifact back into the prod-us k8s `perf` database in schema `duckgres_perf`.
-- Ansible role `ansible/roles/perf_runner` installs the runner script plus a systemd timer.
-
-From `posthog-cloud-infra` repository root, configure the runner:
-
-```bash
-ansible-playbook ansible/perf-runner-setup-playbook.yml \
-  -i ansible/hosts/duckgres-perf-runner.yml \
-  -e "target_hosts=managed_warehouse_perf_runner"
-```
-
-Treat this setup playbook as runner reconciliation. Run it after perf-runner code/config changes, or manually if the runner looks stale or drifted from the expected benchmark setup.
-
-Run the perf job manually (code-first trigger, no SSH needed):
-
-```bash
-ansible-playbook ansible/perf-runner-run-playbook.yml \
-  -i ansible/hosts/duckgres-perf-runner.yml \
-  -e "target_hosts=managed_warehouse_perf_runner"
-```
-
-Nightly runs are handled by systemd timer `duckgres-perf-nightly.timer` installed by that same role.
-
-GitHub Actions equivalents in `posthog-cloud-infra`:
-
-- `Duckgres Perf Runner Config` reconciles the perf runner on perf-runner config changes or manual dispatch.
-- `Duckgres Perf Runner` is a manual workflow dispatch that starts an on-demand perf run now.
-
-## AWS Setup (Generic)
-
-Provision and update AWS resources through `posthog-cloud-infra` (Terraform/Terragrunt), not ad-hoc AWS CLI scripts.
-
-Use the prod-us managed warehouse runner stack:
-
-- `terraform/environments/aws-accnt-managed-warehouse-prod-us/us-east-1/duckling-perf-runner`
-
-Do not provision a dedicated `duckling-perf` EC2 benchmark target stack. The benchmark target is the prod-us k8s Duckgres deployment plus the `perf` org/team provisioned through the Duckgres control-plane/admin path.
-
-From the `posthog-cloud-infra` repository root, if you need to reprovision or update the runner host itself:
-
-```bash
-set -euo pipefail
-
-terragrunt run-all plan \
-  --working-dir terraform/environments/aws-accnt-managed-warehouse-prod-us/us-east-1 \
-  --queue-include-dir duckling-perf-runner
-
-terragrunt run-all apply \
-  --working-dir terraform/environments/aws-accnt-managed-warehouse-prod-us/us-east-1 \
-  --queue-include-dir duckling-perf-runner
-```
-
-After runner changes, reconcile the perf runner from the same `posthog-cloud-infra` repo:
-
-```bash
-ansible-playbook ansible/perf-runner-setup-playbook.yml \
-  -i ansible/hosts/duckgres-perf-runner.yml \
-  -e "target_hosts=managed_warehouse_perf_runner"
-```
-
-This configures the runner with:
-
-- benchmark target: prod-us k8s Duckgres endpoint
-- publish target: the same prod-us k8s `perf` database
-- publish table: `duckgres_perf.query_results`
-
 ## Publish Path Contract (v2)
 
-Nightly runs still emit canonical local artifacts under:
+Runs emit canonical local artifacts under:
 
 `artifacts/perf/<run_id>/`
 
 When publisher config is set, the perf harness publishes `query_results.csv` into:
 
-`duckgres_perf.query_results`
+`<DUCKGRES_PERF_PUBLISH_SCHEMA>.query_results` (default schema: `duckgres_perf`)
 
-on `duckling-posthog` over PGWire.
+over PGWire.
 
 Rows are stored with:
 
@@ -169,8 +97,7 @@ Publisher configuration:
 
 ## Grafana
 
-The repo-managed dashboard now lives in `grafana-dashboards` under `managed-warehouse/duckgres-perf.json` and queries
-`duckgres_perf.query_results` through the existing prod-us datasource.
+The repo-managed dashboard lives in `grafana-dashboards` under `managed-warehouse/warehouse-perftest.json` (UID `duckgres-perf`) and queries `duckgres_scenario_perf.*` through the `mw-dev` datasource (`duckgres-scenario-perf-mw-dev`).
 
 ## Manifest Expectations
 
@@ -181,7 +108,6 @@ The repo-managed dashboard now lives in `grafana-dashboards` under `managed-ware
 ## Failure Recovery
 
 1. If run hangs: collect `runner.log`, Duckgres logs, and `server_metrics.prom`.
-2. If the runner configuration looks stale or drifted after code or environment changes: rerun `ansible/perf-runner-setup-playbook.yml` against `ansible/hosts/duckgres-perf-runner.yml` before retrying the benchmark.
-3. If protocol errors spike: rerun with explicit catalog (`tests/perf/queries/smoke.yaml` or `tests/perf/queries/ducklake_frozen.yaml`) and inspect per-query rows/errors.
-4. If manifest check fails: verify `ducklake.main.dataset_manifest` includes the dataset version and rerun.
-5. If artifact corruption occurs: rerun with a new `DUCKGRES_PERF_RUN_ID` and preserve the failed run directory.
+2. If protocol errors spike: rerun with explicit catalog (`tests/perf/queries/smoke.yaml` or `tests/perf/queries/ducklake_frozen.yaml`) and inspect per-query rows/errors.
+3. If manifest check fails: verify `ducklake.main.dataset_manifest` includes the dataset version and rerun.
+4. If artifact corruption occurs: rerun with a new `DUCKGRES_PERF_RUN_ID` and preserve the failed run directory.
